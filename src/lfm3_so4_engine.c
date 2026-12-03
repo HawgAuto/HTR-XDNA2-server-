@@ -840,6 +840,37 @@ void* so4_engine_create(
 
 static void so4_precompute_w_sum(so4_engine_t* e, so4_lin_t* lin);
 
+void so4_engine_set_runtime_cfg(void* handle, int sliding_window, int use_sandwich, float eps) {
+  so4_engine_t* e = (so4_engine_t*)handle;
+  e->sliding_window = sliding_window;
+  e->use_sandwich = use_sandwich;
+  e->eps = eps;
+}
+
+void so4_engine_update_lut(void* handle, const uint8_t* lut_16k) {
+  so4_engine_t* e = (so4_engine_t*)handle;
+  uint32_t new_cb[2048];
+  for (int st = 0; st < 2048; ++st) {
+    size_t off = ((size_t)(st >> 3) << 6) + ((size_t)(st & 7) << 2);
+    memcpy(&new_cb[st], lut_16k + off, 4);
+  }
+  if (memcmp(e->cb_u32, new_cb, sizeof(new_cb)) == 0) return;
+  memcpy(e->cb_u32, new_cb, sizeof(new_cb));
+  void* lx_bufs[6] = {e->lx_dec_k1, e->lx_dec_k2, e->lx_pf256_k1, e->lx_pf256_k2, e->lx_pf512_k1, e->lx_pf512_k2};
+  size_t lx_rows[6] = {e->lx_dec_k1_row_bytes, e->lx_dec_k2_row_bytes,
+                       e->lx_pf256_k1_row_bytes, e->lx_pf256_k2_row_bytes,
+                       e->lx_pf512_k1_row_bytes, e->lx_pf512_k2_row_bytes};
+  for (int b = 0; b < 6; ++b) {
+    uint8_t* p = (uint8_t*)so4_map_ptr(lx_bufs[b]);
+    int n_rep = (b == 3) ? e->w2_stream_passes : ((b == 5) ? e->w2_pf512_passes : 1);
+    size_t step_b = (b == 3) ? e->lx_pf256_k2_pass_bytes : ((b == 5) ? e->lx_pf512_k2_pass_bytes : lx_rows[b]);
+    for (int r = 0; r < 4; ++r)
+      for (int rp = 0; rp < n_rep; ++rp)
+        memcpy(p + r * lx_rows[b] + rp * step_b, lut_16k, SO4_LUT_BYTES);
+    so4_flush(lx_bufs[b], 0, 4 * lx_rows[b]);
+  }
+}
+
 void so4_engine_set_globals(
     void* handle, const float* emb_norm,
     const float* rope_cos_sl, const float* rope_sin_sl,
@@ -851,6 +882,9 @@ void so4_engine_set_globals(
   e->emb_norm = emb_norm;
   e->rope_cos_sliding = rope_cos_sl; e->rope_sin_sliding = rope_sin_sl;
   e->rope_cos_full = rope_cos_fu; e->rope_sin_full = rope_sin_fu;
+  if (e->lm_head.w_sum && e->lm_head.N != e->vocab_pad) {
+    free(e->lm_head.w_sum); e->lm_head.w_sum = NULL;
+  }
   e->lm_head.dec_exec = lm_dec_exec;
   e->lm_head.w_off = lm_off; e->lm_head.w_len = lm_len;
   e->lm_head.N = e->vocab_pad; e->lm_head.K = e->H;
@@ -944,6 +978,9 @@ void so4_engine_set_layer(
   }
   so4_lin_t* lins[4] = {&L->op_in, &L->op_out, &L->w13, &L->w2};
   for (int i = 0; i < 4; ++i) {
+    if (lins[i]->w_sum && lins[i]->N != Ns[i]) {
+      free(lins[i]->w_sum); lins[i]->w_sum = NULL;
+    }
     lins[i]->dec_exec = dec_execs[i];
     lins[i]->pf256_exec = pf256_execs[i];
     lins[i]->pf512_exec = pf512_execs[i];

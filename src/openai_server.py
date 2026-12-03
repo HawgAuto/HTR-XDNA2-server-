@@ -646,6 +646,9 @@ def main() -> None:
     ap.add_argument("--kv-blocks", type=int, default=2048, help="Total 16-token KV pool blocks (default: 2048 = 32768 tok, ~377 MiB in int8)")
     ap.add_argument("--kv-dtype", choices=["int8", "bf16"], default="int8", help="Paged KV cache dtype: int8 (1.91x smaller, -0.001 PPL delta) or bf16 (default: int8)")
     ap.add_argument("--no-auto-swap", action="store_true", help="Disable automatic 3-way model hot-swapping")
+    ap.add_argument("--max-resident", type=int, default=1, help="Max NPU engines kept resident simultaneously (1=low-RAM ~60ms warm-swap; 3=<1ms instant swap keeping prefix caches)")
+    ap.add_argument("--no-warm-mm", action="store_true", help="Unload inactive Omni multimodal towers on swap to minimize CPU RAM")
+    ap.add_argument("--preload-all", action="store_true", help="Pre-warm all available models at startup for fast first hot-swap")
     ap.add_argument("--no-spec", action="store_true", help="Disable single-sequence lossless M=8 speculative decode")
     args = ap.parse_args()
 
@@ -660,6 +663,9 @@ def main() -> None:
         kv_dtype=args.kv_dtype,
         auto_swap=not args.no_auto_swap,
         enable_spec=not args.no_spec,
+        max_resident=args.max_resident,
+        warm_mm=not args.no_warm_mm,
+        preload_all=args.preload_all,
     )
     app = create_app(sched)
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")

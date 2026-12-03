@@ -28,7 +28,7 @@ Run fast local text, vision, video, speech (in/out), tool calling, and zero-toke
 - **Zero-Copy 16-Token Radix Prefix Caching:** Shares both paged KV blocks AND `639 KiB` hybrid ShortConv state snapshots across turns, including SHA-256-tagged multimodal vision/video/audio blocks.
 - **Full Multimodal Omni Runtime (Zero GPU):** Standalone PyTorch CPU BF16 encoders/decoders (zero `trust_remote_code`) for images, videos (+ soundtrack), 16 kHz audio input, and 24 kHz WAV speech output (`modalities: ["text", "audio"]`).
 - **Native Decisions API (`POST /api/v1/decide`):** Implements the [TypeSafe / Jev Decisions API](https://jevtypesafeai.com/decision-api) over `d1-Omni-2B` using native C bidirectional `"set"` full-attention (`so4_engine_d1_forward`, `output_tokens = 0`) for parallel `choice`, `score`, `noul`, `text` / `number` JSON-pointer extraction, `multiple`, `estimate`, vision `box` grounding, and native audio classification in **`~36 ms/decision`**.
-- **Automatic Three-Way Hot-Swap:** Transparently swaps between `LFM3-Omni-2B`, `LFM3-1.7B`, and `d1-Omni-2B` in **`~2.8 s`** based on the incoming request's `model` field or `/api/v1/decide` route.
+- **Sub-Second & 1 ms Three-Way Hot-Swap:** Persistent shared XDNA2 context + cached AIE2P ELFs support both **Low-RAM Warm-Swap** (`--max-resident 1 --preload-all`, **`~235–315 ms`**, `4.47 GiB` RSS, single NPU weight slab + KV pool) and **Instant Resident Pool** (`--max-resident 3 --preload-all`, **`1.0–1.2 ms`**, `5.36 GiB` RSS, preserves Radix Prefix Caches across swaps).
 
 ---
 
@@ -89,12 +89,18 @@ hf download hstolte/d1-Omni-2B-HTR-SO4   --local-dir models/d1-Omni-2B-HTR-SO4
 ### 4. Start the Server
 
 ```bash
+# Low-RAM fast warm-swap (~235–315 ms, ~4.5 GiB RSS, single NPU slab):
 python3 openai_server.py \
   --host 0.0.0.0 \
   --port 8098 \
   --model LFM3-Omni-2B \
   --kv-dtype int8 \
-  --kv-blocks 2048
+  --kv-blocks 2048 \
+  --max-resident 1 \
+  --preload-all
+
+# Or instant 1 ms resident pool (~5.4 GiB RSS, keeps all 3 prefix caches hot):
+# python3 openai_server.py --model LFM3-Omni-2B --kv-dtype int8 --max-resident 3 --preload-all
 ```
 
 Check health:

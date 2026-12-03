@@ -215,6 +215,25 @@ int xdna_buf_write(void* buf_handle, size_t offset, const void* src, size_t len)
   return check_status(iree_hal_buffer_map_write(b->buffer, offset, src, len), "map_write");
 }
 
+int xdna_buf_write_omp(void* buf_handle, size_t offset, const void* src, size_t len) {
+  xdna_buf_t* b = (xdna_buf_t*)buf_handle;
+  if (!b) return -1;
+  if (b->mapped) {
+    uint8_t* dst = (uint8_t*)b->host_ptr + offset;
+    const uint8_t* s = (const uint8_t*)src;
+    const size_t chunk = 16u * 1024u * 1024u;
+    size_t n_chunks = (len + chunk - 1u) / chunk;
+    #pragma omp parallel for schedule(static)
+    for (size_t c = 0; c < n_chunks; ++c) {
+      size_t off = c * chunk;
+      size_t sz = (off + chunk <= len) ? chunk : (len - off);
+      memcpy(dst + off, s + off, sz);
+    }
+    return check_status(iree_hal_buffer_mapping_flush_range(&b->mapping, offset, len), "flush");
+  }
+  return xdna_buf_write(buf_handle, offset, src, len);
+}
+
 int xdna_buf_read(void* buf_handle, size_t offset, void* dst, size_t len) {
   xdna_buf_t* b = (xdna_buf_t*)buf_handle;
   if (!b) return -1;

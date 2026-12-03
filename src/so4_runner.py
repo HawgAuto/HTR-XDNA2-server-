@@ -70,46 +70,28 @@ class NgramDraftProposer:
         return out
 
 
-class So4NpuModel:
-    def __init__(self, model_dir, tokenizer_path=None, kernel_dir="kernels/so4", max_seq=2048):
-        self.model_dir = model_dir
-        with open(os.path.join(model_dir, "manifest_so4.json")) as f:
-            self.manifest = json.load(f)
-        self.cfg = self.manifest["config"]
-        self.matrices = self.manifest["matrices"]
-        self.params = dict(np.load(os.path.join(model_dir, "params_so4.npz")))
-        self._keepalive = []
-
-        tok_p = tokenizer_path or os.path.join(model_dir, "tokenizer.json")
-        self.tok = Tokenizer.from_file(tok_p) if os.path.exists(tok_p) else None
-
-        self.vocab_size = self.cfg["vocab_size"]
-        self.H = self.cfg["hidden_size"]
-        # Read ACTUAL intermediate_size from L0.w2 shape (handles LFM2.5 block_auto_adjust_ff_dim=True!)
-        self.I = self.matrices["L0.w2"]["shape"][1]
-        self.n_layers = self.cfg["num_hidden_layers"]
-        self.n_heads = self.cfg["num_attention_heads"]
-        self.n_kv = self.cfg["num_key_value_heads"]
-        self.head_dim = self.cfg.get("head_dim", self.H // self.n_heads)
-        self.conv_k = self.cfg.get("conv_L_cache", 7)
-        self.sliding_window = self.cfg.get("sliding_window", 0) or 0
-        self.use_sandwich = 1 if self.cfg.get("use_sandwich_norm", False) else 0
-        self.eps = float(self.cfg.get("norm_eps", self.cfg.get("rms_norm_eps", 1e-5)))
-        self.vocab_pad = self.matrices["lm_head"]["shape"][0] if "lm_head" in self.matrices else ((self.vocab_size + 511) // 512) * 512
-        self.layer_types = self.cfg.get("layer_types", ["full_attention"] * self.n_layers)
-
-        emb_path = os.path.join(model_dir, "embed_tokens.bf16.bin")
-        self.emb_mm = np.memmap(emb_path, dtype=np.uint16, mode="r", shape=(self.vocab_size, self.H))
-
+class SharedXdnaRuntime:
+    """Persistent XDNA2 HAL context + compiled .xdna ELF cache shared across all models."""
+    def __init__(self, kernel_dir: str = "kernels/so4", hal_path: str | None = None):
+        self.kernel_dir = kernel_dir
+        self.i8_dir = os.path.join(os.path.dirname(kernel_dir.rstrip("/\\")), "i8")
         _repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         _hal_candidates = [
+            hal_path or "",
             os.environ.get("XDNA_HAL_LIB", ""),
             os.path.join(_repo_root, "libxdna_hal.so"),
             "./libxdna_hal.so",
         ]
-        _hal_path = next((p for p in _hal_candidates if p and os.path.exists(p)), "./libxdna_hal.so")
-        lib = ctypes.CDLL(_hal_path)
+        _hal = next((p for p in _hal_candidates if p and os.path.exists(p)), "./libxdna_hal.so")
+        lib = ctypes.CDLL(_hal)
         self.lib = lib
+        self._bind_lib(lib)
+        self.ctx = lib.xdna_open(b"xdna://0?columns=8")
+        assert self.ctx, "Failed to open xdna://0?columns=8"
+        self.execs: dict = {}
+
+    @staticmethod
+    def _bind_lib(lib: ctypes.CDLL) -> None:
         lib.xdna_open.argtypes = [ctypes.c_char_p]; lib.xdna_open.restype = ctypes.c_void_p
         lib.xdna_close.argtypes = [ctypes.c_void_p]
         lib.xdna_load_elf.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]; lib.xdna_load_elf.restype = ctypes.c_void_p
@@ -117,6 +99,9 @@ class So4NpuModel:
         lib.xdna_alloc.argtypes = [ctypes.c_void_p, ctypes.c_size_t]; lib.xdna_alloc.restype = ctypes.c_void_p
         lib.xdna_free.argtypes = [ctypes.c_void_p]
         lib.xdna_buf_write.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t]; lib.xdna_buf_write.restype = ctypes.c_int
+        if hasattr(lib, "xdna_buf_write_omp"):
+            lib.xdna_buf_write_omp.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t]
+            lib.xdna_buf_write_omp.restype = ctypes.c_int
 
         lib.so4_engine_create.argtypes = [
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
@@ -125,6 +110,10 @@ class So4NpuModel:
             ctypes.c_int, ctypes.c_float, ctypes.c_int
         ]
         lib.so4_engine_create.restype = ctypes.c_void_p
+        if hasattr(lib, "so4_engine_set_runtime_cfg"):
+            lib.so4_engine_set_runtime_cfg.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_float]
+        if hasattr(lib, "so4_engine_update_lut"):
+            lib.so4_engine_update_lut.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
         lib.so4_engine_set_globals.argtypes = [
             ctypes.c_void_p, ctypes.c_void_p,
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
@@ -162,107 +151,209 @@ class So4NpuModel:
         lib.so4_engine_step_m8.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
         lib.so4_engine_prefill.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
 
-        self.ctx = lib.xdna_open(b"xdna://0?columns=8")
-        assert self.ctx, "Failed to open xdna://0?columns=8"
+    def get_exec(self, kind: str, N: int, K: int):
+        key = (kind, N, K)
+        if key in self.execs:
+            return self.execs[key]
+        if kind == "i8_pf512":
+            fn = f"i8_pf512_{N}x{K}"
+            p = os.path.join(self.i8_dir, f"{fn}.xdna")
+        elif kind == "i8_pf512_128":
+            fn = f"i8_pf512_128_{N}x{K}"
+            p = os.path.join(self.i8_dir, f"{fn}.xdna")
+        else:
+            fn = f"so4_{kind}_{N}x{K}"
+            p = os.path.join(self.kernel_dir, f"{fn}.xdna")
+        if not os.path.exists(p):
+            self.execs[key] = None
+            return None
+        ex = self.lib.xdna_load_elf(self.ctx, p.encode(), fn.encode())
+        assert ex, f"Failed to load {p}"
+        self.execs[key] = ex
+        return ex
 
+    def get_split_exec(self, N_npu: int, N_tot: int, K: int):
+        key = ("dec_split", N_npu, N_tot, K)
+        if key in self.execs:
+            return self.execs[key]
+        fn = f"so4_dec32_s{N_npu}of{N_tot}x{K}"
+        p = os.path.join(self.kernel_dir, f"{fn}.xdna")
+        if not os.path.exists(p):
+            self.execs[key] = None
+            return None
+        ex = self.lib.xdna_load_elf(self.ctx, p.encode(), fn.encode())
+        assert ex, f"Failed to load {p}"
+        self.execs[key] = ex
+        return ex
+
+    def write_slab(self, w_slab, w_mm: np.ndarray, w_size: int) -> None:
+        if hasattr(self.lib, "xdna_buf_write_omp"):
+            rc = self.lib.xdna_buf_write_omp(w_slab, 0, w_mm.ctypes.data, w_size)
+        else:
+            rc = self.lib.xdna_buf_write(w_slab, 0, w_mm.ctypes.data, w_size)
+        assert rc == 0, f"slab write failed rc={rc}"
+
+    def close(self) -> None:
+        if self.ctx:
+            for ex in self.execs.values():
+                if ex:
+                    self.lib.xdna_free_elf(ex)
+            self.execs.clear()
+            self.lib.xdna_close(self.ctx)
+            self.ctx = None
+
+
+class ModelWeightAssets:
+    """Lightweight CPU/mmap asset bundle for one SO4-3.00 checkpoint (~10 MB RAM + OS page-cached mmaps)."""
+    def __init__(self, model_dir: str, max_seq: int = 2048):
+        self.model_dir = model_dir
+        self.max_seq = max_seq
+        with open(os.path.join(model_dir, "manifest_so4.json")) as f:
+            self.manifest = json.load(f)
+        self.cfg = self.manifest["config"]
+        self.matrices = self.manifest["matrices"]
+        raw_params = np.load(os.path.join(model_dir, "params_so4.npz"))
+        self.params = {k: np.ascontiguousarray(raw_params[k], dtype=np.float32) for k in raw_params.files}
+        raw_params.close()
+
+        self.vocab_size = self.cfg["vocab_size"]
+        self.H = self.cfg["hidden_size"]
+        self.I = self.matrices["L0.w2"]["shape"][1]
+        self.n_layers = self.cfg["num_hidden_layers"]
+        self.n_heads = self.cfg["num_attention_heads"]
+        self.n_kv = self.cfg["num_key_value_heads"]
+        self.head_dim = self.cfg.get("head_dim", self.H // self.n_heads)
+        self.conv_k = self.cfg.get("conv_L_cache", 7)
+        self.sliding_window = self.cfg.get("sliding_window", 0) or 0
+        self.use_sandwich = 1 if self.cfg.get("use_sandwich_norm", False) else 0
+        self.eps = float(self.cfg.get("norm_eps", self.cfg.get("rms_norm_eps", 1e-5)))
+        self.vocab_pad = self.matrices["lm_head"]["shape"][0] if "lm_head" in self.matrices else ((self.vocab_size + 511) // 512) * 512
+        self.layer_types = self.cfg.get("layer_types", ["full_attention"] * self.n_layers)
+
+        self.lut = np.ascontiguousarray(np.fromfile(os.path.join(model_dir, "lut_vldb4x32.bin"), dtype=np.uint8))
+        assert self.lut.nbytes == 16384
+        self.emb_mm = np.memmap(os.path.join(model_dir, "embed_tokens.bf16.bin"), dtype=np.uint16, mode="r", shape=(self.vocab_size, self.H))
         w_path = os.path.join(model_dir, "weights_so4.bin")
-        w_size = os.path.getsize(w_path)
+        self.w_size = os.path.getsize(w_path)
+        self.w_mm = np.memmap(w_path, dtype=np.uint8, mode="r", shape=(self.w_size,))
+
+        # Precompute RoPE tables once per model
+        rp = self.cfg.get("rope_parameters", {}) or {}
+        self.rope_sl_cos, self.rope_sl_sin = self._make_rope(rp, "sliding_attention", max_seq)
+        self.rope_fu_cos, self.rope_fu_sin = self._make_rope(rp, "full_attention", max_seq)
+
+        self.shape_sig = (
+            self.n_layers, self.H, self.I, self.n_heads, self.n_kv,
+            self.head_dim, self.vocab_size, self.vocab_pad, self.conv_k, self.w_size,
+        )
+
+    def _make_rope(self, rp: dict, lt: str, max_seq: int):
+        if isinstance(rp, dict) and lt in rp and isinstance(rp[lt], dict):
+            r = rp[lt]
+        elif isinstance(rp, dict) and "rope_theta" in rp:
+            r = rp
+        else:
+            r = {"rope_theta": self.cfg.get("rope_theta", 1000000.0), "partial_rotary_factor": 1.0}
+        half = self.head_dim // 2
+        n_rot = int(r.get("partial_rotary_factor", 1.0) * self.head_dim) // 2
+        inv = np.zeros(half, dtype=np.float32)
+        inv[:n_rot] = 1.0 / (float(r["rope_theta"]) ** (np.arange(0, n_rot * 2, 2, dtype=np.float32) / self.head_dim))
+        freqs = np.outer(np.arange(max_seq, dtype=np.float32), inv)
+        emb = np.concatenate([freqs, freqs], axis=-1)
+        return np.ascontiguousarray(np.cos(emb), dtype=np.float32), np.ascontiguousarray(np.sin(emb), dtype=np.float32)
+
+    def warm_page_cache(self) -> None:
+        """Fault weights_so4.bin into OS page cache so subsequent warm-swaps hit RAM speed."""
+        _ = int(self.w_mm[::4096].sum())
+
+
+class So4NpuModel:
+    def __init__(
+        self,
+        model_dir,
+        tokenizer_path=None,
+        kernel_dir="kernels/so4",
+        max_seq=2048,
+        shared_rt: SharedXdnaRuntime | None = None,
+        assets: ModelWeightAssets | None = None,
+    ):
+        self._owns_rt = shared_rt is None
+        self.rt = shared_rt if shared_rt is not None else SharedXdnaRuntime(kernel_dir=kernel_dir)
+        self.lib = self.rt.lib
+        self.ctx = self.rt.ctx
+        self.execs = self.rt.execs
+        self.max_seq = max_seq
+
+        if assets is None:
+            assets = ModelWeightAssets(model_dir, max_seq=max_seq)
+        self._apply_assets(assets, tokenizer_path=tokenizer_path)
+
         t0 = time.perf_counter()
-        self.w_slab = lib.xdna_alloc(self.ctx, w_size)
-        assert self.w_slab, f"xdna_alloc({w_size}) failed"
-        with open(w_path, "rb") as f:
-            off = 0
-            while off < w_size:
-                chunk = np.frombuffer(f.read(64 * 1024 * 1024), dtype=np.uint8)
-                assert lib.xdna_buf_write(self.w_slab, off, chunk.ctypes.data, chunk.nbytes) == 0
-                off += chunk.nbytes
-        print(f"[SO4] Loaded unified weights_so4.bin ({w_size/1e6:.1f} MB) in {time.perf_counter()-t0:.2f}s", flush=True)
+        self.w_slab = self.lib.xdna_alloc(self.ctx, self.assets.w_size)
+        assert self.w_slab, f"xdna_alloc({self.assets.w_size}) failed"
+        self.rt.write_slab(self.w_slab, self.assets.w_mm, self.assets.w_size)
+        print(f"[SO4] Loaded unified weights_so4.bin ({self.assets.w_size/1e6:.1f} MB) in {(time.perf_counter()-t0)*1e3:.1f}ms", flush=True)
 
-        lut = np.fromfile(os.path.join(model_dir, "lut_vldb4x32.bin"), dtype=np.uint8)
-        assert lut.nbytes == 16384
-
-        self.execs = {}
-        i8_dir = os.path.join(os.path.dirname(kernel_dir.rstrip("/")), "i8")
-        def get_exec(kind, N, K):
-            key = (kind, N, K)
-            if key in self.execs:
-                return self.execs[key]
-            if kind == "i8_pf512":
-                fn = f"i8_pf512_{N}x{K}"
-                p = os.path.join(i8_dir, f"{fn}.xdna")
-            elif kind == "i8_pf512_128":
-                fn = f"i8_pf512_128_{N}x{K}"
-                p = os.path.join(i8_dir, f"{fn}.xdna")
-            else:
-                fn = f"so4_{kind}_{N}x{K}"
-                p = os.path.join(kernel_dir, f"{fn}.xdna")
-            if not os.path.exists(p):
-                self.execs[key] = None
-                return None
-            ex = lib.xdna_load_elf(self.ctx, p.encode(), fn.encode())
-            assert ex, f"Failed to load {p}"
-            self.execs[key] = ex
-            return ex
-
-        self.eng = lib.so4_engine_create(
-            self.ctx, self.w_slab, lut.ctypes.data,
+        self.eng = self.lib.so4_engine_create(
+            self.ctx, self.w_slab, self.assets.lut.ctypes.data,
             self.n_layers, self.H, self.I, self.n_heads, self.n_kv, self.head_dim,
             self.vocab_size, self.vocab_pad, self.conv_k, self.sliding_window,
             self.use_sandwich, self.eps, max_seq
         )
         assert self.eng
+        self._bind_all_weights()
+        n_i8 = sum(1 for k, v in self.execs.items() if k[0] == "i8_pf512" and v)
+        n_128 = sum(1 for k, v in self.execs.items() if k[0] == "i8_pf512_128" and v)
+        print(f"[SO4] Engine ready! ({self.n_layers}L, H={self.H}, I={self.I}, V={self.vocab_size}) Loaded {len([v for v in self.execs.values() if v])} NPU kernels ({n_i8} i8_64, {n_128} i8_128).", flush=True)
 
-        # Build RoPE tables (supports both nested LFM3 dict and flat LFM2/LFM2.5 dict!)
-        rp = self.cfg.get("rope_parameters", {}) or {}
-        def make_rope(lt):
-            if isinstance(rp, dict) and lt in rp and isinstance(rp[lt], dict):
-                r = rp[lt]
-            elif isinstance(rp, dict) and "rope_theta" in rp:
-                r = rp
-            else:
-                r = {"rope_theta": self.cfg.get("rope_theta", 1000000.0), "partial_rotary_factor": 1.0}
-            half = self.head_dim // 2
-            n_rot = int(r.get("partial_rotary_factor", 1.0) * self.head_dim) // 2
-            inv = np.zeros(half, dtype=np.float32)
-            inv[:n_rot] = 1.0 / (float(r["rope_theta"]) ** (np.arange(0, n_rot * 2, 2, dtype=np.float32) / self.head_dim))
-            freqs = np.outer(np.arange(max_seq, dtype=np.float32), inv)
-            emb = np.concatenate([freqs, freqs], axis=-1)
-            c = np.ascontiguousarray(np.cos(emb), dtype=np.float32)
-            s = np.ascontiguousarray(np.sin(emb), dtype=np.float32)
-            self._keepalive.extend([c, s])
-            return c.ctypes.data, s.ctypes.data
+    def _apply_assets(self, assets: ModelWeightAssets, tokenizer_path=None, tokenizer=None) -> None:
+        self.assets = assets
+        self.model_dir = assets.model_dir
+        self.manifest = assets.manifest
+        self.cfg = assets.cfg
+        self.matrices = assets.matrices
+        self.params = assets.params
+        self.vocab_size = assets.vocab_size
+        self.H = assets.H
+        self.I = assets.I
+        self.n_layers = assets.n_layers
+        self.n_heads = assets.n_heads
+        self.n_kv = assets.n_kv
+        self.head_dim = assets.head_dim
+        self.conv_k = assets.conv_k
+        self.sliding_window = assets.sliding_window
+        self.use_sandwich = assets.use_sandwich
+        self.eps = assets.eps
+        self.vocab_pad = assets.vocab_pad
+        self.layer_types = assets.layer_types
+        self.emb_mm = assets.emb_mm
+        if tokenizer is not None:
+            self.tok = tokenizer
+        else:
+            tok_p = tokenizer_path or os.path.join(self.model_dir, "tokenizer.json")
+            self.tok = Tokenizer.from_file(tok_p) if os.path.exists(tok_p) else None
 
-        cs_sl, sn_sl = make_rope("sliding_attention")
-        cs_fu, sn_fu = make_rope("full_attention")
+    def shape_signature(self) -> tuple:
+        return self.assets.shape_sig
+
+    def _bind_all_weights(self) -> None:
+        lib = self.lib
+        get_exec = self.rt.get_exec
+        get_split_exec = self.rt.get_split_exec
 
         def fptr(k):
-            if k not in self.params: return 0
-            a = np.ascontiguousarray(self.params[k], dtype=np.float32)
-            self.params[k] = a
-            return a.ctypes.data
+            a = self.params.get(k)
+            return a.ctypes.data if a is not None else 0
 
         lm_info = self.matrices.get("lm_head")
         lm_ex = get_exec("dec32", lm_info["shape"][0], lm_info["shape"][1]) if lm_info else None
         lib.so4_engine_set_globals(
             self.eng, fptr("embedding_norm"),
-            cs_sl, sn_sl, cs_fu, sn_fu,
+            self.assets.rope_sl_cos.ctypes.data, self.assets.rope_sl_sin.ctypes.data,
+            self.assets.rope_fu_cos.ctypes.data, self.assets.rope_fu_sin.ctypes.data,
             lm_ex, lm_info["offset"] if lm_info else 0, lm_info["nbytes"] if lm_info else 0,
             fptr("lm_head.su"), fptr("lm_head.sv"), fptr("lm_head.rs")
         )
-
-        def get_split_exec(N_npu, N_tot, K):
-            key = ("dec_split", N_npu, N_tot, K)
-            if key in self.execs:
-                return self.execs[key]
-            fn = f"so4_dec32_s{N_npu}of{N_tot}x{K}"
-            p = os.path.join(kernel_dir, f"{fn}.xdna")
-            if not os.path.exists(p):
-                self.execs[key] = None
-                return None
-            ex = lib.xdna_load_elf(self.ctx, p.encode(), fn.encode())
-            assert ex, f"Failed to load {p}"
-            self.execs[key] = ex
-            return ex
 
         w13_split_n = int(os.environ.get("SO4_W13_SPLIT", "7168"))
         lm_split_n  = int(os.environ.get("SO4_LM_SPLIT", "80896"))
@@ -316,7 +407,6 @@ class So4NpuModel:
             w13_sp_ex = get_split_exec(w13_split_n, N_a[2], K_a[2]) if w13_split_n > 0 else None
             if w13_sp_ex:
                 lib.so4_engine_set_layer_split(self.eng, l, w13_sp_ex, w13_split_n)
-            # Heterogeneous Split-N Prefill (32-core XDNA2 NPU + 16-core Zen 5 6x4 VNNI concurrent!)
             in_sp = pf_conv_sp if lt_i == 0 else pf_qkv_sp
             if in_sp > 0 and in_sp < N_a[0]:
                 ex = get_exec("i8_pf512_128", in_sp, K_a[0])
@@ -327,9 +417,26 @@ class So4NpuModel:
             if pf_w13_sp > 0 and pf_w13_sp < N_a[2]:
                 ex = get_exec("i8_pf512_128", pf_w13_sp, K_a[2])
                 if ex: lib.so4_engine_set_layer_pf_split(self.eng, l, 2, ex, pf_w13_sp)
-        n_i8 = sum(1 for k, v in self.execs.items() if k[0] == "i8_pf512" and v)
-        n_128 = sum(1 for k, v in self.execs.items() if k[0] == "i8_pf512_128" and v)
-        print(f"[SO4] Engine ready! ({self.n_layers}L, H={self.H}, I={self.I}, V={self.vocab_size}) Loaded {len([v for v in self.execs.values() if v])} NPU kernels ({n_i8} i8_64, {n_128} i8_128).", flush=True)
+
+    def hot_rebind(self, assets: ModelWeightAssets, tokenizer=None) -> dict[str, float]:
+        """Low-RAM in-place warm-swap: reuses existing w_slab BO, scratch BOs, 28 ELFs, and KV pool."""
+        assert assets.shape_sig == self.shape_signature(), "Shape mismatch for in-place hot_rebind"
+        t0 = time.perf_counter()
+        self.rt.write_slab(self.w_slab, assets.w_mm, assets.w_size)
+        t1 = time.perf_counter()
+        self._apply_assets(assets, tokenizer=tokenizer)
+        if hasattr(self.lib, "so4_engine_set_runtime_cfg"):
+            self.lib.so4_engine_set_runtime_cfg(self.eng, self.sliding_window, self.use_sandwich, self.eps)
+        if hasattr(self.lib, "so4_engine_update_lut"):
+            self.lib.so4_engine_update_lut(self.eng, assets.lut.ctypes.data)
+        self._bind_all_weights()
+        self.lib.so4_engine_reset(self.eng)
+        t2 = time.perf_counter()
+        return {
+            "copy_ms": round((t1 - t0) * 1e3, 2),
+            "rebind_ms": round((t2 - t1) * 1e3, 2),
+            "total_ms": round((t2 - t0) * 1e3, 2),
+        }
 
     def embed(self, token_ids):
         arr = np.asarray(token_ids, dtype=np.int64)
@@ -425,11 +532,15 @@ class So4NpuModel:
         return gen[:n_tokens], dt, n_steps
 
     def close(self):
-        self.lib.so4_engine_destroy(self.eng)
-        for ex in self.execs.values():
-            if ex: self.lib.xdna_free_elf(ex)
-        self.lib.xdna_free(self.w_slab)
-        self.lib.xdna_close(self.ctx)
+        if getattr(self, "eng", None):
+            self.lib.so4_engine_destroy(self.eng)
+            self.eng = None
+        if getattr(self, "w_slab", None):
+            self.lib.xdna_free(self.w_slab)
+            self.w_slab = None
+        if self._owns_rt and self.rt is not None:
+            self.rt.close()
+            self.rt = None
 
 
 def main():

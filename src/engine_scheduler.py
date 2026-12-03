@@ -42,7 +42,7 @@ from chat_protocol import (
 )
 from d1_decision_runtime import D1DecisionRuntime
 from omni_runtime import OmniRuntime
-from so4_runner import NgramDraftProposer, So4NpuModel
+from so4_runner import ModelWeightAssets, NgramDraftProposer, SharedXdnaRuntime, So4NpuModel
 
 
 KV_BLOCK_SIZE = 16
@@ -664,6 +664,14 @@ class _ActiveSlot:
     first_token_emitted: bool = False
 
 
+@dataclass
+class _ResidentEngine:
+    spec: ModelSpec
+    npu: So4NpuModel
+    cache: RadixPrefixCache
+    conv_state_elems: int
+
+
 # ---------------------------------------------------------------------------
 # 5. Continuous Batching Engine Scheduler (Single Dedicated Worker Thread)
 # ---------------------------------------------------------------------------
@@ -680,6 +688,9 @@ class EngineScheduler:
         kv_dtype: str = "int8",
         auto_swap: bool = True,
         enable_spec: bool = True,
+        max_resident: int = 1,
+        warm_mm: bool = True,
+        preload_all: bool = False,
     ):
         self.repo_root = os.path.abspath(
             repo_root or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -698,12 +709,20 @@ class EngineScheduler:
             raise ValueError(f"kv_dtype must be 'int8' or 'bf16', got {kv_dtype!r}")
         self.auto_swap = auto_swap
         self.enable_spec = enable_spec
+        self.max_resident = max(1, int(max_resident))
+        self.warm_mm = bool(warm_mm)
+        self.preload_all = bool(preload_all)
 
         self.start_time = time.time()
         self._req_queue: queue.Queue[GenerationRequest | DecisionRequest | None] = queue.Queue()
         self._stop_flag = threading.Event()
         self._ready_event = threading.Event()
         self._init_error: Exception | None = None
+
+        self._shared_rt: SharedXdnaRuntime | None = None
+        self._assets_cache: dict[str, ModelWeightAssets] = {}
+        self._cpu_cache: dict[str, tuple[OmniRuntime, Tokenizer, D1DecisionRuntime | None]] = {}
+        self._resident: OrderedDict[str, _ResidentEngine] = OrderedDict()
 
         self.active_spec: ModelSpec | None = None
         self.npu: So4NpuModel | None = None
@@ -722,6 +741,8 @@ class EngineScheduler:
         self._total_decisions = 0
         self._total_generated_tokens = 0
         self._total_swaps = 0
+        self._last_swap_ms: float = 0.0
+        self._last_swap_mode: str = "init"
 
         self._worker = threading.Thread(target=self._run_loop, name="xdna-engine-scheduler", daemon=True)
 
@@ -769,16 +790,30 @@ class EngineScheduler:
                 "total_decisions": self._total_decisions,
                 "total_generated_tokens": self._total_generated_tokens,
                 "model_swaps": self._total_swaps,
+                "last_swap_ms": self._last_swap_ms,
+                "last_swap_mode": self._last_swap_mode,
+                "max_resident": self.max_resident,
+                "warm_mm": self.warm_mm,
+                "resident_models": list(self._resident.keys()),
                 "kv_cache": cstats,
             }
 
-    def _unload_model(self) -> None:
-        if self.npu is not None:
+    def _shutdown_all(self) -> None:
+        for b in list(self._resident.values()):
             try:
-                self.npu.close()
+                b.npu.close()
             except Exception as exc:
-                print(f"[SCHED] Warning closing NPU model: {exc}", flush=True)
-            self.npu = None
+                print(f"[SCHED] Warning closing resident NPU model {b.spec.canonical_id}: {exc}", flush=True)
+        self._resident.clear()
+        self._cpu_cache.clear()
+        self._assets_cache.clear()
+        if self._shared_rt is not None:
+            try:
+                self._shared_rt.close()
+            except Exception as exc:
+                print(f"[SCHED] Warning closing SharedXdnaRuntime: {exc}", flush=True)
+            self._shared_rt = None
+        self.npu = None
         self.omni = None
         self.d1 = None
         self.tokenizer = None
@@ -791,13 +826,11 @@ class EngineScheduler:
         if spec.custom_dir:
             return spec.custom_dir, spec.custom_dir
 
-        # 1. Unified single-directory HF checkpoint (e.g. models/LFM3-Omni-2B-HTR-SO4/)
         for cand_name in (spec.unified_dirname, spec.canonical_id):
             cand = os.path.join(self.models_dir, cand_name)
             if os.path.exists(os.path.join(cand, "manifest_so4.json")) and os.path.exists(os.path.join(cand, "tokenizer.json")):
                 return cand, cand
 
-        # 2. Legacy split layout (models/<name>-so4-v1/ + models/<name>/)
         so4_split = os.path.join(self.models_dir, spec.so4_relpath)
         hf_split = os.path.join(self.models_dir, spec.hf_relpath)
         if os.path.exists(os.path.join(so4_split, "manifest_so4.json")) and os.path.exists(os.path.join(hf_split, "tokenizer.json")):
@@ -812,57 +845,171 @@ class EngineScheduler:
             f"Could not find SO4-3.00 checkpoint for {spec.canonical_id} in {self.models_dir}.{hint}"
         )
 
-    def _load_model(self, spec: ModelSpec) -> None:
-        if self.active_spec is not None and self.active_spec.canonical_id == spec.canonical_id:
+    def _ensure_shared_rt(self) -> SharedXdnaRuntime:
+        if self._shared_rt is None:
+            kern_dir = os.path.join(self.repo_root, "kernels", "so4")
+            hal_path = os.path.join(self.repo_root, "libxdna_hal.so")
+            self._shared_rt = SharedXdnaRuntime(kernel_dir=kern_dir, hal_path=hal_path)
+            _bind_paged_c_api(self._shared_rt.lib)
+        return self._shared_rt
+
+    def _get_assets(self, spec: ModelSpec) -> tuple[ModelWeightAssets, str]:
+        so4_dir, hf_dir = self._resolve_model_dirs(spec)
+        cid = spec.canonical_id
+        assets = self._assets_cache.get(cid)
+        if assets is None:
+            assets = ModelWeightAssets(so4_dir, max_seq=self.max_seq)
+            self._assets_cache[cid] = assets
+        return assets, hf_dir
+
+    def _get_cpu_components(self, spec: ModelSpec, hf_dir: str, npu: So4NpuModel) -> tuple[OmniRuntime, Tokenizer, D1DecisionRuntime | None]:
+        cid = spec.canonical_id
+        cached = self._cpu_cache.get(cid)
+        if cached is not None:
+            omni, tok, d1 = cached
+            if d1 is not None:
+                d1.npu = npu
+            return omni, tok, d1
+        tok_path = os.path.join(hf_dir, "tokenizer.json")
+        omni = OmniRuntime(hf_dir, num_threads=16)
+        tok = Tokenizer.from_file(tok_path)
+        d1 = D1DecisionRuntime(hf_dir, npu, omni) if (spec.has_d1 or cid == "d1-Omni-2B") else None
+        if self.warm_mm:
+            self._cpu_cache[cid] = (omni, tok, d1)
+        return omni, tok, d1
+
+    def _new_prefix_cache(self, npu: So4NpuModel) -> RadixPrefixCache:
+        def _zero_blk(pb: int):
+            npu.lib.so4_engine_kv_zero_block(npu.eng, pb)
+        return RadixPrefixCache(self.num_kv_blocks, _zero_blk, max_conv_snapshots=128)
+
+    def _activate_bundle(self, bundle: _ResidentEngine, omni: OmniRuntime, tok: Tokenizer, d1: D1DecisionRuntime | None) -> None:
+        self.active_spec = bundle.spec
+        self.npu = bundle.npu
+        self.cache = bundle.cache
+        self._conv_state_elems = bundle.conv_state_elems
+        self.omni = omni
+        self.tokenizer = tok
+        self.d1 = d1
+        if d1 is not None:
+            d1.npu = bundle.npu
+        self._free_slot_ids = deque(range(self.max_batch))
+        self._active_slots.clear()
+
+    def _preload_all_models(self) -> None:
+        """Optionally pre-warm all installed shipped models at startup."""
+        default_sp = resolve_model_spec(self.default_model)
+        order = [sp for sp in MODEL_SPECS if sp.canonical_id != default_sp.canonical_id]
+        if self.max_resident >= len(MODEL_SPECS):
+            for sp in order:
+                try:
+                    self._resolve_model_dirs(sp)
+                except FileNotFoundError:
+                    continue
+                self._load_model(sp, count_swap=False)
+            self._load_model(default_sp, count_swap=False)
+        else:
+            # Low-RAM mode: pre-warm CPU multimodal towers, tokenizers, params, and OS page cache
+            for sp in order:
+                try:
+                    assets, hf_dir = self._get_assets(sp)
+                except FileNotFoundError:
+                    continue
+                t0 = time.perf_counter()
+                assets.warm_page_cache()
+                if self.warm_mm and self.npu is not None:
+                    self._get_cpu_components(sp, hf_dir, self.npu)
+                print(f"[SCHED] Pre-warmed {sp.canonical_id} CPU/page-cache in {(time.perf_counter() - t0) * 1e3:.0f}ms", flush=True)
+
+    def _load_model(self, spec: ModelSpec, count_swap: bool = True) -> None:
+        cid = spec.canonical_id
+        if self.active_spec is not None and self.active_spec.canonical_id == cid:
             return
         t0 = time.perf_counter()
-        if self.npu is not None:
-            print(f"[SCHED] Hot-swapping {self.active_spec.canonical_id} -> {spec.canonical_id}...", flush=True)
-            self._unload_model()
+        is_swap = self.active_spec is not None
+        prev_id = self.active_spec.canonical_id if is_swap else None
+        if is_swap and count_swap:
             self._total_swaps += 1
 
-        so4_dir, hf_dir = self._resolve_model_dirs(spec)
-        kern_dir = os.path.join(self.repo_root, "kernels", "so4")
+        # FAST PATH 1 (< 1 ms): Already resident on NPU!
+        if cid in self._resident:
+            self._resident.move_to_end(cid)
+            bundle = self._resident[cid]
+            _, hf_dir = self._resolve_model_dirs(spec)
+            omni, tok, d1 = self._get_cpu_components(spec, hf_dir, bundle.npu)
+            self._activate_bundle(bundle, omni, tok, d1)
+            dt_ms = (time.perf_counter() - t0) * 1e3
+            self._last_swap_ms = round(dt_ms, 2)
+            self._last_swap_mode = "resident_ptr"
+            print(f"[SCHED] Instant resident swap {prev_id} -> {cid} in {dt_ms:.2f}ms (prefix cache preserved!)", flush=True)
+            self._update_health_snapshot()
+            return
+
+        rt = self._ensure_shared_rt()
+        assets, hf_dir = self._get_assets(spec)
+
+        # FAST PATH 2 (~45-80 ms, Low-RAM): Reuse LRU NPU engine + w_slab BO + KV pool in-place!
+        if len(self._resident) >= self.max_resident:
+            evict_id, lru = self._resident.popitem(last=False)
+            if lru.npu.shape_signature() == assets.shape_sig:
+                omni, tok, d1 = self._get_cpu_components(spec, hf_dir, lru.npu)
+                timings = lru.npu.hot_rebind(assets, tokenizer=tok)
+                # Reset prefix cache over the reused KV pool
+                new_cache = self._new_prefix_cache(lru.npu)
+                ck1 = max(1, lru.npu.conv_k - 1)
+                bundle = _ResidentEngine(spec=spec, npu=lru.npu, cache=new_cache, conv_state_elems=lru.npu.n_layers * ck1 * lru.npu.H)
+                self._resident[cid] = bundle
+                self._activate_bundle(bundle, omni, tok, d1)
+                dt_ms = (time.perf_counter() - t0) * 1e3
+                self._last_swap_ms = round(dt_ms, 2)
+                self._last_swap_mode = "warm_rebind"
+                print(
+                    f"[SCHED] Low-RAM warm-swap {evict_id} -> {cid} in {dt_ms:.1f}ms "
+                    f"(copy={timings['copy_ms']}ms, rebind={timings['rebind_ms']}ms, kv_dtype={self.kv_dtype})",
+                    flush=True,
+                )
+                self._update_health_snapshot()
+                return
+            else:
+                # Different model dimensions: destroy LRU NPU engine cleanly, keep shared_rt alive
+                lru.npu.close()
+                gc.collect()
+
+        # COLD / NEW RESIDENT SLOT: Allocate engine on persistent SharedXdnaRuntime (reusing ctx + 28 ELFs!)
         tok_path = os.path.join(hf_dir, "tokenizer.json")
-
-        # Load NPU engine (libxdna_hal.so resolved from repo_root)
-        old_cwd = os.getcwd()
-        try:
-            os.chdir(self.repo_root)
-            npu = So4NpuModel(so4_dir, tokenizer_path=tok_path, kernel_dir=kern_dir, max_seq=self.max_seq)
-        finally:
-            os.chdir(old_cwd)
-
-        _bind_paged_c_api(npu.lib)
+        npu = So4NpuModel(
+            assets.model_dir,
+            tokenizer_path=tok_path,
+            kernel_dir=os.path.join(self.repo_root, "kernels", "so4"),
+            max_seq=self.max_seq,
+            shared_rt=rt,
+            assets=assets,
+        )
         npu.lib.so4_engine_set_kv_int8(npu.eng, 1 if self.kv_dtype == "int8" else 0)
         rc = npu.lib.so4_engine_init_paged(npu.eng, self.max_batch, self.num_kv_blocks)
         if rc != 0:
             npu.close()
             raise RuntimeError(f"so4_engine_init_paged failed with rc={rc}")
 
-        omni = OmniRuntime(hf_dir, num_threads=16)
-        tok = Tokenizer.from_file(tok_path)
-        d1 = D1DecisionRuntime(hf_dir, npu, omni) if (spec.has_d1 or spec.canonical_id == "d1-Omni-2B") else None
-
-        self.npu = npu
-        self.omni = omni
-        self.d1 = d1
-        self.tokenizer = tok
-        self.active_spec = spec
+        omni, tok, d1 = self._get_cpu_components(spec, hf_dir, npu)
         ck1 = max(1, npu.conv_k - 1)
-        self._conv_state_elems = npu.n_layers * ck1 * npu.H
-        self._free_slot_ids = deque(range(self.max_batch))
-        self._active_slots.clear()
+        bundle = _ResidentEngine(
+            spec=spec,
+            npu=npu,
+            cache=self._new_prefix_cache(npu),
+            conv_state_elems=npu.n_layers * ck1 * npu.H,
+        )
+        self._resident[cid] = bundle
+        self._activate_bundle(bundle, omni, tok, d1)
 
-        def _zero_blk(pb: int):
-            npu.lib.so4_engine_kv_zero_block(npu.eng, pb)
-
-        self.cache = RadixPrefixCache(self.num_kv_blocks, _zero_blk, max_conv_snapshots=128)
-        dt = time.perf_counter() - t0
+        dt_ms = (time.perf_counter() - t0) * 1e3
+        self._last_swap_ms = round(dt_ms, 2)
+        self._last_swap_mode = "cold_load" if is_swap else "init"
         print(
-            f"[SCHED] Ready: {spec.canonical_id} loaded in {dt:.2f}s "
+            f"[SCHED] Ready: {cid} loaded in {dt_ms / 1e3:.2f}s "
             f"(kv_dtype={self.kv_dtype}, max_seq={self.max_seq}, max_batch={self.max_batch}, "
-            f"kv_blocks={self.num_kv_blocks} = {self.num_kv_blocks * KV_BLOCK_SIZE} tok, d1={d1 is not None})",
+            f"kv_blocks={self.num_kv_blocks} = {self.num_kv_blocks * KV_BLOCK_SIZE} tok, "
+            f"resident={len(self._resident)}/{self.max_resident}, d1={d1 is not None})",
             flush=True,
         )
         self._update_health_snapshot()
@@ -1559,7 +1706,9 @@ class EngineScheduler:
 
     def _run_loop(self) -> None:
         try:
-            self._load_model(resolve_model_spec(self.default_model))
+            self._load_model(resolve_model_spec(self.default_model), count_swap=False)
+            if self.preload_all:
+                self._preload_all_models()
         except Exception as exc:
             self._init_error = exc
             self._ready_event.set()
@@ -1638,4 +1787,4 @@ class EngineScheduler:
             self._update_health_snapshot()
 
         # Clean shutdown: release XDNA2 NPU context!
-        self._unload_model()
+        self._shutdown_all()
