@@ -1,5 +1,11 @@
 # HTR-XDNA Server
 
+### Blazing fast. Zero GPU. No XRT.
+
+**Over 7,000 tok/s prefill. Up to 154.6 tok/s speculative decode. Your GPU stays free.**
+
+Built for AMD Strix Halo: an independent serving engine powered by HTR quantization and the native HRX / IREE XDNA runtime. See the benchmark table below for model-specific results and workload conditions.
+
 **Zero-GPU, OpenAI-compatible Multimodal & Decisions API inference server for AMD XDNA2 (Strix Halo) NPUs**, powered by the **HTR `SO4-3.00` (3.000 BPW)** trellis codec.
 
 Run fast local text, vision, video, speech (in/out), tool calling, and zero-token Decisions API models **100% on the 32-core XDNA2 NPU + Zen 5 CPU** — **without touching the iGPU (`/dev/kfd`, `/dev/dri`, ROCm)** — so your Radeon 8060S stays 100% free for heavy vLLM / diffusion / graphics workloads.
@@ -14,7 +20,9 @@ Run fast local text, vision, video, speech (in/out), tool calling, and zero-toke
 
 ## Highlights
 
-- **Beats Halogen on stock `Power Mode: Default`:** Over **`7,000 tok/s`** prefill (`M=1024`), **`65–72 tok/s`** single-sequence decode (`M=1`), **`73–155 tok/s`** lossless speculative decode (`M=8` n-gram + lookahead), and **`269.5 tok/s`** aggregate continuous batching (`B=8`).
+- **Fully independent of XRT:** No XRT libraries, SDK, or command-line tools in the serving path. The native C HAL uses the HRX / IREE XDNA runtime and `libamdf` to reach the Linux `amdxdna` driver. No GPU runtime required.
+
+- **Blazing-fast inference on stock `Power Mode: Default`:** Over **`7,000 tok/s`** prefill (`M=1024`), **`65–72 tok/s`** single-sequence decode (`M=1`), **`73–155 tok/s`** lossless speculative decode (`M=8` n-gram + lookahead), and **`269.5 tok/s`** aggregate continuous batching (`B=8`).
 - **3.000 BPW `SO4-3.00` Hardware-Native Codec:** `L=11` (`2,048`-state, `16 KiB`) `vldb.4x32` LUT + explicit sign separation + both-side RHT-128 + unified decode/prefill AIE2P weight slab (`weights_so4.bin`).
 - **Paged INT8 KV Cache (`--kv-dtype int8`, default):** **`1.91x` smaller KV RAM** (`188.7 KiB/block` vs `360 KiB/block` BF16; `32,768` cached tokens in `~377 MiB`) with **`-0.0011` PPL delta** (`cos = 0.999632`) and `0.00e+00` prefix-share / batch parity.
 - **Zero-Copy 16-Token Radix Prefix Caching:** Shares both paged KV blocks AND `639 KiB` hybrid ShortConv state snapshots across turns, including SHA-256-tagged multimodal vision/video/audio blocks.
@@ -43,7 +51,7 @@ Run fast local text, vision, video, speech (in/out), tool calling, and zero-toke
 ### 1. Prerequisites
 
 - **Hardware:** AMD Ryzen AI Max / Strix Halo (32-core XDNA2 / AIE2P NPU) with the Linux `amdxdna` driver (`/dev/accel/accel0`).
-- **Runtime dependency:** [`hrx-loom`](https://github.com/nod-ai/hrx-loom) / IREE XDNA runtime providing `libiree.so` and IREE runtime C headers (`iree/hal/api.h`) to build `libxdna_hal.so`.
+- **Runtime dependency:** [`hrx-loom`](https://github.com/ROCm/hrx-system) / IREE XDNA runtime providing `libiree.so` and IREE runtime C headers (`iree/hal/api.h`) to build `libxdna_hal.so`.
   - Pre-compiled AIE2P `.xdna` ELF kernels for all shipped LFM3 shapes are **already bundled** in `kernels/so4/` and `kernels/i8/` — you do **not** need `loom-compile` just to serve!
 - **System tools:** `gcc` (with AVX-512 + OpenMP), Python 3.10+, and `ffmpeg` (optional fallback for exotic audio/video containers).
 
@@ -228,8 +236,14 @@ python3 tests/test_decisions_e2e.py
 
 ---
 
+## Built with HRX / Loom
+
+**[HRX / Loom (`ROCm/hrx-system`)](https://github.com/ROCm/hrx-system)** is part of the tooling used to create HTR-XDNA Server: Loom compiles the AIE2P kernels, while its IREE-derived shared runtime and native AMD `libamdf` device layer underpin the XRT-free execution path. The `iree/` API names and `libiree.so` build dependency reflect that runtime lineage.
+
+The shipped kernel binaries mean **Loom compilation is not required just to serve the bundled shapes**. The compatible runtime library, headers for building the HAL, and Linux `amdxdna` driver are still required: **XRT-free does not mean driver-free or dependency-free.** See the [upstream project](https://github.com/ROCm/hrx-system) and [Loom documentation](https://rocm.github.io/hrx-system/loom/) for the compiler and runtime tooling.
+
 ## License & Acknowledgments
 
 - **Code in this repository:** [MIT License](LICENSE).
 - **Model weights:** Published `hstolte/*-HTR-SO4` checkpoints are quantized derivatives of [LiquidAI](https://huggingface.co/LiquidAI) LFM3 models and remain subject to the **LFM Open License v1.0** (`LICENSE` included in each model repository).
-- Built on **[`HawgAuto/HTR`](https://github.com/HawgAuto/HTR)** (`SO4-3.00` trellis codec), AMD `amdxdna`, and the IREE / `hrx-loom` AIE2P toolchain.
+- Built on **[`HawgAuto/HTR`](https://github.com/HawgAuto/HTR)** (`SO4-3.00` trellis codec), AMD `amdxdna`, and the **[HRX / Loom](https://github.com/ROCm/hrx-system)** compiler and IREE-derived runtime.
