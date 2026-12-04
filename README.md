@@ -12,6 +12,7 @@ Run fast local text, vision, video, speech (in/out), tool calling, and zero-toke
 
 - **Quantizer & Codec (`SO4-3.00`):** [`HawgAuto/HTR`](https://github.com/HawgAuto/HTR) (`htr/xdna_so4.py`, [`docs/XDNA_SO4.md`](https://github.com/HawgAuto/HTR/blob/main/docs/XDNA_SO4.md))
 - **Pre-Quantized Checkpoints on Hugging Face:**
+  - [`hstolte/Inkling-2-Mini-HTR-SO4`](https://huggingface.co/hstolte/Inkling-2-Mini-HTR-SO4) — 48L looped 128xTop-8 sparse MoE (`thinkingmachines/Inkling-2-Mini`), Reasoning (`<think>`) + Tool Calling (`~10.6 GiB`, Apache-2.0)
   - [`hstolte/LFM3-Omni-2B-HTR-SO4`](https://huggingface.co/hstolte/LFM3-Omni-2B-HTR-SO4) — Vision + Video + Audio In/Out (24 kHz WAV) + Tool Calling (`~2.15 GB`)
   - [`hstolte/LFM3-1.7B-HTR-SO4`](https://huggingface.co/hstolte/LFM3-1.7B-HTR-SO4) — Reasoning (`<think>`) + Tool Calling (`~1.13 GB`)
   - [`hstolte/d1-Omni-2B-HTR-SO4`](https://huggingface.co/hstolte/d1-Omni-2B-HTR-SO4) — System One / Jev Decisions API (`/api/v1/decide`) with text, JSON, vision `box`, and native audio (`~1.72 GB`)
@@ -29,6 +30,7 @@ Run fast local text, vision, video, speech (in/out), tool calling, and zero-toke
 - **Full Multimodal Omni Runtime (Zero GPU):** Standalone PyTorch CPU BF16 encoders/decoders (zero `trust_remote_code`) for images, videos (+ soundtrack), 16 kHz audio input, and 24 kHz WAV speech output (`modalities: ["text", "audio"]`).
 - **Native Decisions API (`POST /api/v1/decide`):** Implements the [TypeSafe / Jev Decisions API](https://jevtypesafeai.com/decision-api) over `d1-Omni-2B` using native C bidirectional `"set"` full-attention (`so4_engine_d1_forward`, `output_tokens = 0`) for parallel `choice`, `score`, `noul`, `text` / `number` JSON-pointer extraction, `multiple`, `estimate`, vision `box` grounding, and native audio classification in **`~36 ms/decision`**.
 - **Sub-Second & 1 ms Three-Way Hot-Swap:** Persistent shared XDNA2 context + cached AIE2P ELFs support both **Low-RAM Warm-Swap** (`--max-resident 1 --preload-all`, **`~235–315 ms`**, `4.47 GiB` RSS, single NPU weight slab + KV pool) and **Instant Resident Pool** (`--max-resident 3 --preload-all`, **`1.0–1.2 ms`**, `5.36 GiB` RSS, preserves Radix Prefix Caches across swaps).
+- **Wave 6 Sparse MoE Engine (`Inkling-2-Mini`, 48L Looped 128xTop-8 MoE):** Zero-copy on-NPU `SO4-3.00` prefill MoE (`so4_pf256`/`so4_pf512` with `srs_shift=5`), column-blocked BF16 `MessageGate` + L1D-resident BF16 `BlockAttnRes`, 2MB-hugepage symmetric INT8 KV cache (`vpdpbusd`, `3.14 GiB` for 32K tokens), and **True Multi-Slot Batched Prefill** (`2.26x` faster `8x64` burst, **`722.0 tok/s`** cold prefill at `N=1,879`, **`52.3 tok/s`** lossless `Spec M=8`, **`59.2 tok/s`** `B=8` E2E, `cos = 0.996785`).
 
 ---
 
@@ -39,6 +41,7 @@ Run fast local text, vision, video, speech (in/out), tool calling, and zero-toke
 | **`LFM3-1.7B` (`SO4-3.00`)** | `1.13 GB` | **`7,175 tok/s`** | **`67.0 tok/s`** | **`73.0 tok/s`** | **`10.9968`** | Thinking (`<think>`) + Tool Calling |
 | **`LFM3-Omni-2B` (`SO4-3.00`)** | `2.15 GB` | **`7,037 tok/s`** | **`71.5 tok/s`** | **`154.6 tok/s`** | `14.13` | Vision + Video + Audio In/Out (24 kHz WAV) |
 | **`d1-Omni-2B` (`SO4-3.00`)** | `1.72 GB` | **`7,062 tok/s`** | **`72.2 tok/s`** | — | — | `36.2 ms/decision`, Vision `box` IoU `0.87`, `output_tokens=0` |
+| **`Inkling-2-Mini` (`SO4-3.00`, Wave 6)** | `10.6 GiB` | **`722.0 tok/s`** (`N=1,879` HTTP) | **`20.3–23.6 tok/s`** | **`52.3 tok/s`** | `cos = 0.9968` | 48L looped 128xTop-8 MoE, INT8 KV (`3.14 GiB`/32K), `B=8` `59.2 tok/s` E2E, `102.6 ms` warm repeat |
 
 - **Continuous Batching (`B=8` concurrent streams, `LFM3-Omni-2B`):** `269.5 tok/s` aggregate decode throughput.
 - **KV Cache Compression (`--kv-dtype int8` vs `bf16`):** `3.7199` vs `3.7211` PPL (`Δ = -0.0011`), `1.91x` less KV RAM.
@@ -52,14 +55,14 @@ Run fast local text, vision, video, speech (in/out), tool calling, and zero-toke
 
 - **Hardware:** AMD Ryzen AI Max / Strix Halo (32-core XDNA2 / AIE2P NPU) with the Linux `amdxdna` driver (`/dev/accel/accel0`).
 - **Runtime dependency:** [`hrx-loom`](https://github.com/ROCm/hrx-system) / IREE XDNA runtime providing `libiree.so` and IREE runtime C headers (`iree/hal/api.h`) to build `libxdna_hal.so`.
-  - Pre-compiled AIE2P `.xdna` ELF kernels for all shipped LFM3 shapes are **already bundled** in `kernels/so4/` and `kernels/i8/` — you do **not** need `loom-compile` just to serve!
+  - Pre-compiled AIE2P `.xdna` ELF kernels for all shipped LFM3 and Inkling-2-Mini shapes are **already bundled** in `kernels/so4/`, `kernels/i8/`, and `kernels/inkling2/` — you do **not** need `loom-compile` just to serve!
 - **System tools:** `gcc` (with AVX-512 + OpenMP), Python 3.10+, and `ffmpeg` (optional fallback for exotic audio/video containers).
 
 ### 2. Clone, Install, and Build `libxdna_hal.so`
 
 ```bash
-git clone https://github.com/HawgAuto/htr-xdna-server.git
-cd htr-xdna-server
+git clone https://github.com/HawgAuto/HTR-NPU-Engine-.git
+cd HTR-NPU-Engine-
 
 python3 -m venv .venv
 source .venv/bin/activate
@@ -69,27 +72,32 @@ pip install -r requirements.txt
 IREE_HEADERS_DIR=/path/to/iree/runtime/src \
 LIBIREE_PATH=/path/to/libiree.so \
 bash scripts/build_hal.sh
+
+# Optional: build the native Inkling-2-Mini Wave 6 MoE engine (libinkling2_so4.so)
+bash scripts/build_inkling2.sh
 ```
 
 ### 3. Download Pre-Quantized `HTR-SO4` Models
 
 ```bash
-# Download all 3 models (or pass: omni | 1.7b | d1)
+# Download all 3 LFM3 models (or pass: omni | 1.7b | d1 | inkling2)
 bash scripts/download_models.sh all
+bash scripts/download_models.sh inkling2
 ```
 
 Or download individually via Hugging Face CLI:
 
 ```bash
-hf download hstolte/LFM3-Omni-2B-HTR-SO4 --local-dir models/LFM3-Omni-2B-HTR-SO4
-hf download hstolte/LFM3-1.7B-HTR-SO4    --local-dir models/LFM3-1.7B-HTR-SO4
-hf download hstolte/d1-Omni-2B-HTR-SO4   --local-dir models/d1-Omni-2B-HTR-SO4
+hf download hstolte/LFM3-Omni-2B-HTR-SO4   --local-dir models/LFM3-Omni-2B-HTR-SO4
+hf download hstolte/LFM3-1.7B-HTR-SO4      --local-dir models/LFM3-1.7B-HTR-SO4
+hf download hstolte/d1-Omni-2B-HTR-SO4     --local-dir models/d1-Omni-2B-HTR-SO4
+hf download hstolte/Inkling-2-Mini-HTR-SO4 --local-dir models/Inkling-2-Mini-HTR-SO4
 ```
 
 ### 4. Start the Server
 
 ```bash
-# Low-RAM fast warm-swap (~235–315 ms, ~4.5 GiB RSS, single NPU slab):
+# LFM3 / d1 (Low-RAM fast warm-swap: ~235–315 ms, ~4.5 GiB RSS, single NPU slab):
 python3 openai_server.py \
   --host 0.0.0.0 \
   --port 8098 \
@@ -101,6 +109,18 @@ python3 openai_server.py \
 
 # Or instant 1 ms resident pool (~5.4 GiB RSS, keeps all 3 prefix caches hot):
 # python3 openai_server.py --model LFM3-Omni-2B --kv-dtype int8 --max-resident 3 --preload-all
+
+# Inkling-2-Mini Wave 6 (48L looped 128xTop-8 MoE, INT8 KV, batched multi-slot prefill):
+ROCR_VISIBLE_DEVICES="" HIP_VISIBLE_DEVICES="" CUDA_VISIBLE_DEVICES="" \
+OMP_NUM_THREADS=16 OPENBLAS_NUM_THREADS=1 \
+python3 src/inkling2_server.py \
+  --host 0.0.0.0 \
+  --port 8101 \
+  --model-dir models/Inkling-2-Mini-HTR-SO4 \
+  --repo-root . \
+  --max-seq 8192 \
+  --kv-blocks 2048 \
+  --max-batch 8
 ```
 
 Check health:
@@ -223,9 +243,11 @@ See **[`docs/ADDING_MODELS.md`](docs/ADDING_MODELS.md)** for the full step-by-st
 | `src/d1_decision_runtime.py` | Native System One / Jev Decisions API runtime (`choice`, `score`, `noul`, `text`, `number`, `multiple`, `estimate`, `box`) |
 | `src/chat_protocol.py` | LFM3 prompt builder, multimodal placeholder expansion, streaming `<think>` & `<tool_call>` parser |
 | `src/so4_runner.py` | Low-level NPU engine loader, benchmark & perplexity runner |
-| `kernels/so4/`, `kernels/i8/` | Pre-compiled AIE2P `.xdna` ELF kernels for all shipped LFM3 shapes |
+| `src/inkling2_so4_engine.c`, `src/inkling2_runner.py`, `src/inkling2_server.py` | Wave 6 Inkling-2-Mini engine (48L looped 128xTop-8 MoE, on-NPU SO4 MoE prefill, INT8 KV `vpdpbusd`, column-blocked MessageGate, BF16 BlockAttnRes, multi-slot batched prefill, OpenAI server) |
+| `src/quantize_inkling2_so4.py`, `src/inkling2_pack.c`, `src/precompute_inkling2_wsum.c` | SO4-3.00 quantizer, unified slab packer, and VNNI row-sum precomputer for Inkling-2-Mini |
+| `kernels/so4/`, `kernels/i8/`, `kernels/inkling2/` | Pre-compiled AIE2P `.xdna` ELF kernels for all shipped LFM3 and Inkling-2-Mini shapes |
 | `kernels/generators/` | AIE2P kernel generators for compiling new `(N, K)` matrix shapes |
-| `scripts/build_hal.sh`, `scripts/download_models.sh` | Build and model-download helper scripts |
+| `scripts/build_hal.sh`, `scripts/build_inkling2.sh`, `scripts/download_models.sh` | Build and model-download helper scripts |
 | `tests/test_openai_e2e.py`, `tests/test_decisions_e2e.py` | End-to-end HTTP test suites (multimodal, prefix cache, `B=8` batching, tools, Decisions API, 3-way hot-swap) |
 | `docs/ADDING_MODELS.md` | Step-by-step guide to quantizing and bootstrapping other (non-LFM) models |
 
@@ -251,5 +273,5 @@ The shipped kernel binaries mean **Loom compilation is not required just to serv
 ## License & Acknowledgments
 
 - **Code in this repository:** [MIT License](LICENSE).
-- **Model weights:** Published `hstolte/*-HTR-SO4` checkpoints are quantized derivatives of [LiquidAI](https://huggingface.co/LiquidAI) LFM3 models and remain subject to the **LFM Open License v1.0** (`LICENSE` included in each model repository).
+- **Model weights:** Published LFM3/d1 `hstolte/*-HTR-SO4` checkpoints are quantized derivatives of [LiquidAI](https://huggingface.co/LiquidAI) LFM3 models (subject to **LFM Open License v1.0**); [`hstolte/Inkling-2-Mini-HTR-SO4`](https://huggingface.co/hstolte/Inkling-2-Mini-HTR-SO4) is a quantized derivative of [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (**Apache License 2.0**).
 - Built on **[`HawgAuto/HTR`](https://github.com/HawgAuto/HTR)** (`SO4-3.00` trellis codec), AMD `amdxdna`, and the **[HRX / Loom](https://github.com/ROCm/hrx-system)** compiler and IREE-derived runtime.

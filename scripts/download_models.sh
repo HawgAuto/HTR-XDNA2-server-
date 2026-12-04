@@ -24,11 +24,12 @@ case "$TARGET" in
     dl "hstolte/LFM3-1.7B-HTR-SO4"    "LFM3-1.7B-HTR-SO4"
     dl "hstolte/d1-Omni-2B-HTR-SO4"   "d1-Omni-2B-HTR-SO4"
     ;;
-  omni) dl "hstolte/LFM3-Omni-2B-HTR-SO4" "LFM3-Omni-2B-HTR-SO4" ;;
-  1.7b) dl "hstolte/LFM3-1.7B-HTR-SO4"    "LFM3-1.7B-HTR-SO4" ;;
-  d1)   dl "hstolte/d1-Omni-2B-HTR-SO4"   "d1-Omni-2B-HTR-SO4" ;;
+  omni)     dl "hstolte/LFM3-Omni-2B-HTR-SO4"   "LFM3-Omni-2B-HTR-SO4" ;;
+  1.7b)     dl "hstolte/LFM3-1.7B-HTR-SO4"      "LFM3-1.7B-HTR-SO4" ;;
+  d1)       dl "hstolte/d1-Omni-2B-HTR-SO4"     "d1-Omni-2B-HTR-SO4" ;;
+  inkling2) dl "hstolte/Inkling-2-Mini-HTR-SO4" "Inkling-2-Mini-HTR-SO4" ;;
   *)
-    echo "Usage: $0 [all|omni|1.7b|d1]" >&2
+    echo "Usage: $0 [all|omni|1.7b|d1|inkling2]" >&2
     exit 1
     ;;
 esac

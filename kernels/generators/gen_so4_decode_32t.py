@@ -258,7 +258,7 @@ def generate_decode_loom(func_name, n_passes, K, L=11):
     k_tiles_tot = K // 64    # 32 for K=2048, 120 for K=7680
     k_per_row = k_tiles_tot // 4 # 8 for K=2048, 30 for K=7680
     # Choose burst_kt so burst_bytes <= 12288 and divides k_per_row!
-    burst_kt = 8 if (k_per_row % 8 == 0) else (6 if (k_per_row % 6 == 0) else (4 if (k_per_row % 4 == 0) else 2))
+    burst_kt = next(d for d in (8, 6, 5, 4, 3, 2, 1) if k_per_row % d == 0)
     n_bursts = k_per_row // burst_kt # 1 for K=2048, 5 for K=7680!
     burst_bytes = burst_kt * 1536    # 12288B for K=2048, 9216B for K=7680!
     burst_x_bytes = burst_kt * 512   # 4096B for K=2048, 3072B for K=7680!
