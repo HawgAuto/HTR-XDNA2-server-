@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "platform_compat.h"
 #include "iree/async/frontier_tracker.h"
 #include "iree/async/util/proactor_pool.h"
 #include "iree/base/api.h"
@@ -319,7 +320,7 @@ static void prep_x_rht128_bfp16_2048(
   // Fast O(N log N) Walsh-Hadamard Transform (FWHT128): 7 butterfly stages = 896 ops vs 16384!
   (void)H128_T;
   const float inv_sqrt128 = 0.08838834764831844f; // 1.0 / sqrt(128.0)
-  float xt[8][2048] __attribute__((aligned(64)));
+  SO4_ALIGNED(64) float xt[8][2048];
   for (int m = 0; m < M; ++m) {
     const float* xm = x_in + (size_t)m * 2048;
     float sum_m = 0.0f;
@@ -489,7 +490,7 @@ static void prep_x_rht128_bfp16_k(
   const float inv_sqrt128 = 0.08838834764831844f;
   int n_hblks = K / 128;
   int k_blks = K / 8;
-  float xt[8][7680] __attribute__((aligned(64)));
+  SO4_ALIGNED(64) float xt[8][7680];
   for (int m = 0; m < M; ++m) {
     const float* xm = x_in + (size_t)m * K;
     float sum_m = 0.0f;

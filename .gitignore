@@ -1,7 +1,12 @@
 # Compiled artifacts & virtual environments
 libxdna_hal.so
+libxdna_hal.dll
 *.o
 *.so
+*.dll
+*.obj
+*.lib
+*.exp
 .venv/
 venv/
 __pycache__/

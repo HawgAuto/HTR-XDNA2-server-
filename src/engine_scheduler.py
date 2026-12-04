@@ -848,7 +848,7 @@ class EngineScheduler:
     def _ensure_shared_rt(self) -> SharedXdnaRuntime:
         if self._shared_rt is None:
             kern_dir = os.path.join(self.repo_root, "kernels", "so4")
-            hal_path = os.path.join(self.repo_root, "libxdna_hal.so")
+            hal_path = os.path.join(self.repo_root, "libxdna_hal" + (".dll" if os.name == "nt" else ".so"))
             self._shared_rt = SharedXdnaRuntime(kernel_dir=kern_dir, hal_path=hal_path)
             _bind_paged_c_api(self._shared_rt.lib)
         return self._shared_rt
