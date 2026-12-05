@@ -22,6 +22,9 @@ os.environ["HIP_VISIBLE_DEVICES"] = ""
 os.environ["CUDA_VISIBLE_DEVICES"] = ""
 os.environ.setdefault("OMP_NUM_THREADS", "16")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+# Windows: torch/oneDNN ship libomp140, the engine DLL links LLVM libomp. Both
+# initialize in-process, which trips OMP Error #15 unless this is set.
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 import argparse
 import asyncio

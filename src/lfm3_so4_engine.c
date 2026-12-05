@@ -8,7 +8,8 @@
 //  4. Register-resident AVX-512 ShortConv + 4-Query GQA-Group Tiled AVX-512 Flash-GQA
 //  5. Fused lm_head register-argmax for M=1..8 decode + zero-replay conv_step_hist rollback for lossless M=8 speculative decoding!
 
-#include <pthread.h>
+#include "platform_compat.h"
+#include "win_compat.h"
 
 #define SO4_MAX_LAYERS 64
 #define SO4_LUT_BYTES 16384
@@ -109,7 +110,7 @@ typedef struct {
   void* y_pf_w2;      // 512 * H * 2 (2 MiB dedicated w2 output -> enables zero-buf_I at M=512!)
 
   // v4/v5 CPU-Pipelined Pure-INT8 Turbo M=512 DMA buffers (2x Ping-Pong slots for 100% Async NPU/CPU Overlap!)
-  uint32_t cb_u32[2048] __attribute__((aligned(64))); // 8 KiB L1D-resident codebook (4 int8s per state!)
+  SO4_ALIGNED(64) uint32_t cb_u32[2048] ; // 8 KiB L1D-resident codebook (4 int8s per state!)
   void* w_i8_buf[2];          // 2 x max(N*K) ping-pong INT8 weight DMA buffers (~2 x 30 MiB)
   void* x_i8_k1[2];           // 2 x (4 x (H/64)*8K) (~2 x 1.0 MiB, ZERO LUT!)
   void* x_i8_k2[2];           // 2 x (4 x w2_pf512_passes x (I/64)*8K) (~2 x 15.0 MiB, ZERO LUT!)
@@ -272,7 +273,7 @@ static inline void so4_kv_i8_write_kv(so4_engine_t* e, int pb, int ai, int kv_h,
   float kamax = _mm512_reduce_max_ps(kmax);
   float ks = (kamax > 1e-12f) ? (kamax / 127.0f) : 1.0f;
   __m512 kinv = _mm512_set1_ps(1.0f / ks);
-  int8_t kq[128] __attribute__((aligned(64)));
+  SO4_ALIGNED(64) int8_t kq[128] ;
   int32_t ksum = 0;
   for (int i = 0; i < 8; ++i) {
     __m512i ki32 = _mm512_cvtps_epi32(_mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(kr[i], kinv), vlo), vhi));
@@ -295,7 +296,7 @@ static inline void so4_kv_i8_write_kv(so4_engine_t* e, int pb, int ai, int kv_h,
   float vamax = _mm512_reduce_max_ps(vmax);
   float vs = (vamax > 1e-12f) ? (vamax / 127.0f) : 1.0f;
   __m512 vinv = _mm512_set1_ps(1.0f / vs);
-  int8_t vq[128] __attribute__((aligned(64)));
+  SO4_ALIGNED(64) int8_t vq[128] ;
   for (int i = 0; i < 8; ++i) {
     __m512i vi32 = _mm512_cvtps_epi32(_mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(vr[i], vinv), vlo), vhi));
     _mm_storeu_si128((__m128i*)(vq + i * 16), _mm512_cvtepi32_epi8(vi32));
@@ -498,7 +499,7 @@ static void so4_dequant_slab_range(const uint8_t* __restrict__ so4_src,
       int8_t* out256 = dst + hi * 256;
       uint32_t prev = (uint32_t)(b64[63] & 7u) << 8;
       for (int ns = 0; ns < 4; ++ns) {
-        uint32_t tmp[16] __attribute__((aligned(64)));
+        SO4_ALIGNED(64) uint32_t tmp[16] ;
         const uint8_t* bp = b64 + ns * 16;
         for (int t = 0; t < 16; ++t) {
           uint32_t cur = (uint32_t)bp[t];
@@ -528,7 +529,7 @@ static void so4_dequant_slab_128_range(const uint8_t* __restrict__ so4_src,
                                        int8_t* __restrict__ w_vnni_dst,
                                        int n_passes_512, int k_tiles, int pf_split_n,
                                        size_t ti_begin, size_t ti_end) {
-  static const int8_t tr_vnni8x8_arr[64] __attribute__((aligned(64))) = {
+  SO4_ALIGNED(64) static const int8_t tr_vnni8x8_arr[64]  = {
      0, 8,16,24,  1, 9,17,25,  2,10,18,26,  3,11,19,27,
      4,12,20,28,  5,13,21,29,  6,14,22,30,  7,15,23,31,
     32,40,48,56, 33,41,49,57, 34,42,50,58, 35,43,51,59,
@@ -565,7 +566,7 @@ static void so4_dequant_slab_128_range(const uint8_t* __restrict__ so4_src,
           const uint8_t* sgn32 = p + 128 + hi * 32;
           uint32_t prev = (uint32_t)(b64[63] & 7u) << 8;
           for (int ns = 0; ns < 4; ++ns) {
-            uint32_t tmp[16] __attribute__((aligned(64)));
+            SO4_ALIGNED(64) uint32_t tmp[16] ;
             const uint8_t* bp = b64 + ns * 16;
             for (int t = 0; t < 16; ++t) {
               uint32_t cur = (uint32_t)bp[t];
@@ -599,7 +600,7 @@ static void so4_dequant_slab_128_range(const uint8_t* __restrict__ so4_src,
           const uint8_t* sgn32 = p + 128 + hi * 32;
           uint32_t prev = (uint32_t)(b64[63] & 7u) << 8;
           for (int ns = 0; ns < 4; ++ns) {
-            uint32_t tmp[16] __attribute__((aligned(64)));
+            SO4_ALIGNED(64) uint32_t tmp[16] ;
             const uint8_t* bp = b64 + ns * 16;
             for (int t = 0; t < 16; ++t) {
               uint32_t cur = (uint32_t)bp[t];
@@ -925,7 +926,7 @@ static void so4_precompute_w_sum_range(so4_engine_t* e, so4_lin_t* lin, int np_s
           const uint8_t* sgn32 = p + 128 + hi * 32;
           uint32_t prev = (uint32_t)(b64[63] & 7u) << 8;
           for (int ns = 0; ns < 4; ++ns) {
-            uint32_t tmp[16] __attribute__((aligned(64)));
+            SO4_ALIGNED(64) uint32_t tmp[16] ;
             const uint8_t* bp = b64 + ns * 16;
             for (int t = 0; t < 16; ++t) {
               uint32_t cur = (uint32_t)bp[t];
@@ -935,7 +936,7 @@ static void so4_precompute_w_sum_range(so4_engine_t* e, so4_lin_t* lin, int np_s
             uint64_t m64; memcpy(&m64, sgn32 + ns * 8, 8);
             __m512i w = _mm512_load_si512((const void*)tmp);
             w = _mm512_mask_sub_epi8(w, (__mmask64)m64, vzero, w);
-            int8_t wb[64] __attribute__((aligned(64)));
+            SO4_ALIGNED(64) int8_t wb[64] ;
             _mm512_store_si512((void*)wb, w);
             for (int k8 = 0; k8 < 8; ++k8)
               for (int n8 = 0; n8 < 8; ++n8)
@@ -1225,9 +1226,9 @@ static void so4_dec_prep_x_ex(so4_engine_t* e, const float* x_in, const float* s
   uint8_t* lx_ptr = (uint8_t*)so4_map_ptr(lx_buf);
   int q = (K / 64) / 4;
   int K4 = K / 4;
-  int8_t xq_tmp[8][SO4_MAX_K] __attribute__((aligned(64)));
+  SO4_ALIGNED(64) int8_t xq_tmp[8][SO4_MAX_K] ;
   for (int m = 0; m < M; ++m) {
-    float xrot[SO4_MAX_K] __attribute__((aligned(64)));
+    SO4_ALIGNED(64) float xrot[SO4_MAX_K] ;
     const float* xm = x_in + (size_t)m * K;
     __m512 vmax = _mm512_setzero_ps();
     const __m512 absm = _mm512_castsi512_ps(_mm512_set1_epi32(0x7FFFFFFF));
@@ -1304,13 +1305,13 @@ static void so4_dec_cpu_vnni_range(so4_engine_t* e, const so4_lin_t* lin,
   int k_tiles = K / 64;
   int b128_begin = np_begin * 4;
   int b128_end   = np_end * 4;
-  static const int8_t tr8x8_arr[64] __attribute__((aligned(64))) = {
+  SO4_ALIGNED(64) static const int8_t tr8x8_arr[64]  = {
      0, 8,16,24,32,40,48,56,  1, 9,17,25,33,41,49,57,
      2,10,18,26,34,42,50,58,  3,11,19,27,35,43,51,59,
      4,12,20,28,36,44,52,60,  5,13,21,29,37,45,53,61,
      6,14,22,30,38,46,54,62,  7,15,23,31,39,47,55,63
   };
-  static const int8_t rot1_arr[64] __attribute__((aligned(64))) = {
+  SO4_ALIGNED(64) static const int8_t rot1_arr[64]  = {
     63, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
     15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,
     31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,
@@ -1342,7 +1343,7 @@ static void so4_dec_cpu_vnni_range(so4_engine_t* e, const so4_lin_t* lin,
       int n_base = b128 * 128;
       const float* rs_p = lin->rs + n_base;
       const float* sv_p = lin->sv + n_base;
-      int32_t dots[8][128] __attribute__((aligned(64)));
+      SO4_ALIGNED(64) int32_t dots[8][128] ;
 
       if (M == 1) {
         const uint8_t* x0 = x_u8_slab[0];
@@ -1401,7 +1402,7 @@ static void so4_dec_cpu_vnni_range(so4_engine_t* e, const so4_lin_t* lin,
             }
           }
           for (int i = 0; i < 8; ++i) {
-            int32_t a16[16] __attribute__((aligned(64)));
+            SO4_ALIGNED(64) int32_t a16[16] ;
             _mm512_store_si512((void*)a16, acc[i]);
             int noff = dc * 64 + i * 8;
             for (int j = 0; j < 8; ++j)
@@ -1465,7 +1466,7 @@ static void so4_dec_cpu_vnni_range(so4_engine_t* e, const so4_lin_t* lin,
           }
           for (int m = 0; m < M; ++m) {
             for (int i = 0; i < 8; ++i) {
-              int32_t a16[16] __attribute__((aligned(64)));
+              SO4_ALIGNED(64) int32_t a16[16] ;
               _mm512_store_si512((void*)a16, acc[m][i]);
               int noff = dc * 64 + i * 8;
               for (int j = 0; j < 8; ++j)
@@ -1483,7 +1484,7 @@ static void so4_dec_cpu_vnni_range(so4_engine_t* e, const so4_lin_t* lin,
           v[vi] = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_load_si512((const void*)(dots[m] + vi * 16))), vrs);
         }
         so4_fwht128_regs(v);
-        float tmp128[128] __attribute__((aligned(64)));
+        SO4_ALIGNED(64) float tmp128[128] ;
         float* dst = y_out ? (y_out + (size_t)m * N + n_base) : tmp128;
         __m512 vmax = _mm512_set1_ps(-1e30f);
         for (int i = 0; i < 8; ++i) {
@@ -1523,12 +1524,12 @@ static void so4_dec_cpu_vnni_ex(so4_engine_t* e, const so4_lin_t* lin, const flo
   int kt_map[256];
   so4_build_kt_map(K, kt_map);
   float sx[8];
-  uint8_t x_u8_slab[8][SO4_MAX_K] __attribute__((aligned(64)));
+  SO4_ALIGNED(64) uint8_t x_u8_slab[8][SO4_MAX_K] ;
   const __m512 absm = _mm512_castsi512_ps(_mm512_set1_epi32(0x7FFFFFFF));
   const __m512 vlo = _mm512_set1_ps(-127.0f), vhi = _mm512_set1_ps(127.0f);
   for (int m = 0; m < M; ++m) {
-    float xrot[SO4_MAX_K] __attribute__((aligned(64)));
-    int8_t xq8[SO4_MAX_K] __attribute__((aligned(64)));
+    SO4_ALIGNED(64) float xrot[SO4_MAX_K] ;
+    SO4_ALIGNED(64) int8_t xq8[SO4_MAX_K] ;
     const float* xm = x_in + (size_t)m * K;
     __m512 vmax = _mm512_setzero_ps();
     for (int b = 0; b < K; b += 128) {
@@ -1584,7 +1585,7 @@ static void so4_dec_linear(so4_engine_t* e, const so4_lin_t* lin, const float* x
 
   // Concurrent Split-N Dispatch (M <= 8): 32-core NPU computes [0..dec_split_n) WHILE 16-core Zen 5 V8b_reg computes [dec_split_n..N)!
   int use_split = (e->hybrid_dec_enabled && M <= 8 && lin->dec_split_exec && lin->w_sum && lin->dec_split_n > 0 && lin->dec_split_n < N) ? 1 : 0;
-  uint8_t x_u8_slab[8][SO4_MAX_K] __attribute__((aligned(64)));
+  SO4_ALIGNED(64) uint8_t x_u8_slab[8][SO4_MAX_K] ;
   so4_dec_prep_x_ex(e, x_in, lin->su, M, K, lx_buf, row_b, dirty_p, sx, use_split ? x_u8_slab : NULL);
 
   double t1 = so4_now_s();
@@ -1662,7 +1663,7 @@ static void so4_dec_lm_head(so4_engine_t* e, const float* x_in, int M, float* lo
   size_t row_b = e->lx_dec_k1_row_bytes;
   float sx[8];
   int use_split = (e->hybrid_dec_enabled && M <= 8 && lin->dec_split_exec && lin->w_sum && lin->dec_split_n > 0 && lin->dec_split_n < N) ? 1 : 0;
-  uint8_t x_u8_slab[8][SO4_MAX_K] __attribute__((aligned(64)));
+  SO4_ALIGNED(64) uint8_t x_u8_slab[8][SO4_MAX_K] ;
   so4_dec_prep_x_ex(e, x_in, lin->su, M, K, lx_buf, row_b, &e->dec_dirty_k1, sx, use_split ? x_u8_slab : NULL);
 
   float best_val[8];
@@ -1730,7 +1731,7 @@ static void so4_dec_lm_head(so4_engine_t* e, const float* x_in, int M, float* lo
           }
         }
         so4_fwht128_regs(v);
-        float tmp128[128] __attribute__((aligned(64)));
+        SO4_ALIGNED(64) float tmp128[128] ;
         float* dst = logits_out ? (logits_out + (size_t)m * N + n_base) : tmp128;
         __m512 vmax = _mm512_set1_ps(-1e30f);
         for (int i = 0; i < 8; ++i) {
@@ -1833,17 +1834,17 @@ static void so4_pf_prep_x_slot_ex(so4_engine_t* e, const float* x_in, const floa
           continue;
         }
         int cnt = M - tm0; if (cnt > 8) cnt = 8;
-        int8_t xq8[8][SO4_MAX_K] __attribute__((aligned(64)));
+        SO4_ALIGNED(64) int8_t xq8[8][SO4_MAX_K] ;
         for (int dm = 0; dm < cnt; ++dm) {
           int m = tm0 + dm;
-          float tmp[SO4_MAX_K] __attribute__((aligned(64)));
+          SO4_ALIGNED(64) float tmp[SO4_MAX_K] ;
           const float* src = x_in + (size_t)m * K;
           if (norm_w) {
             so4_rmsnorm_row(src, norm_w, tmp, K, e->eps);
             src = tmp;
           }
           if (gate_proj && gate_dst) {
-            float g_raw[64] __attribute__((aligned(64)));
+            SO4_ALIGNED(64) float g_raw[64] ;
             for (int h = 0; h < nH; ++h) {
               const float* gw = gate_proj + (size_t)h * K;
               __m512 ga0 = _mm512_setzero_ps(), ga1 = _mm512_setzero_ps();
@@ -1865,7 +1866,7 @@ static void so4_pf_prep_x_slot_ex(so4_engine_t* e, const float* x_in, const floa
             }
             for (; h < nH; ++h) gd[h] = 1.0f / (1.0f + expf(-g_raw[h]));
           }
-          float xrot[SO4_MAX_K] __attribute__((aligned(64)));
+          SO4_ALIGNED(64) float xrot[SO4_MAX_K] ;
           __m512 vmax = _mm512_setzero_ps();
           const __m512 absm = _mm512_castsi512_ps(_mm512_set1_epi32(0x7FFFFFFF));
           for (int b = 0; b < K; b += 128) {
@@ -1962,6 +1963,55 @@ static inline void so4_pf_prep_x(so4_engine_t* e, const float* x_in, const float
   so4_pf_prep_x_slot(e, x_in, norm_w, su, M, K, use_512, use_i8, 0, need_u8, sx_out);
 }
 
+#if defined(_MSC_VER)
+static inline int32_t so4_ld32u(const void* p) { int32_t v; memcpy(&v, p, 4); return v; }
+
+// 4x-Unrolled k4 Zen 5 6x4 Register-Tiled AVX-512 VNNI Microkernel (0 ZMM spills, 4x less loop overhead!)
+static inline void so4_z5_vnni_6x4_u4(const uint8_t* x0, const uint8_t* x1, const uint8_t* x2,
+                                      const uint8_t* x3, const uint8_t* x4, const uint8_t* x5,
+                                      const int8_t* wp, const int32_t* wsum_p,
+                                      int32_t* y0, size_t y_stride, int k4_tot) {
+  __m512i acc[6][4];
+  for (int r = 0; r < 6; ++r)
+    for (int j = 0; j < 4; ++j)
+      acc[r][j] = _mm512_setzero_si512();
+
+  const uint8_t* xr[6] = { x0, x1, x2, x3, x4, x5 };
+  const int8_t* w = wp;
+  size_t kc = (size_t)(k4_tot >> 2);
+  while (kc--) {
+    for (int step = 0; step < 4; ++step) {
+      const int8_t* wb = w + step * 256;
+      __m512i xb0 = _mm512_set1_epi32(so4_ld32u(xr[0] + step * 4));
+      __m512i xb1 = _mm512_set1_epi32(so4_ld32u(xr[1] + step * 4));
+      __m512i xb2 = _mm512_set1_epi32(so4_ld32u(xr[2] + step * 4));
+      __m512i xb3 = _mm512_set1_epi32(so4_ld32u(xr[3] + step * 4));
+      __m512i xb4 = _mm512_set1_epi32(so4_ld32u(xr[4] + step * 4));
+      __m512i xb5 = _mm512_set1_epi32(so4_ld32u(xr[5] + step * 4));
+      for (int j = 0; j < 4; ++j) {
+        __m512i wj = _mm512_load_si512((const void*)(wb + j * 64));
+        acc[0][j] = _mm512_dpbusd_epi32(acc[0][j], xb0, wj);
+        acc[1][j] = _mm512_dpbusd_epi32(acc[1][j], xb1, wj);
+        acc[2][j] = _mm512_dpbusd_epi32(acc[2][j], xb2, wj);
+        acc[3][j] = _mm512_dpbusd_epi32(acc[3][j], xb3, wj);
+        acc[4][j] = _mm512_dpbusd_epi32(acc[4][j], xb4, wj);
+        acc[5][j] = _mm512_dpbusd_epi32(acc[5][j], xb5, wj);
+      }
+    }
+    w += 1024;
+    for (int r = 0; r < 6; ++r) xr[r] += 16;
+  }
+
+  int32_t* y = y0;
+  for (int r = 0; r < 6; ++r) {
+    for (int j = 0; j < 4; ++j) {
+      __m512i ws = _mm512_slli_epi32(_mm512_load_si512((const void*)(wsum_p + j * 16)), 7);
+      _mm512_storeu_si512((void*)(y + j * 16), _mm512_sub_epi32(acc[r][j], ws));
+    }
+    y = (int32_t*)((const unsigned char*)y + y_stride);
+  }
+}
+#else
 // 4x-Unrolled k4 Zen 5 6x4 Register-Tiled AVX-512 VNNI Microkernel (0 ZMM spills, 4x less loop overhead!)
 static inline void so4_z5_vnni_6x4_u4(const uint8_t* x0, const uint8_t* x1, const uint8_t* x2,
                                       const uint8_t* x3, const uint8_t* x4, const uint8_t* x5,
@@ -2073,6 +2123,7 @@ static inline void so4_z5_vnni_6x4_u4(const uint8_t* x0, const uint8_t* x1, cons
       "cc","memory"
   );
 }
+#endif
 
 // 16+ TOP/s Zen 5 6x4 Register-Tiled AVX-512 VNNI GEMM (4x-unrolled inline ASM -> GUARANTEED 0 ZMM SPILLS!)
 // Computes EXACT int32 Y[M, N_cpu] = X_u8 @ W_vnni64^T - 128 * w_sum!
@@ -2143,7 +2194,7 @@ static inline void so4_pf_z5_vnni_6x4(so4_engine_t* e, const so4_lin_t* lin,
 
 // 16-Core Parallel SO4 -> L3-Hot W_vnni64 Dequantizer (~0.08 ms for 2048x2048 op_out!)
 static void so4_deq_full_vnni_omp(so4_engine_t* e, const so4_lin_t* lin, int8_t* __restrict__ w_vnni_dst) {
-  static const int8_t tr_vnni8x8_arr[64] __attribute__((aligned(64))) = {
+  SO4_ALIGNED(64) static const int8_t tr_vnni8x8_arr[64]  = {
      0, 8,16,24,  1, 9,17,25,  2,10,18,26,  3,11,19,27,
      4,12,20,28,  5,13,21,29,  6,14,22,30,  7,15,23,31,
     32,40,48,56, 33,41,49,57, 34,42,50,58, 35,43,51,59,
@@ -2180,7 +2231,7 @@ static void so4_deq_full_vnni_omp(so4_engine_t* e, const so4_lin_t* lin, int8_t*
         const uint8_t* sgn32 = p + 128 + hi * 32;
         uint32_t prev = (uint32_t)(b64[63] & 7u) << 8;
         for (int ns = 0; ns < 4; ++ns) {
-          uint32_t tmp[16] __attribute__((aligned(64)));
+          SO4_ALIGNED(64) uint32_t tmp[16] ;
           const uint8_t* bp = b64 + ns * 16;
           for (int t = 0; t < 16; ++t) {
             uint32_t cur = (uint32_t)bp[t];
@@ -2225,8 +2276,8 @@ static void so4_pf_z5_opout_and_prep_w13(so4_engine_t* e, const so4_layer_t* L,
       #pragma omp parallel for schedule(static)
       for (int m = 0; m < Mc; ++m) {
         const float* src = bH_c + (size_t)m * H;
-        float xrot[4096] __attribute__((aligned(64)));
-        int8_t xq8[4096] __attribute__((aligned(64)));
+        SO4_ALIGNED(64) float xrot[4096] ;
+        SO4_ALIGNED(64) int8_t xq8[4096] ;
         __m512 vmax = _mm512_setzero_ps();
         const __m512 absm = _mm512_castsi512_ps(_mm512_set1_epi32(0x7FFFFFFF));
         for (int b = 0; b < H; b += 128) {
@@ -2292,13 +2343,13 @@ static void so4_pf_z5_opout_and_prep_w13(so4_engine_t* e, const so4_layer_t* L,
           continue;
         }
         int cnt = Mc - tm0; if (cnt > 8) cnt = 8;
-        int8_t xq8[8][4096] __attribute__((aligned(64)));
+        SO4_ALIGNED(64) int8_t xq8[8][4096] ;
         const __m512 absm = _mm512_castsi512_ps(_mm512_set1_epi32(0x7FFFFFFF));
         const __m512 vlo = _mm512_set1_ps(-127.0f), vhi = _mm512_set1_ps(127.0f);
         for (int dm = 0; dm < cnt; ++dm) {
           int m = tm0 + dm;
-          float row_tmp[4096] __attribute__((aligned(64)));
-          float xrot[4096] __attribute__((aligned(64)));
+          SO4_ALIGNED(64) float row_tmp[4096] ;
+          SO4_ALIGNED(64) float xrot[4096] ;
           __m512 vsc = _mm512_set1_ps(sx_op[m] * inv32);
           const int32_t* ym = e->y_i32_opout + (size_t)m * H;
           __m512 op_sq = _mm512_setzero_ps();
@@ -2490,7 +2541,7 @@ static void so4_pf_unpack_y_buf_ex(so4_engine_t* e, const so4_lin_t* lin, const 
       size_t pr_off = (size_t)pair * pair_stride + (size_t)rip * r_stride
                     + (use_i8 ? ((size_t)(mb >> 1) * 1024 + (size_t)(mb & 1) * 128) : ((size_t)mb * 512));
 
-      float row_tmp[8][4096] __attribute__((aligned(64)));
+      SO4_ALIGNED(64) float row_tmp[8][4096] ;
       for (int b128 = 0; b128 < n_blocks128; ++b128) {
         int n_base = b128 * 128;
         const float* rs_p = lin->rs + n_base;
@@ -2696,10 +2747,10 @@ static void so4_pf_w13_to_x2_nt(so4_engine_t* e, const so4_lin_t* w13, const so4
 
       // 2x smaller BF16 L2-resident xrot (123 KiB vs 246 KiB, 2x less L2 write/read!) + ZERO-SPILL ZMM allocation!
       int xrot_stride = I + 32;
-      uint16_t xrot_bf_buf[8 * (SO4_MAX_K + 32)] __attribute__((aligned(64)));
+      SO4_ALIGNED(64) uint16_t xrot_bf_buf[8 * (SO4_MAX_K + 32)] ;
       uint16_t* xrot_bf[8];
       for (int dm = 0; dm < 8; ++dm) xrot_bf[dm] = xrot_bf_buf + (size_t)dm * xrot_stride;
-      float vmax_arr[8][16] __attribute__((aligned(64)));
+      SO4_ALIGNED(64) float vmax_arr[8][16] ;
       float vsc_s[8];
       for (int dm = 0; dm < cnt; ++dm) {
         _mm512_store_ps(vmax_arr[dm], _mm512_setzero_ps());
@@ -2759,7 +2810,7 @@ static void so4_pf_w13_to_x2_nt(so4_engine_t* e, const so4_lin_t* w13, const so4
         }
         int w3_cpu_off = b128_3 * 128 - N_npu;
         // L1D-hot 512B scratch (ZERO 32-ZMM register spill across dm loop!)
-        float sv3_su2[128] __attribute__((aligned(64)));
+        SO4_ALIGNED(64) float sv3_su2[128] ;
         const __m512 vcpu_rel = _mm512_set1_ps(1.0f / (float)(1 << w13->pf_shift));
         for (int i = 0; i < 8; ++i)
           _mm512_store_ps(sv3_su2 + i * 16, _mm512_mul_ps(_mm512_loadu_ps(sv3 + i * 16), _mm512_loadu_ps(su2 + i * 16)));
@@ -2989,12 +3040,12 @@ static void so4_pf_w13_to_w2_megafused(so4_engine_t* e, const so4_lin_t* w13, co
                       + (use_i8 ? ((size_t)(mb_src >> 1) * 1024 + (size_t)(mb_src & 1) * 128) : ((size_t)mb_src * 512));
 
         // L1D-hot per-token buffer (30 KiB for I=7680 -> fits 100% in Zen 5 48 KiB L1D cache!)
-        int8_t xq8[8][SO4_MAX_K] __attribute__((aligned(64)));
+        SO4_ALIGNED(64) int8_t xq8[8][SO4_MAX_K] ;
         const __m512 absm = _mm512_castsi512_ps(_mm512_set1_epi32(0x7FFFFFFF));
         const __m512 vlo = _mm512_set1_ps(-127.0f), vhi = _mm512_set1_ps(127.0f);
 
         for (int dm = 0; dm < cnt; ++dm) {
-          float xrot[SO4_MAX_K] __attribute__((aligned(64)));
+          SO4_ALIGNED(64) float xrot[SO4_MAX_K] ;
           __m512 vmax = _mm512_setzero_ps();
           __m512 vsc = _mm512_set1_ps(sx_in[glob_m0 + dm] * shift_scale);
 
@@ -3231,8 +3282,8 @@ static void so4_pf_conv_to_u8_opout(so4_engine_t* e, int l, const float* bx_buf,
       srcs[k] = (t >= 0) ? (bx_buf + (size_t)t * H) : (st + (size_t)(ck1 + t) * H);
     }
     const float* cm = c_buf + (size_t)m * H;
-    float xrot[4096] __attribute__((aligned(64)));
-    int8_t xq8[4096] __attribute__((aligned(64)));
+    SO4_ALIGNED(64) float xrot[4096] ;
+    SO4_ALIGNED(64) int8_t xq8[4096] ;
     __m512 vmax = _mm512_setzero_ps();
     const __m512 absm = _mm512_castsi512_ps(_mm512_set1_epi32(0x7FFFFFFF));
     for (int b = 0; b < H; b += 128) {
@@ -3293,7 +3344,7 @@ static void so4_run_conv(so4_engine_t* e, int l, const float* bcx, float* out, i
 
   if (M >= 16 && !sh) {
     // Row-Major 16-Core Embarrassingly Parallel FIR Conv (ZERO 24 KiB L1D stride-aliasing, 1x sequential bcx read!)
-    float new_st[8][4096] __attribute__((aligned(64)));
+    SO4_ALIGNED(64) float new_st[8][4096] ;
     #pragma omp parallel for schedule(static)
     for (int m = 0; m < M; ++m) {
       const float* row_m = bcx + (size_t)m * 3 * H;
@@ -3386,13 +3437,13 @@ static void so4_run_gqa_ex(so4_engine_t* e, int l, const float* qkv, const float
     const float* row = qkv + (size_t)m * tot_qkv;
     const float* cp = cos_tbl + (size_t)p * Dh;
     const float* sp = sin_tbl + (size_t)p * Dh;
-    float tmp[256] __attribute__((aligned(64)));
+    SO4_ALIGNED(64) float tmp[256] ;
     if (use_i8_kv) {
       __m512 c0=_mm512_loadu_ps(cp+ 0), c1=_mm512_loadu_ps(cp+16), c2=_mm512_loadu_ps(cp+32), c3=_mm512_loadu_ps(cp+48);
       __m512 c4=_mm512_loadu_ps(cp+64), c5=_mm512_loadu_ps(cp+80), c6=_mm512_loadu_ps(cp+96), c7=_mm512_loadu_ps(cp+112);
       __m512 s0=_mm512_loadu_ps(sp+ 0), s1=_mm512_loadu_ps(sp+16), s2=_mm512_loadu_ps(sp+32), s3=_mm512_loadu_ps(sp+48);
       __m512 s4=_mm512_loadu_ps(sp+64), s5=_mm512_loadu_ps(sp+80), s6=_mm512_loadu_ps(sp+96), s7=_mm512_loadu_ps(sp+112);
-      float rot[128] __attribute__((aligned(64)));
+      SO4_ALIGNED(64) float rot[128] ;
       for (int h = 0; h < nH; ++h) {
         so4_rmsnorm_row(row + h * 128, L->q_norm, tmp, 128, e->eps);
         __m512 x0=_mm512_load_ps(tmp+ 0), x1=_mm512_load_ps(tmp+16), x2=_mm512_load_ps(tmp+32), x3=_mm512_load_ps(tmp+48);
@@ -3454,7 +3505,7 @@ static void so4_run_gqa_ex(so4_engine_t* e, int l, const float* qkv, const float
         __m512 r2=_mm512_fnmadd_ps(x6,s2,_mm512_mul_ps(x2,c2)), r3=_mm512_fnmadd_ps(x7,s3,_mm512_mul_ps(x3,c3));
         __m512 r4=_mm512_fmadd_ps (x0,s4,_mm512_mul_ps(x4,c4)), r5=_mm512_fmadd_ps (x1,s5,_mm512_mul_ps(x5,c5));
         __m512 r6=_mm512_fmadd_ps (x2,s6,_mm512_mul_ps(x6,c6)), r7=_mm512_fmadd_ps (x3,s7,_mm512_mul_ps(x7,c7));
-        uint32_t k_pairs[64] __attribute__((aligned(64)));
+        SO4_ALIGNED(64) uint32_t k_pairs[64] ;
         _mm512_store_si512((void*)(k_pairs +  0), (__m512i)_mm512_cvtne2ps_pbh(r1, r0));
         _mm512_store_si512((void*)(k_pairs + 16), (__m512i)_mm512_cvtne2ps_pbh(r3, r2));
         _mm512_store_si512((void*)(k_pairs + 32), (__m512i)_mm512_cvtne2ps_pbh(r5, r4));
@@ -3465,7 +3516,7 @@ static void so4_run_gqa_ex(so4_engine_t* e, int l, const float* qkv, const float
         const float* vsrc = row + qd + kvd + h * 128;
         uint32_t* vp_blk = so4_kv_v_blk(e, l, h, blk);
         for (int d16 = 0; d16 < 8; ++d16) {
-          uint16_t v16[16] __attribute__((aligned(32)));
+          SO4_ALIGNED(32) uint16_t v16[16] ;
           _mm256_store_si256((__m256i*)v16, (__m256i)_mm512_cvtneps_pbh(_mm512_loadu_ps(vsrc + d16 * 16)));
           uint16_t* dst16 = (uint16_t*)(vp_blk + (kpair * 8 + d16) * 16);
           for (int lane = 0; lane < 16; ++lane) dst16[lane * 2 + khalf] = v16[lane];
@@ -3622,7 +3673,7 @@ static void so4_run_gqa_ex(so4_engine_t* e, int l, const float* qkv, const float
         int blk_e = p_dm[bm - 1] >> 4;
 
         const uint32_t* q_bf[4][4];
-        float acc[4][4][128] __attribute__((aligned(64)));
+        SO4_ALIGNED(64) float acc[4][4][128] ;
         float max_s[4][4], sum_e[4][4];
         for (int dm = 0; dm < bm; ++dm) {
           for (int r = 0; r < 4; ++r) {
@@ -3678,7 +3729,7 @@ static void so4_run_gqa_ex(so4_engine_t* e, int l, const float* qkv, const float
               for (int r = 0; r < 4; ++r) s[dm][r] = _mm512_mul_ps(s[dm][r], vscale);
           }
 
-          uint32_t w_bf[4][4][8] __attribute__((aligned(64)));
+          SO4_ALIGNED(64) uint32_t w_bf[4][4][8] ;
           int all_unmasked = (t0_k >= ks_dm[bm - 1] && t1_k <= p_dm[0]) ? 1 : 0;
           for (int dm = 0; dm < bm; ++dm) {
             __mmask16 kmask = 0xFFFF;
@@ -3817,7 +3868,7 @@ static void so4_run_gqa_ex(so4_engine_t* e, int l, const float* qkv, const float
           }
           __m512 vw = _mm512_maskz_mov_ps(kmask, so4_fast_exp_avx512(_mm512_sub_ps(vs, _mm512_set1_ps(max_s))));
           sum_e += _mm512_reduce_add_ps(vw);
-          uint32_t w_bf[8] __attribute__((aligned(32)));
+          SO4_ALIGNED(32) uint32_t w_bf[8] ;
           _mm256_store_si256((__m256i*)w_bf, (__m256i)_mm512_cvtneps_pbh(vw));
           for (int kpair = 0; kpair < 8; ++kpair) {
             __m512bh vwp = (__m512bh)_mm512_set1_epi32((int)w_bf[kpair]);
@@ -3861,7 +3912,7 @@ static void so4_run_gqa_ex(so4_engine_t* e, int l, const float* qkv, const float
         int total_k = k_max - k_min + 1;
 
         const float* qp[4][4];
-        float acc[4][4][128] __attribute__((aligned(64)));
+        SO4_ALIGNED(64) float acc[4][4][128] ;
         float max_s[4][4], sum_e[4][4];
         for (int dm = 0; dm < bm; ++dm) {
           for (int r = 0; r < 4; ++r) {
@@ -3874,7 +3925,7 @@ static void so4_run_gqa_ex(so4_engine_t* e, int l, const float* qkv, const float
           int bk = total_k - blk; if (bk > 16) bk = 16;
           int t0_k = k_min + blk;
           int t1_k = t0_k + bk - 1;
-          float sc_blk[4][4][16] __attribute__((aligned(64)));
+          SO4_ALIGNED(64) float sc_blk[4][4][16] ;
 
           // QK^T: Load each K[t] (8 ZMMs = 128 floats) ONCE for all bm*4 = 16 queries!
           for (int j = 0; j < bk; ++j) {
@@ -3903,7 +3954,7 @@ static void so4_run_gqa_ex(so4_engine_t* e, int l, const float* qkv, const float
               for (int j = bk; j < 16; ++j) sc_blk[dm][r][j] = -1e30f;
 
           // Online softmax per (dm, r) with exact causal + sliding-window 16-bit mask!
-          float w_blk[4][4][16] __attribute__((aligned(64)));
+          SO4_ALIGNED(64) float w_blk[4][4][16] ;
           int all_unmasked = (t0_k >= ks_dm[bm - 1] && t1_k <= p_dm[0]) ? 1 : 0;
           __mmask16 full_m = (bk == 16) ? 0xFFFF : (uint16_t)((1u << bk) - 1u);
           for (int dm = 0; dm < bm; ++dm) {
@@ -4013,7 +4064,7 @@ static void so4_run_gqa_ex(so4_engine_t* e, int l, const float* qkv, const float
         const float* kc_h = kc + (size_t)kv_h * kv_head_stride;
         const float* vc_h = vc + (size_t)kv_h * kv_head_stride;
         const float* q_ptrs[8];
-        float acc[8][256] __attribute__((aligned(64)));
+        SO4_ALIGNED(64) float acc[8][256] ;
         float max_s[8], sum_e[8];
         for (int r = 0; r < rep; ++r) {
           q_ptrs[r] = e->q_rot + ((size_t)m * nH + h0 + r) * Dh;
@@ -4024,7 +4075,7 @@ static void so4_run_gqa_ex(so4_engine_t* e, int l, const float* qkv, const float
         for (int blk = 0; blk < total_k; blk += 16) {
           int bk = total_k - blk; if (bk > 16) bk = 16;
           int t0_k = k_start + blk;
-          float sc_blk[8][16] __attribute__((aligned(64)));
+          SO4_ALIGNED(64) float sc_blk[8][16] ;
           if (rep == 4) {
             const float* q0 = q_ptrs[0]; const float* q1 = q_ptrs[1];
             const float* q2 = q_ptrs[2]; const float* q3 = q_ptrs[3];
@@ -4058,7 +4109,7 @@ static void so4_run_gqa_ex(so4_engine_t* e, int l, const float* qkv, const float
           for (int j = bk; j < 16; ++j)
             for (int r = 0; r < rep; ++r) sc_blk[r][j] = -1e30f;
 
-          float w_blk[8][16] __attribute__((aligned(64)));
+          SO4_ALIGNED(64) float w_blk[8][16] ;
           __mmask16 kmask = (bk == 16) ? 0xFFFF : (uint16_t)((1u << bk) - 1u);
           for (int r = 0; r < rep; ++r) {
             __m512 vs = _mm512_load_ps(sc_blk[r]);
@@ -4130,14 +4181,14 @@ static void so4_run_gqa_ex(so4_engine_t* e, int l, const float* qkv, const float
         const float* vc_h = vc + (size_t)kv_h * kv_head_stride;
         int k_start = (sw > 0 && p >= sw) ? (p - sw + 1) : 0;
         const float* qh = e->q_rot + ((size_t)m * nH + h) * Dh;
-        float acc[256] __attribute__((aligned(64)));
+        SO4_ALIGNED(64) float acc[256] ;
         memset(acc, 0, (size_t)Dh * sizeof(float));
         float max_s = -1e30f, sum_e = 0.0f;
         int total_k = p - k_start + 1;
         for (int blk = 0; blk < total_k; blk += 16) {
           int bk = total_k - blk; if (bk > 16) bk = 16;
           int t0_k = k_start + blk;
-          float sc_blk[16] __attribute__((aligned(64)));
+          SO4_ALIGNED(64) float sc_blk[16] ;
           for (int j = 0; j < bk; ++j) {
             const float* kh = kc_h + (size_t)(t0_k + j) * Dh;
             __m512 da = _mm512_setzero_ps();
@@ -4159,7 +4210,7 @@ static void so4_run_gqa_ex(so4_engine_t* e, int l, const float* qkv, const float
           }
           __m512 vw = _mm512_maskz_mov_ps(kmask, so4_fast_exp_avx512(_mm512_sub_ps(vs, _mm512_set1_ps(max_s))));
           sum_e += _mm512_reduce_add_ps(vw);
-          float w_blk[16] __attribute__((aligned(64)));
+          SO4_ALIGNED(64) float w_blk[16] ;
           _mm512_store_ps(w_blk, vw);
           for (int j = 0; j < bk; ++j) {
             const float* vh = vc_h + (size_t)(t0_k + j) * Dh;
@@ -4246,8 +4297,8 @@ static void so4_pf_unpack_qkv_bf16(so4_engine_t* e, int l, const float* sx, int 
       size_t mp_off = (size_t)pair * pair_stride + (size_t)rip * r_stride + (size_t)mp * 1024;
       int blk = (start_pos + tm0_16) >> 4;
 
-      uint32_t k_tmp[4][16][64]  __attribute__((aligned(64)));
-      uint16_t v_tmp[4][16][128] __attribute__((aligned(64)));
+      SO4_ALIGNED(64) uint32_t k_tmp[4][16][64]  ;
+      SO4_ALIGNED(64) uint16_t v_tmp[4][16][128] ;
 
       // Loop m_half (0..1) -> head h -> dm (0..7): keeps y_raw, rs, sv 100% L1D-hot across all 8 tokens!
       for (int m_half = 0; m_half < 2; ++m_half) {
@@ -4455,13 +4506,13 @@ static void so4_pf_gqa_bf16_to_u8_opout(so4_engine_t* e, int l, const float* pre
     int blk_e = p_dm[bm - 1] >> 4;
     __m512 vscale = _mm512_set1_ps(scale);
     const __m512 absm = _mm512_castsi512_ps(_mm512_set1_epi32(0x7FFFFFFF));
-    float xrot[4][2048] __attribute__((aligned(64)));
+    SO4_ALIGNED(64) float xrot[4][2048] ;
     __m512 vmax[4] = { _mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps() };
 
     for (int kv_h = 0; kv_h < nKV; ++kv_h) {
       int h0 = kv_h * 4;
       const uint32_t* q_bf[4][4];
-      float acc[4][4][128] __attribute__((aligned(64)));
+      SO4_ALIGNED(64) float acc[4][4][128] ;
       float max_s[4][4], sum_e[4][4];
       for (int dm = 0; dm < bm; ++dm) {
         for (int r = 0; r < 4; ++r) {
@@ -4517,7 +4568,7 @@ static void so4_pf_gqa_bf16_to_u8_opout(so4_engine_t* e, int l, const float* pre
             for (int r = 0; r < 4; ++r) s[dm][r] = _mm512_mul_ps(s[dm][r], vscale);
         }
 
-        uint32_t w_bf[4][4][8] __attribute__((aligned(64)));
+        SO4_ALIGNED(64) uint32_t w_bf[4][4][8] ;
         int all_unmasked = (t0_k >= ks_dm[bm - 1] && t1_k <= p_dm[0]) ? 1 : 0;
         for (int dm = 0; dm < bm; ++dm) {
           __mmask16 kmask = 0xFFFF;
@@ -4629,7 +4680,7 @@ static void so4_pf_gqa_bf16_to_u8_opout(so4_engine_t* e, int l, const float* pre
       float sx_u = (amax > 1e-12f) ? (amax / 127.0f) : 1.0f;
       sx_op_out[m] = sx_u * 0.08838834764831845f;
       __m512 vinv = _mm512_set1_ps(1.0f / sx_u);
-      int8_t xq8[2048] __attribute__((aligned(64)));
+      SO4_ALIGNED(64) int8_t xq8[2048] ;
       for (int k = 0; k < H; k += 16) {
         __m512 xf = _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(_mm512_load_ps(xrot[dm] + k), vinv), vlo), vhi);
         _mm_storeu_si128((__m128i*)(xq8 + k), _mm512_cvtepi32_epi8(_mm512_cvtps_epi32(xf)));
@@ -5486,7 +5537,7 @@ static void so4_run_gqa_batch(so4_engine_t* e, int l, const int* slot_ids,
     const float* row = qkv + (size_t)m * tot_qkv;
     const float* cp = cos_tbl + (size_t)p * 128;
     const float* sp = sin_tbl + (size_t)p * 128;
-    float tmp[128] __attribute__((aligned(64)));
+    SO4_ALIGNED(64) float tmp[128] ;
     __m512 c0=_mm512_loadu_ps(cp+ 0), c1=_mm512_loadu_ps(cp+16), c2=_mm512_loadu_ps(cp+32), c3=_mm512_loadu_ps(cp+48);
     __m512 c4=_mm512_loadu_ps(cp+64), c5=_mm512_loadu_ps(cp+80), c6=_mm512_loadu_ps(cp+96), c7=_mm512_loadu_ps(cp+112);
     __m512 s0=_mm512_loadu_ps(sp+ 0), s1=_mm512_loadu_ps(sp+16), s2=_mm512_loadu_ps(sp+32), s3=_mm512_loadu_ps(sp+48);
@@ -5501,7 +5552,7 @@ static void so4_run_gqa_batch(so4_engine_t* e, int l, const int* slot_ids,
       __m512 r4=_mm512_fmadd_ps (x0,s4,_mm512_mul_ps(x4,c4)), r5=_mm512_fmadd_ps (x1,s5,_mm512_mul_ps(x5,c5));
       __m512 r6=_mm512_fmadd_ps (x2,s6,_mm512_mul_ps(x6,c6)), r7=_mm512_fmadd_ps (x3,s7,_mm512_mul_ps(x7,c7));
       if (e->kv_int8) {
-        float rot[128] __attribute__((aligned(64)));
+        SO4_ALIGNED(64) float rot[128] ;
         _mm512_store_ps(rot+  0, r0); _mm512_store_ps(rot+ 16, r1); _mm512_store_ps(rot+ 32, r2); _mm512_store_ps(rot+ 48, r3);
         _mm512_store_ps(rot+ 64, r4); _mm512_store_ps(rot+ 80, r5); _mm512_store_ps(rot+ 96, r6); _mm512_store_ps(rot+112, r7);
         uint32_t* qrec = q_bf_buf + ((size_t)m * nH + h) * 36;
@@ -5525,12 +5576,12 @@ static void so4_run_gqa_batch(so4_engine_t* e, int l, const int* slot_ids,
       __m512 r4=_mm512_fmadd_ps (x0,s4,_mm512_mul_ps(x4,c4)), r5=_mm512_fmadd_ps (x1,s5,_mm512_mul_ps(x5,c5));
       __m512 r6=_mm512_fmadd_ps (x2,s6,_mm512_mul_ps(x6,c6)), r7=_mm512_fmadd_ps (x3,s7,_mm512_mul_ps(x7,c7));
       if (e->kv_int8) {
-        float rot[128] __attribute__((aligned(64)));
+        SO4_ALIGNED(64) float rot[128] ;
         _mm512_store_ps(rot+  0, r0); _mm512_store_ps(rot+ 16, r1); _mm512_store_ps(rot+ 32, r2); _mm512_store_ps(rot+ 48, r3);
         _mm512_store_ps(rot+ 64, r4); _mm512_store_ps(rot+ 80, r5); _mm512_store_ps(rot+ 96, r6); _mm512_store_ps(rot+112, r7);
         so4_kv_i8_write_kv(e, pb, ai, h, j, rot, row + qd + kvd + h * 128);
       } else {
-        uint32_t k_pairs[64] __attribute__((aligned(64)));
+        SO4_ALIGNED(64) uint32_t k_pairs[64] ;
         _mm512_store_si512((void*)(k_pairs +  0), (__m512i)_mm512_cvtne2ps_pbh(r1, r0));
         _mm512_store_si512((void*)(k_pairs + 16), (__m512i)_mm512_cvtne2ps_pbh(r3, r2));
         _mm512_store_si512((void*)(k_pairs + 32), (__m512i)_mm512_cvtne2ps_pbh(r5, r4));
@@ -5541,7 +5592,7 @@ static void so4_run_gqa_batch(so4_engine_t* e, int l, const int* slot_ids,
         const float* vsrc = row + qd + kvd + h * 128;
         uint32_t* vp_blk = e->kv_v_pool + (((size_t)pb * (size_t)e->n_attn_layers + (size_t)ai) * (size_t)nKV + (size_t)h) * 1024;
         for (int d16 = 0; d16 < 8; ++d16) {
-          uint16_t v16[16] __attribute__((aligned(32)));
+          SO4_ALIGNED(32) uint16_t v16[16] ;
           _mm256_store_si256((__m256i*)v16, (__m256i)_mm512_cvtneps_pbh(_mm512_loadu_ps(vsrc + d16 * 16)));
           uint16_t* dst16 = (uint16_t*)(vp_blk + (kpair * 8 + d16) * 16);
           for (int lane = 0; lane < 16; ++lane) dst16[lane * 2 + khalf] = v16[lane];
@@ -5647,7 +5698,7 @@ static void so4_run_gqa_batch(so4_engine_t* e, int l, const int* slot_ids,
           }
           __m512 vw = _mm512_maskz_mov_ps(kmask, so4_fast_exp_avx512(_mm512_sub_ps(vs, _mm512_set1_ps(max_s))));
           sum_e += _mm512_reduce_add_ps(vw);
-          uint32_t w_bf[8] __attribute__((aligned(32)));
+          SO4_ALIGNED(32) uint32_t w_bf[8] ;
           _mm256_store_si256((__m256i*)w_bf, (__m256i)_mm512_cvtneps_pbh(vw));
           for (int kpair = 0; kpair < 8; ++kpair) {
             __m512bh vwp = (__m512bh)_mm512_set1_epi32((int)w_bf[kpair]);
@@ -5763,7 +5814,7 @@ static void so4_d1_pack_full_qkv(so4_engine_t* e, int l, const float* qkv, const
     const float* row = qkv + (size_t)m * tot_qkv;
     const float* cp = cos_tbl + (size_t)p * 128;
     const float* sp = sin_tbl + (size_t)p * 128;
-    float tmp[128] __attribute__((aligned(64)));
+    SO4_ALIGNED(64) float tmp[128] ;
     __m512 c0=_mm512_loadu_ps(cp+ 0), c1=_mm512_loadu_ps(cp+16), c2=_mm512_loadu_ps(cp+32), c3=_mm512_loadu_ps(cp+48);
     __m512 c4=_mm512_loadu_ps(cp+64), c5=_mm512_loadu_ps(cp+80), c6=_mm512_loadu_ps(cp+96), c7=_mm512_loadu_ps(cp+112);
     __m512 s0=_mm512_loadu_ps(sp+ 0), s1=_mm512_loadu_ps(sp+16), s2=_mm512_loadu_ps(sp+32), s3=_mm512_loadu_ps(sp+48);
@@ -5792,7 +5843,7 @@ static void so4_d1_pack_full_qkv(so4_engine_t* e, int l, const float* qkv, const
       __m512 r2=_mm512_fnmadd_ps(x6,s2,_mm512_mul_ps(x2,c2)), r3=_mm512_fnmadd_ps(x7,s3,_mm512_mul_ps(x3,c3));
       __m512 r4=_mm512_fmadd_ps (x0,s4,_mm512_mul_ps(x4,c4)), r5=_mm512_fmadd_ps (x1,s5,_mm512_mul_ps(x5,c5));
       __m512 r6=_mm512_fmadd_ps (x2,s6,_mm512_mul_ps(x6,c6)), r7=_mm512_fmadd_ps (x3,s7,_mm512_mul_ps(x7,c7));
-      uint32_t k_pairs[64] __attribute__((aligned(64)));
+      SO4_ALIGNED(64) uint32_t k_pairs[64] ;
       _mm512_store_si512((void*)(k_pairs +  0), (__m512i)_mm512_cvtne2ps_pbh(r1, r0));
       _mm512_store_si512((void*)(k_pairs + 16), (__m512i)_mm512_cvtne2ps_pbh(r3, r2));
       _mm512_store_si512((void*)(k_pairs + 32), (__m512i)_mm512_cvtne2ps_pbh(r5, r4));
@@ -5803,7 +5854,7 @@ static void so4_d1_pack_full_qkv(so4_engine_t* e, int l, const float* qkv, const
       const float* vsrc = row + qd + kvd + h * 128;
       uint32_t* vp_blk = e->v_pack_bf16[l] + ((size_t)h * (size_t)n_blks + (size_t)blk) * 1024;
       for (int d16 = 0; d16 < 8; ++d16) {
-        uint16_t v16[16] __attribute__((aligned(32)));
+        SO4_ALIGNED(32) uint16_t v16[16] ;
         _mm256_store_si256((__m256i*)v16, (__m256i)_mm512_cvtneps_pbh(_mm512_loadu_ps(vsrc + d16 * 16)));
         uint16_t* dst16 = (uint16_t*)(vp_blk + (kpair * 8 + d16) * 16);
         for (int lane = 0; lane < 16; ++lane) dst16[lane * 2 + khalf] = v16[lane];
@@ -5892,7 +5943,7 @@ static void so4_d1_run_set_full_attn(so4_engine_t* e, int l, const uint32_t* q_a
         }
         __m512 vw = _mm512_maskz_mov_ps(kmask, so4_fast_exp_avx512(_mm512_sub_ps(vs, _mm512_set1_ps(max_s))));
         sum_e += _mm512_reduce_add_ps(vw);
-        uint32_t w_bf[8] __attribute__((aligned(32)));
+        SO4_ALIGNED(32) uint32_t w_bf[8] ;
         _mm256_store_si256((__m256i*)w_bf, (__m256i)_mm512_cvtneps_pbh(vw));
         for (int kpair = 0; kpair < 8; ++kpair) {
           __m512bh vwp = (__m512bh)_mm512_set1_epi32((int)w_bf[kpair]);
@@ -6036,7 +6087,7 @@ void so4_engine_d1_forward(void* handle, const float* emb_in, int M, int state_l
   const float* normed_all = hidden_out ? hidden_out : bH_all;
 
   if (e->lm_head.dec_exec && slot_positions && n_slots > 0 && slot_logits_out) {
-    float slot_h[8 * 4096] __attribute__((aligned(64)));
+    SO4_ALIGNED(64) float slot_h[8 * 4096] ;
     for (int s0 = 0; s0 < n_slots; s0 += 8) {
       int cs = n_slots - s0; if (cs > 8) cs = 8;
       for (int k = 0; k < cs; ++k) {
