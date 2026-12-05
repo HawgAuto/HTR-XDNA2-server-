@@ -68,8 +68,11 @@ static __inline int clock_gettime(int clk, struct timespec* ts) {
 }
 
 /* C11 aligned_alloc is absent from the MSVC UCRT. Route the engine's
-   malloc/calloc/aligned_alloc through _aligned_* so that every free()
-   in this translation unit pairs with the same allocator family. */
+   malloc/calloc/realloc/aligned_alloc through _aligned_* so that every free()
+   in this translation unit pairs with the same allocator family.
+   NOTE: In src/xdna_combined.c, xdna_hal.c is included BEFORE this header and
+   frees its own UCRT allocations via xdna_free/xdna_free_elf/xdna_close; do not
+   pass raw malloc'd pointers across the xdna_hal.c / lfm3_so4_engine.c boundary. */
 static __inline void* so4_win_malloc(size_t n) { return _aligned_malloc(n ? n : 1, 16); }
 static __inline void* so4_win_calloc(size_t c, size_t s) {
   size_t t = c * s;
@@ -77,11 +80,13 @@ static __inline void* so4_win_calloc(size_t c, size_t s) {
   if (p) memset(p, 0, t);
   return p;
 }
+static __inline void* so4_win_realloc(void* p, size_t n) { return _aligned_realloc(p, n ? n : 1, 16); }
 static __inline void* so4_win_aligned_alloc(size_t a, size_t n) { return _aligned_malloc(n ? n : 1, a ? a : 16); }
 static __inline void  so4_win_free(void* p) { if (p) _aligned_free(p); }
 
 #define malloc         so4_win_malloc
 #define calloc         so4_win_calloc
+#define realloc        so4_win_realloc
 #define aligned_alloc  so4_win_aligned_alloc
 #define free           so4_win_free
 

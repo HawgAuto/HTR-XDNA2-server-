@@ -1963,6 +1963,7 @@ static inline void so4_pf_prep_x(so4_engine_t* e, const float* x_in, const float
   so4_pf_prep_x_slot(e, x_in, norm_w, su, M, K, use_512, use_i8, 0, need_u8, sx_out);
 }
 
+#if defined(_MSC_VER)
 static inline int32_t so4_ld32u(const void* p) { int32_t v; memcpy(&v, p, 4); return v; }
 
 // 4x-Unrolled k4 Zen 5 6x4 Register-Tiled AVX-512 VNNI Microkernel (0 ZMM spills, 4x less loop overhead!)
@@ -2010,6 +2011,119 @@ static inline void so4_z5_vnni_6x4_u4(const uint8_t* x0, const uint8_t* x1, cons
     y = (int32_t*)((const unsigned char*)y + y_stride);
   }
 }
+#else
+// 4x-Unrolled k4 Zen 5 6x4 Register-Tiled AVX-512 VNNI Microkernel (0 ZMM spills, 4x less loop overhead!)
+static inline void so4_z5_vnni_6x4_u4(const uint8_t* x0, const uint8_t* x1, const uint8_t* x2,
+                                      const uint8_t* x3, const uint8_t* x4, const uint8_t* x5,
+                                      const int8_t* wp, const int32_t* wsum_p,
+                                      int32_t* y0, size_t y_stride, int k4_tot) {
+  size_t k16_cnt = (size_t)(k4_tot >> 2);
+  __asm__ __volatile__ (
+    "vpxord %%zmm8,  %%zmm8,  %%zmm8\n\t"  "vpxord %%zmm9,  %%zmm9,  %%zmm9\n\t"
+    "vpxord %%zmm10, %%zmm10, %%zmm10\n\t" "vpxord %%zmm11, %%zmm11, %%zmm11\n\t"
+    "vpxord %%zmm12, %%zmm12, %%zmm12\n\t" "vpxord %%zmm13, %%zmm13, %%zmm13\n\t"
+    "vpxord %%zmm14, %%zmm14, %%zmm14\n\t" "vpxord %%zmm15, %%zmm15, %%zmm15\n\t"
+    "vpxord %%zmm16, %%zmm16, %%zmm16\n\t" "vpxord %%zmm17, %%zmm17, %%zmm17\n\t"
+    "vpxord %%zmm18, %%zmm18, %%zmm18\n\t" "vpxord %%zmm19, %%zmm19, %%zmm19\n\t"
+    "vpxord %%zmm20, %%zmm20, %%zmm20\n\t" "vpxord %%zmm21, %%zmm21, %%zmm21\n\t"
+    "vpxord %%zmm22, %%zmm22, %%zmm22\n\t" "vpxord %%zmm23, %%zmm23, %%zmm23\n\t"
+    "vpxord %%zmm24, %%zmm24, %%zmm24\n\t" "vpxord %%zmm25, %%zmm25, %%zmm25\n\t"
+    "vpxord %%zmm26, %%zmm26, %%zmm26\n\t" "vpxord %%zmm27, %%zmm27, %%zmm27\n\t"
+    "vpxord %%zmm28, %%zmm28, %%zmm28\n\t" "vpxord %%zmm29, %%zmm29, %%zmm29\n\t"
+    "vpxord %%zmm30, %%zmm30, %%zmm30\n\t" "vpxord %%zmm31, %%zmm31, %%zmm31\n\t"
+    ".p2align 5\n\t"
+    "1:\n\t"
+    // k+0
+    "vmovdqa64    0(%[wp]), %%zmm4\n\t" "vmovdqa64   64(%[wp]), %%zmm5\n\t"
+    "vmovdqa64  128(%[wp]), %%zmm6\n\t" "vmovdqa64  192(%[wp]), %%zmm7\n\t"
+    "vpbroadcastd  0(%[x0]), %%zmm0\n\t" "vpbroadcastd  0(%[x1]), %%zmm1\n\t" "vpbroadcastd  0(%[x2]), %%zmm2\n\t"
+    "vpdpbusd %%zmm4, %%zmm0, %%zmm8\n\t"  "vpdpbusd %%zmm5, %%zmm0, %%zmm9\n\t"  "vpdpbusd %%zmm6, %%zmm0, %%zmm10\n\t" "vpdpbusd %%zmm7, %%zmm0, %%zmm11\n\t"
+    "vpdpbusd %%zmm4, %%zmm1, %%zmm12\n\t" "vpdpbusd %%zmm5, %%zmm1, %%zmm13\n\t" "vpdpbusd %%zmm6, %%zmm1, %%zmm14\n\t" "vpdpbusd %%zmm7, %%zmm1, %%zmm15\n\t"
+    "vpdpbusd %%zmm4, %%zmm2, %%zmm16\n\t" "vpdpbusd %%zmm5, %%zmm2, %%zmm17\n\t" "vpdpbusd %%zmm6, %%zmm2, %%zmm18\n\t" "vpdpbusd %%zmm7, %%zmm2, %%zmm19\n\t"
+    "vpbroadcastd  0(%[x3]), %%zmm0\n\t" "vpbroadcastd  0(%[x4]), %%zmm1\n\t" "vpbroadcastd  0(%[x5]), %%zmm2\n\t"
+    "vpdpbusd %%zmm4, %%zmm0, %%zmm20\n\t" "vpdpbusd %%zmm5, %%zmm0, %%zmm21\n\t" "vpdpbusd %%zmm6, %%zmm0, %%zmm22\n\t" "vpdpbusd %%zmm7, %%zmm0, %%zmm23\n\t"
+    "vpdpbusd %%zmm4, %%zmm1, %%zmm24\n\t" "vpdpbusd %%zmm5, %%zmm1, %%zmm25\n\t" "vpdpbusd %%zmm6, %%zmm1, %%zmm26\n\t" "vpdpbusd %%zmm7, %%zmm1, %%zmm27\n\t"
+    "vpdpbusd %%zmm4, %%zmm2, %%zmm28\n\t" "vpdpbusd %%zmm5, %%zmm2, %%zmm29\n\t" "vpdpbusd %%zmm6, %%zmm2, %%zmm30\n\t" "vpdpbusd %%zmm7, %%zmm2, %%zmm31\n\t"
+    // k+1
+    "vmovdqa64  256(%[wp]), %%zmm4\n\t" "vmovdqa64  320(%[wp]), %%zmm5\n\t"
+    "vmovdqa64  384(%[wp]), %%zmm6\n\t" "vmovdqa64  448(%[wp]), %%zmm7\n\t"
+    "vpbroadcastd  4(%[x0]), %%zmm0\n\t" "vpbroadcastd  4(%[x1]), %%zmm1\n\t" "vpbroadcastd  4(%[x2]), %%zmm2\n\t"
+    "vpdpbusd %%zmm4, %%zmm0, %%zmm8\n\t"  "vpdpbusd %%zmm5, %%zmm0, %%zmm9\n\t"  "vpdpbusd %%zmm6, %%zmm0, %%zmm10\n\t" "vpdpbusd %%zmm7, %%zmm0, %%zmm11\n\t"
+    "vpdpbusd %%zmm4, %%zmm1, %%zmm12\n\t" "vpdpbusd %%zmm5, %%zmm1, %%zmm13\n\t" "vpdpbusd %%zmm6, %%zmm1, %%zmm14\n\t" "vpdpbusd %%zmm7, %%zmm1, %%zmm15\n\t"
+    "vpdpbusd %%zmm4, %%zmm2, %%zmm16\n\t" "vpdpbusd %%zmm5, %%zmm2, %%zmm17\n\t" "vpdpbusd %%zmm6, %%zmm2, %%zmm18\n\t" "vpdpbusd %%zmm7, %%zmm2, %%zmm19\n\t"
+    "vpbroadcastd  4(%[x3]), %%zmm0\n\t" "vpbroadcastd  4(%[x4]), %%zmm1\n\t" "vpbroadcastd  4(%[x5]), %%zmm2\n\t"
+    "vpdpbusd %%zmm4, %%zmm0, %%zmm20\n\t" "vpdpbusd %%zmm5, %%zmm0, %%zmm21\n\t" "vpdpbusd %%zmm6, %%zmm0, %%zmm22\n\t" "vpdpbusd %%zmm7, %%zmm0, %%zmm23\n\t"
+    "vpdpbusd %%zmm4, %%zmm1, %%zmm24\n\t" "vpdpbusd %%zmm5, %%zmm1, %%zmm25\n\t" "vpdpbusd %%zmm6, %%zmm1, %%zmm26\n\t" "vpdpbusd %%zmm7, %%zmm1, %%zmm27\n\t"
+    "vpdpbusd %%zmm4, %%zmm2, %%zmm28\n\t" "vpdpbusd %%zmm5, %%zmm2, %%zmm29\n\t" "vpdpbusd %%zmm6, %%zmm2, %%zmm30\n\t" "vpdpbusd %%zmm7, %%zmm2, %%zmm31\n\t"
+    // k+2
+    "vmovdqa64  512(%[wp]), %%zmm4\n\t" "vmovdqa64  576(%[wp]), %%zmm5\n\t"
+    "vmovdqa64  640(%[wp]), %%zmm6\n\t" "vmovdqa64  704(%[wp]), %%zmm7\n\t"
+    "vpbroadcastd  8(%[x0]), %%zmm0\n\t" "vpbroadcastd  8(%[x1]), %%zmm1\n\t" "vpbroadcastd  8(%[x2]), %%zmm2\n\t"
+    "vpdpbusd %%zmm4, %%zmm0, %%zmm8\n\t"  "vpdpbusd %%zmm5, %%zmm0, %%zmm9\n\t"  "vpdpbusd %%zmm6, %%zmm0, %%zmm10\n\t" "vpdpbusd %%zmm7, %%zmm0, %%zmm11\n\t"
+    "vpdpbusd %%zmm4, %%zmm1, %%zmm12\n\t" "vpdpbusd %%zmm5, %%zmm1, %%zmm13\n\t" "vpdpbusd %%zmm6, %%zmm1, %%zmm14\n\t" "vpdpbusd %%zmm7, %%zmm1, %%zmm15\n\t"
+    "vpdpbusd %%zmm4, %%zmm2, %%zmm16\n\t" "vpdpbusd %%zmm5, %%zmm2, %%zmm17\n\t" "vpdpbusd %%zmm6, %%zmm2, %%zmm18\n\t" "vpdpbusd %%zmm7, %%zmm2, %%zmm19\n\t"
+    "vpbroadcastd  8(%[x3]), %%zmm0\n\t" "vpbroadcastd  8(%[x4]), %%zmm1\n\t" "vpbroadcastd  8(%[x5]), %%zmm2\n\t"
+    "vpdpbusd %%zmm4, %%zmm0, %%zmm20\n\t" "vpdpbusd %%zmm5, %%zmm0, %%zmm21\n\t" "vpdpbusd %%zmm6, %%zmm0, %%zmm22\n\t" "vpdpbusd %%zmm7, %%zmm0, %%zmm23\n\t"
+    "vpdpbusd %%zmm4, %%zmm1, %%zmm24\n\t" "vpdpbusd %%zmm5, %%zmm1, %%zmm25\n\t" "vpdpbusd %%zmm6, %%zmm1, %%zmm26\n\t" "vpdpbusd %%zmm7, %%zmm1, %%zmm27\n\t"
+    "vpdpbusd %%zmm4, %%zmm2, %%zmm28\n\t" "vpdpbusd %%zmm5, %%zmm2, %%zmm29\n\t" "vpdpbusd %%zmm6, %%zmm2, %%zmm30\n\t" "vpdpbusd %%zmm7, %%zmm2, %%zmm31\n\t"
+    // k+3
+    "vmovdqa64  768(%[wp]), %%zmm4\n\t" "vmovdqa64  832(%[wp]), %%zmm5\n\t"
+    "vmovdqa64  896(%[wp]), %%zmm6\n\t" "vmovdqa64  960(%[wp]), %%zmm7\n\t"
+    "vpbroadcastd 12(%[x0]), %%zmm0\n\t" "vpbroadcastd 12(%[x1]), %%zmm1\n\t" "vpbroadcastd 12(%[x2]), %%zmm2\n\t"
+    "vpdpbusd %%zmm4, %%zmm0, %%zmm8\n\t"  "vpdpbusd %%zmm5, %%zmm0, %%zmm9\n\t"  "vpdpbusd %%zmm6, %%zmm0, %%zmm10\n\t" "vpdpbusd %%zmm7, %%zmm0, %%zmm11\n\t"
+    "vpdpbusd %%zmm4, %%zmm1, %%zmm12\n\t" "vpdpbusd %%zmm5, %%zmm1, %%zmm13\n\t" "vpdpbusd %%zmm6, %%zmm1, %%zmm14\n\t" "vpdpbusd %%zmm7, %%zmm1, %%zmm15\n\t"
+    "vpdpbusd %%zmm4, %%zmm2, %%zmm16\n\t" "vpdpbusd %%zmm5, %%zmm2, %%zmm17\n\t" "vpdpbusd %%zmm6, %%zmm2, %%zmm18\n\t" "vpdpbusd %%zmm7, %%zmm2, %%zmm19\n\t"
+    "vpbroadcastd 12(%[x3]), %%zmm0\n\t" "vpbroadcastd 12(%[x4]), %%zmm1\n\t" "vpbroadcastd 12(%[x5]), %%zmm2\n\t"
+    "vpdpbusd %%zmm4, %%zmm0, %%zmm20\n\t" "vpdpbusd %%zmm5, %%zmm0, %%zmm21\n\t" "vpdpbusd %%zmm6, %%zmm0, %%zmm22\n\t" "vpdpbusd %%zmm7, %%zmm0, %%zmm23\n\t"
+    "vpdpbusd %%zmm4, %%zmm1, %%zmm24\n\t" "vpdpbusd %%zmm5, %%zmm1, %%zmm25\n\t" "vpdpbusd %%zmm6, %%zmm1, %%zmm26\n\t" "vpdpbusd %%zmm7, %%zmm1, %%zmm27\n\t"
+    "vpdpbusd %%zmm4, %%zmm2, %%zmm28\n\t" "vpdpbusd %%zmm5, %%zmm2, %%zmm29\n\t" "vpdpbusd %%zmm6, %%zmm2, %%zmm30\n\t" "vpdpbusd %%zmm7, %%zmm2, %%zmm31\n\t"
+    "add $1024, %[wp]\n\t"
+    "add $16, %[x0]\n\t" "add $16, %[x1]\n\t" "add $16, %[x2]\n\t"
+    "add $16, %[x3]\n\t" "add $16, %[x4]\n\t" "add $16, %[x5]\n\t"
+    "dec %[kc]\n\t"
+    "jnz 1b\n\t"
+    "vpslld $7,   0(%[ws]), %%zmm4\n\t" "vpslld $7,  64(%[ws]), %%zmm5\n\t"
+    "vpslld $7, 128(%[ws]), %%zmm6\n\t" "vpslld $7, 192(%[ws]), %%zmm7\n\t"
+    "vpsubd %%zmm4, %%zmm8,  %%zmm8\n\t"  "vmovdqu32 %%zmm8,    0(%[y])\n\t"
+    "vpsubd %%zmm5, %%zmm9,  %%zmm9\n\t"  "vmovdqu32 %%zmm9,   64(%[y])\n\t"
+    "vpsubd %%zmm6, %%zmm10, %%zmm10\n\t" "vmovdqu32 %%zmm10, 128(%[y])\n\t"
+    "vpsubd %%zmm7, %%zmm11, %%zmm11\n\t" "vmovdqu32 %%zmm11, 192(%[y])\n\t"
+    "add %[ys], %[y]\n\t"
+    "vpsubd %%zmm4, %%zmm12, %%zmm12\n\t" "vmovdqu32 %%zmm12,   0(%[y])\n\t"
+    "vpsubd %%zmm5, %%zmm13, %%zmm13\n\t" "vmovdqu32 %%zmm13,  64(%[y])\n\t"
+    "vpsubd %%zmm6, %%zmm14, %%zmm14\n\t" "vmovdqu32 %%zmm14, 128(%[y])\n\t"
+    "vpsubd %%zmm7, %%zmm15, %%zmm15\n\t" "vmovdqu32 %%zmm15, 192(%[y])\n\t"
+    "add %[ys], %[y]\n\t"
+    "vpsubd %%zmm4, %%zmm16, %%zmm16\n\t" "vmovdqu32 %%zmm16,   0(%[y])\n\t"
+    "vpsubd %%zmm5, %%zmm17, %%zmm17\n\t" "vmovdqu32 %%zmm17,  64(%[y])\n\t"
+    "vpsubd %%zmm6, %%zmm18, %%zmm18\n\t" "vmovdqu32 %%zmm18, 128(%[y])\n\t"
+    "vpsubd %%zmm7, %%zmm19, %%zmm19\n\t" "vmovdqu32 %%zmm19, 192(%[y])\n\t"
+    "add %[ys], %[y]\n\t"
+    "vpsubd %%zmm4, %%zmm20, %%zmm20\n\t" "vmovdqu32 %%zmm20,   0(%[y])\n\t"
+    "vpsubd %%zmm5, %%zmm21, %%zmm21\n\t" "vmovdqu32 %%zmm21,  64(%[y])\n\t"
+    "vpsubd %%zmm6, %%zmm22, %%zmm22\n\t" "vmovdqu32 %%zmm22, 128(%[y])\n\t"
+    "vpsubd %%zmm7, %%zmm23, %%zmm23\n\t" "vmovdqu32 %%zmm23, 192(%[y])\n\t"
+    "add %[ys], %[y]\n\t"
+    "vpsubd %%zmm4, %%zmm24, %%zmm24\n\t" "vmovdqu32 %%zmm24,   0(%[y])\n\t"
+    "vpsubd %%zmm5, %%zmm25, %%zmm25\n\t" "vmovdqu32 %%zmm25,  64(%[y])\n\t"
+    "vpsubd %%zmm6, %%zmm26, %%zmm26\n\t" "vmovdqu32 %%zmm26, 128(%[y])\n\t"
+    "vpsubd %%zmm7, %%zmm27, %%zmm27\n\t" "vmovdqu32 %%zmm27, 192(%[y])\n\t"
+    "add %[ys], %[y]\n\t"
+    "vpsubd %%zmm4, %%zmm28, %%zmm28\n\t" "vmovdqu32 %%zmm28,   0(%[y])\n\t"
+    "vpsubd %%zmm5, %%zmm29, %%zmm29\n\t" "vmovdqu32 %%zmm29,  64(%[y])\n\t"
+    "vpsubd %%zmm6, %%zmm30, %%zmm30\n\t" "vmovdqu32 %%zmm30, 128(%[y])\n\t"
+    "vpsubd %%zmm7, %%zmm31, %%zmm31\n\t" "vmovdqu32 %%zmm31, 192(%[y])\n\t"
+    : [wp]"+r"(wp), [x0]"+r"(x0), [x1]"+r"(x1), [x2]"+r"(x2),
+      [x3]"+r"(x3), [x4]"+r"(x4), [x5]"+r"(x5), [kc]"+r"(k16_cnt), [y]"+r"(y0)
+    : [ws]"r"(wsum_p), [ys]"r"(y_stride)
+    : "zmm0","zmm1","zmm2","zmm4","zmm5","zmm6","zmm7",
+      "zmm8","zmm9","zmm10","zmm11","zmm12","zmm13","zmm14","zmm15",
+      "zmm16","zmm17","zmm18","zmm19","zmm20","zmm21","zmm22","zmm23",
+      "zmm24","zmm25","zmm26","zmm27","zmm28","zmm29","zmm30","zmm31",
+      "cc","memory"
+  );
+}
+#endif
 
 // 16+ TOP/s Zen 5 6x4 Register-Tiled AVX-512 VNNI GEMM (4x-unrolled inline ASM -> GUARANTEED 0 ZMM SPILLS!)
 // Computes EXACT int32 Y[M, N_cpu] = X_u8 @ W_vnni64^T - 128 * w_sum!

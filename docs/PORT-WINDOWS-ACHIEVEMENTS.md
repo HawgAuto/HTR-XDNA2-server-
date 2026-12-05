@@ -5,7 +5,7 @@ Native Windows port of the HTR-XDNA server on AMD XDNA2, using the HRX/Loom SDK
 Build + shim + validation only — no engine logic changes.
 
 Status: **complete and validated end-to-end on real NPU silicon** (2026-12-04).
-PR: https://github.com/HawgAuto/HTR-NPU-Engine-/pull/2
+PR: https://github.com/HawgAuto/HTR-xdna-server/pull/2
 
 ## Environment
 

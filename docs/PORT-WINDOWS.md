@@ -197,5 +197,4 @@ Prefer a thin `compat.h` selected by `#ifdef _WIN32` over touching 29 call sites
 - XDNA execution semantics: `docs/reference/amd/xdna/execution.md`.
 - Acquiring Loom (Windows): `loom/getting-started/acquiring-loom`.
 - NPU driver (Windows): `libamdf/README.md` -> `npu_sw_installer.exe`.
-- Upstream server: https://github.com/HawgAuto/htr-xdna-server
-- Eval note: `localllm-setup/docs/engines/ENGINE-HTR-XDNA.md`.
+- Upstream server: https://github.com/HawgAuto/HTR-xdna-server

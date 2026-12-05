@@ -85,9 +85,10 @@ class SharedXdnaRuntime:
             "." + os.sep + "libxdna_hal" + _ext,
         ]
         _hal = next((p for p in _hal_candidates if p and os.path.exists(p)), "." + os.sep + "libxdna_hal" + _ext)
+        self._dll_dirs = []
         if os.name == "nt" and hasattr(os, "add_dll_directory"):
             for _d in {os.path.dirname(os.path.abspath(_hal)), _repo_root}:
-                try: os.add_dll_directory(_d)
+                try: self._dll_dirs.append(os.add_dll_directory(_d))
                 except OSError: pass
         lib = ctypes.CDLL(_hal)
         self.lib = lib

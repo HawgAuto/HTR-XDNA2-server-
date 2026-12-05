@@ -72,7 +72,6 @@ if (-not $IreeLib) {
     foreach ($c in @(
         (Join-Path $RootDir "iree.lib"),
         (Join-Path $RootDir "iree.dll"),
-        "C:\src\_htr-build\iree.lib",
         (Join-Path $env:USERPROFILE "loom\.venv\Scripts\iree.dll"),
         (Join-Path $env:USERPROFILE "loom\.venv\Scripts\iree.lib"))) {
         if ($c -and (Test-Path $c)) { $IreeLib = $c; break }
