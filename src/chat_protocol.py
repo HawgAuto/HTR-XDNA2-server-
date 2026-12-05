@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """
-Chat Protocol, Multimodal Prompt Builder & Streaming Thinking/Tool-Call Parser
-for LFM3-1.7B, LFM3-Omni-2B, and d1-Omni-2B on xdna-engine.
+Model-Agnostic Chat Protocol, Multimodal Prompt Builder & Streaming Thinking/Tool-Call Parser
+for HTR-XDNA Server (LFM3, LFM3-Omni, d1-Omni, Inkling-2, Qwen4, Spark-X2.6, and standard HF models).
 
 Handles:
-  - Official LFM3 Jinja2 chat template (with tools, tool_calls, tool_response, think, image, video, audio)
+  - Dynamic loading of per-model `chat_template.jinja` / `tokenizer_config.json` + special token IDs
+    (with LFM3 built-in fallback for checkpoints that omit a template file)
   - OpenAI multimodal content normalization (image_url, video_url, input_audio, audio_url)
   - Exact media placeholder expansion + embedding scatter + per-block SHA tags for Radix Prefix Caching
-  - Streaming & non-streaming <think>...</think> -> reasoning_content + <tool_call> -> OpenAI tool_calls
+  - Streaming & non-streaming `<think>...</think>` -> `reasoning_content` + `<tool_call>` -> OpenAI `tool_calls`
+    (supports XML `<function=...><parameter=...>`, Spark/GLM `<arg_key>/<arg_value>`, and JSON formats)
 """
 from __future__ import annotations
 
@@ -25,7 +27,8 @@ import numpy as np
 from tokenizers import Tokenizer
 
 
-# Shared LFM3 / LFM3-Omni / d1-Omni special token IDs
+# Legacy LFM3 / LFM3-Omni / d1-Omni default token IDs (kept for backwards compatibility;
+# new code should resolve IDs dynamically via ChatProtocol.from_model_dir / from_tokenizer).
 TOK_PAD          = 124893
 TOK_BOS          = 124894  # <|startoftext|>
 TOK_EOS          = 124895  # <|endoftext|>
@@ -246,6 +249,11 @@ def _raise_exc(msg: str):
     raise ValueError(msg)
 
 
+def _tojson_filter(obj: Any, **kwargs: Any) -> str:
+    kwargs.setdefault("ensure_ascii", False)
+    return json.dumps(obj, **kwargs)
+
+
 _JINJA_ENV = jinja2.Environment(
     extensions=[_NoopGenerationExtension],
     trim_blocks=False,
@@ -253,7 +261,303 @@ _JINJA_ENV = jinja2.Environment(
     autoescape=False,
 )
 _JINJA_ENV.globals["raise_exception"] = _raise_exc
+_JINJA_ENV.filters["tojson"] = _tojson_filter
 _COMPILED_TEMPLATE = _JINJA_ENV.from_string(LFM3_CHAT_TEMPLATE)
+
+
+_KNOWN_STOP_TOKENS = (
+    "<|im_end|>",
+    "<|endoftext|>",
+    "<｜end▁of▁sentence｜>",
+    "<|eot_id|>",
+    "<|content_model_end_sampling|>",
+    "<|end_turn|>",
+    "<end_of_turn>",
+)
+
+_KNOWN_BOUNDARY_TOKENS = _KNOWN_STOP_TOKENS + (
+    "<|vision_end|>",
+    "<|end_message|>",
+)
+
+
+def _read_json_if_exists(path: str) -> dict[str, Any]:
+    if not path or not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _extract_tok_str(val: Any) -> str:
+    if isinstance(val, str):
+        return val
+    if isinstance(val, dict):
+        content = val.get("content")
+        if isinstance(content, str):
+            return content
+    return ""
+
+
+def _extract_int_ids(val: Any) -> list[int]:
+    if isinstance(val, bool) or val is None:
+        return []
+    if isinstance(val, int):
+        return [val]
+    if isinstance(val, (list, tuple)):
+        return [int(x) for x in val if isinstance(x, int) and not isinstance(x, bool)]
+    return []
+
+
+def _extract_chat_template_from_tc(tc: dict[str, Any]) -> str | None:
+    tpl = tc.get("chat_template")
+    if isinstance(tpl, str) and tpl.strip():
+        return tpl
+    if isinstance(tpl, list):
+        for entry in tpl:
+            if isinstance(entry, dict) and entry.get("name") == "default" and isinstance(entry.get("template"), str):
+                return entry["template"]
+        for entry in tpl:
+            if isinstance(entry, dict) and isinstance(entry.get("template"), str):
+                return entry["template"]
+    return None
+
+
+@dataclass
+class ChatProtocol:
+    """Per-model chat template & special-token configuration resolved dynamically from model files."""
+    template: jinja2.Template
+    template_source: str = "builtin_lfm3_fallback"
+    bos_token: str = ""
+    eos_token: str = ""
+    bos_id: int | None = None
+    eos_id: int | None = None
+    pad_id: int | None = None
+    stop_ids: set[int] = field(default_factory=set)
+    boundary_ids: set[int] = field(default_factory=set)
+    text_end_id: int | None = None
+    vision_end_id: int | None = None
+    audio_start_id: int | None = None
+    mixed_start_id: int | None = None
+    image_id: int | None = None
+    video_id: int | None = None
+    audio_id: int | None = None
+    audio_out_id: int | None = None
+    special_strip_tags: tuple[str, ...] = field(default_factory=tuple)
+    think_open: str = "<think>"
+    think_close: str = "</think>"
+    tool_open: str = "<tool_call>"
+    tool_close: str = "</tool_call>"
+    template_has_mode_prefix: bool = False
+    template_has_emit_thinking_prefix: bool = False
+
+    @property
+    def omni_placeholder_ids(self) -> tuple[int, ...]:
+        return tuple(
+            tid for tid in (self.audio_id, self.audio_out_id, self.image_id, self.video_id)
+            if tid is not None
+        )
+
+    def stop_ids_for_mode(self, output_mode: str = "text") -> set[int]:
+        ids = set(self.stop_ids)
+        if self.text_end_id is not None:
+            if output_mode == "text":
+                ids.add(self.text_end_id)
+            else:
+                ids.discard(self.text_end_id)
+        return ids
+
+    def suppress_ids_for_mode(self, output_mode: str = "text", is_omni: bool = False) -> list[int]:
+        if not is_omni:
+            return []
+        ids = list(self.omni_placeholder_ids)
+        if output_mode == "text":
+            for tid in (self.mixed_start_id, self.audio_start_id):
+                if tid is not None and tid not in ids:
+                    ids.append(tid)
+        return ids
+
+    def make_parser(
+        self,
+        started_in_thinking: bool = False,
+        tool_schemas: dict[str, dict[str, Any]] | None = None,
+    ) -> "StreamingResponseParser":
+        return StreamingResponseParser(
+            started_in_thinking=started_in_thinking,
+            tool_schemas=tool_schemas,
+            special_strip_tags=self.special_strip_tags or None,
+            think_open=self.think_open,
+            think_close=self.think_close,
+            tool_open=self.tool_open,
+            tool_close=self.tool_close,
+        )
+
+    def build_chat_prompt(self, **kwargs: Any) -> "PreparedPrompt":
+        kwargs["protocol"] = self
+        return build_chat_prompt(**kwargs)
+
+    @classmethod
+    def from_tokenizer(
+        cls,
+        tokenizer: Tokenizer,
+        template_str: str | None = None,
+        template_source: str | None = None,
+        config: dict[str, Any] | None = None,
+        tokenizer_config: dict[str, Any] | None = None,
+        generation_config: dict[str, Any] | None = None,
+    ) -> "ChatProtocol":
+        cfg = config or {}
+        text_cfg = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else {}
+        tc = tokenizer_config or {}
+        gc = generation_config or {}
+
+        if template_str is None:
+            tc_tpl = _extract_chat_template_from_tc(tc)
+            if tc_tpl:
+                template_str = tc_tpl
+                template_source = template_source or "tokenizer_config.json"
+            else:
+                template_str = LFM3_CHAT_TEMPLATE
+                template_source = template_source or "builtin_lfm3_fallback"
+        else:
+            template_source = template_source or "custom"
+
+        compiled = _COMPILED_TEMPLATE if template_str is LFM3_CHAT_TEMPLATE else _JINJA_ENV.from_string(template_str)
+
+        def _tid(tok_s: str | None) -> int | None:
+            if not tok_s:
+                return None
+            return tokenizer.token_to_id(tok_s)
+
+        bos_token = _extract_tok_str(tc.get("bos_token"))
+        eos_token = _extract_tok_str(tc.get("eos_token"))
+        pad_token = _extract_tok_str(tc.get("pad_token"))
+
+        # Collect EOS IDs from config.json, text_config, generation_config.json, and tokenizer_config.json
+        eos_candidates: list[int] = []
+        for raw in (
+            cfg.get("eos_token_id"),
+            text_cfg.get("eos_token_id"),
+            gc.get("eos_token_id"),
+        ):
+            for x in _extract_int_ids(raw):
+                if x not in eos_candidates:
+                    eos_candidates.append(x)
+        eos_from_tok = _tid(eos_token)
+        if eos_from_tok is not None and eos_from_tok not in eos_candidates:
+            eos_candidates.insert(0, eos_from_tok)
+        eos_id = eos_candidates[0] if eos_candidates else None
+        if not eos_token and eos_id is not None:
+            eos_token = tokenizer.id_to_token(eos_id) or ""
+
+        # Resolve BOS carefully: only treat bos_id as active when tokenizer_config defines bos_token
+        # or config defines a bos_token_id distinct from eos_id (e.g., Qwen4 sets bos_token=None, bos_token_id==eos).
+        bos_id = _tid(bos_token)
+        if bos_id is None and not tc.get("bos_token") and "bos_token" not in tc:
+            cfg_bos = _extract_int_ids(cfg.get("bos_token_id")) or _extract_int_ids(text_cfg.get("bos_token_id"))
+            if cfg_bos and cfg_bos[0] not in eos_candidates:
+                bos_id = cfg_bos[0]
+                bos_token = tokenizer.id_to_token(bos_id) or ""
+        if not bos_token and bos_id is not None:
+            bos_token = tokenizer.id_to_token(bos_id) or ""
+
+        pad_id = _tid(pad_token)
+        if pad_id is None:
+            cfg_pad = _extract_int_ids(cfg.get("pad_token_id")) or _extract_int_ids(text_cfg.get("pad_token_id"))
+            if cfg_pad:
+                pad_id = cfg_pad[0]
+
+        stop_ids: set[int] = set(eos_candidates)
+        for tok_s in _KNOWN_STOP_TOKENS:
+            tid = _tid(tok_s)
+            if tid is not None:
+                stop_ids.add(tid)
+
+        text_end_id = _tid("<|text_end|>")
+        vision_end_id = _tid("<|vision_end|>")
+        audio_start_id = _tid("<|audio_start|>")
+        mixed_start_id = _tid("<|mixed_start|>")
+        image_id = _tid("<|image|>")
+        video_id = _tid("<|video|>")
+        audio_id = _tid("<|audio|>")
+        audio_out_id = _tid("<|audio_out|>")
+
+        boundary_ids: set[int] = set(stop_ids)
+        for tok_s in _KNOWN_BOUNDARY_TOKENS:
+            tid = _tid(tok_s)
+            if tid is not None:
+                boundary_ids.add(tid)
+
+        strip_tags: list[str] = list(_SPECIAL_STRIP_TAGS)
+        for s in (bos_token, eos_token):
+            if s and s not in strip_tags:
+                strip_tags.append(s)
+
+        return cls(
+            template=compiled,
+            template_source=template_source,
+            bos_token=bos_token,
+            eos_token=eos_token,
+            bos_id=bos_id,
+            eos_id=eos_id,
+            pad_id=pad_id,
+            stop_ids=stop_ids,
+            boundary_ids=boundary_ids,
+            text_end_id=text_end_id,
+            vision_end_id=vision_end_id,
+            audio_start_id=audio_start_id,
+            mixed_start_id=mixed_start_id,
+            image_id=image_id,
+            video_id=video_id,
+            audio_id=audio_id,
+            audio_out_id=audio_out_id,
+            special_strip_tags=tuple(strip_tags),
+            template_has_mode_prefix=("mode_prefix" in template_str),
+            template_has_emit_thinking_prefix=("emit_thinking_prefix" in template_str),
+        )
+
+    @classmethod
+    def from_model_dir(
+        cls,
+        model_dir: str,
+        tokenizer: Tokenizer | None = None,
+        config: dict[str, Any] | None = None,
+    ) -> "ChatProtocol":
+        if tokenizer is None:
+            tok_path = os.path.join(model_dir, "tokenizer.json")
+            if not os.path.isfile(tok_path):
+                alt = os.path.join(model_dir, "tokenizer-compat", "tokenizer.json")
+                if os.path.isfile(alt):
+                    tok_path = alt
+            tokenizer = Tokenizer.from_file(tok_path)
+
+        cfg = config if config is not None else _read_json_if_exists(os.path.join(model_dir, "config.json"))
+        if not cfg:
+            manifest = _read_json_if_exists(os.path.join(model_dir, "manifest_so4.json"))
+            if isinstance(manifest.get("config"), dict):
+                cfg = manifest["config"]
+        tc = _read_json_if_exists(os.path.join(model_dir, "tokenizer_config.json"))
+        gc = _read_json_if_exists(os.path.join(model_dir, "generation_config.json"))
+
+        jinja_path = os.path.join(model_dir, "chat_template.jinja")
+        template_str: str | None = None
+        template_source: str | None = None
+        if os.path.isfile(jinja_path):
+            with open(jinja_path, encoding="utf-8") as f:
+                template_str = f.read()
+            template_source = "chat_template.jinja"
+
+        return cls.from_tokenizer(
+            tokenizer=tokenizer,
+            template_str=template_str,
+            template_source=template_source,
+            config=cfg,
+            tokenizer_config=tc,
+            generation_config=gc,
+        )
 
 
 @dataclass
@@ -448,12 +752,16 @@ def build_chat_prompt(
     use_audio_in_video: bool = False,
     video_fps: float = 2.0,
     video_max_frames: int = 16,
+    protocol: ChatProtocol | None = None,
+    reasoning_effort: str | float | None = None,
+    chat_template_kwargs: dict[str, Any] | None = None,
 ) -> PreparedPrompt:
     """
     Renders chat messages, encodes any multimodal inputs (images, videos, audio),
     expands exact placeholders, tokenizes, scatters multimodal embeddings, and
     returns PreparedPrompt ready for the XDNA2 NPU engine + RadixPrefixCache.
     """
+    proto = protocol if protocol is not None else ChatProtocol.from_tokenizer(tokenizer)
     norm_msgs, eff_tools, media_items = _normalize_messages_and_extract_media(messages, tool_choice, tools)
     tool_schemas = _extract_tool_schemas(eff_tools)
 
@@ -461,30 +769,46 @@ def build_chat_prompt(
     if output_mode == "interleaved":
         mode_prefix = "<|mixed_start|>"
         emit_thinking_prefix = False
-        eff_thinking = False
+        eff_thinking: bool | None = False
     elif output_mode == "audio":
         mode_prefix = "<|audio_start|>"
         emit_thinking_prefix = False
         eff_thinking = False
     else:
         mode_prefix = ""
-        if enable_thinking is None:
-            # Default: thinking ON for LFM3-1.7B, OFF for Omni models (faster direct replies unless requested)
-            eff_thinking = not is_omni_model
-        else:
+        if enable_thinking is not None:
             eff_thinking = bool(enable_thinking)
+        elif is_omni_model:
+            # Default: thinking OFF for Omni models (faster direct replies unless requested)
+            eff_thinking = False
+        else:
+            # Let the model's own chat_template.jinja apply its native default
+            eff_thinking = None
         emit_thinking_prefix = True
 
-    rendered = _COMPILED_TEMPLATE.render(
-        bos_token="<|startoftext|>",
-        messages=norm_msgs,
-        tools=eff_tools,
-        add_generation_prompt=True,
-        enable_thinking=eff_thinking,
-        emit_thinking_prefix=emit_thinking_prefix,
-        mode_prefix=mode_prefix,
-        preserve_thinking=False,
-    )
+    render_kwargs: dict[str, Any] = {
+        "bos_token": proto.bos_token,
+        "eos_token": proto.eos_token,
+        "messages": norm_msgs,
+        "tools": eff_tools,
+        "add_generation_prompt": True,
+        "preserve_thinking": False,
+    }
+    if proto.template_has_emit_thinking_prefix:
+        render_kwargs["emit_thinking_prefix"] = emit_thinking_prefix
+    if proto.template_has_mode_prefix:
+        render_kwargs["mode_prefix"] = mode_prefix
+    if eff_thinking is not None:
+        render_kwargs["enable_thinking"] = eff_thinking
+    if reasoning_effort is not None:
+        render_kwargs["reasoning_effort"] = reasoning_effort
+    if chat_template_kwargs:
+        for k, v in chat_template_kwargs.items():
+            if k not in ("messages", "tools", "add_generation_prompt") and v is not None:
+                render_kwargs[k] = v
+
+    rendered = proto.template.render(**render_kwargs)
+    started_in_thinking = (output_mode == "text") and rendered.rstrip().endswith(proto.think_open)
 
     # Fast path: pure text (no multimodal items)
     if not media_items:
@@ -493,7 +817,7 @@ def build_chat_prompt(
             token_ids=ids,
             inputs_embeds=None,
             block_media_tags={},
-            started_in_thinking=(output_mode == "text" and emit_thinking_prefix and eff_thinking),
+            started_in_thinking=started_in_thinking,
             output_mode=output_mode,
             tool_schemas=tool_schemas,
             prompt_text=rendered,
@@ -599,16 +923,16 @@ def build_chat_prompt(
                     lst.append(tag)
             cursor += n_f
 
-    _scatter_kind(TOK_IMAGE, scatter_img, "I")
-    _scatter_kind(TOK_VIDEO, scatter_vid, "V")
-    _scatter_kind(TOK_AUDIO, scatter_aud, "A")
+    _scatter_kind(proto.image_id if proto.image_id is not None else TOK_IMAGE, scatter_img, "I")
+    _scatter_kind(proto.video_id if proto.video_id is not None else TOK_VIDEO, scatter_vid, "V")
+    _scatter_kind(proto.audio_id if proto.audio_id is not None else TOK_AUDIO, scatter_aud, "A")
 
     block_media_tags = {blk: "|".join(tags) for blk, tags in block_tags_acc.items()}
     return PreparedPrompt(
         token_ids=ids,
         inputs_embeds=np.ascontiguousarray(emb_all, dtype=np.float32),
         block_media_tags=block_media_tags,
-        started_in_thinking=(output_mode == "text" and emit_thinking_prefix and eff_thinking),
+        started_in_thinking=started_in_thinking,
         output_mode=output_mode,
         tool_schemas=tool_schemas,
         prompt_text=expanded,
@@ -620,9 +944,12 @@ def build_chat_prompt(
 # ---------------------------------------------------------------------------
 _RE_FUNC = re.compile(r"<function=([^\n>]+)>", re.DOTALL)
 _RE_PARAM = re.compile(r"<parameter=([^\n>]+)>\n?(.*?)\n?</parameter>", re.DOTALL)
+_RE_ARG_KV = re.compile(r"<arg_key>(.*?)</arg_key>\s*<arg_value>(.*?)</arg_value>", re.DOTALL)
 _SPECIAL_STRIP_TAGS = (
     "<|im_end|>", "<|endoftext|>", "<|text_end|>", "<|mixed_end|>",
     "<|text_start|>", "<|mixed_start|>", "<|audio_start|>", "<|startoftext|>",
+    "<｜end▁of▁sentence｜>", "<｜start▁of▁sentence｜>",
+    "<|content_model_end_sampling|>", "<|eot_id|>", "<end_of_turn>",
 )
 
 
@@ -679,8 +1006,8 @@ def parse_tool_call_xml(xml_body: str, tool_schemas: dict[str, dict[str, Any]] |
     """Parses body inside `<tool_call>...</tool_call>` into an OpenAI tool_call dict."""
     m_fn = _RE_FUNC.search(xml_body)
     if not m_fn:
-        # Fallback: maybe model emitted JSON directly inside <tool_call>...</tool_call>
         s = xml_body.strip()
+        # Fallback 1: JSON object directly inside <tool_call>...</tool_call>
         if s.startswith("{"):
             try:
                 obj = json.loads(s)
@@ -696,6 +1023,34 @@ def parse_tool_call_xml(xml_body: str, tool_schemas: dict[str, dict[str, Any]] |
                     }
             except Exception:
                 return None
+        # Fallback 2: Spark-X2.6 / GLM `<tool_call>fn_name<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>`
+        ak_idx = s.find("<arg_key>")
+        if ak_idx > 0:
+            fn_name = s[:ak_idx].strip()
+            if fn_name:
+                props = (tool_schemas or {}).get(fn_name) or {}
+                args_dict: dict[str, Any] = {}
+                for km in _RE_ARG_KV.finditer(s[ak_idx:]):
+                    p_name = km.group(1).strip()
+                    p_val = km.group(2)
+                    args_dict[p_name] = _coerce_param_value(p_val, props.get(p_name))
+                return {
+                    "index": index,
+                    "id": f"call_{uuid.uuid4().hex[:12]}",
+                    "type": "function",
+                    "function": {
+                        "name": fn_name,
+                        "arguments": json.dumps(args_dict, ensure_ascii=False),
+                    },
+                }
+        # Fallback 3: zero-arg Spark/GLM `<tool_call>fn_name</tool_call>`
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.:-]*", s):
+            return {
+                "index": index,
+                "id": f"call_{uuid.uuid4().hex[:12]}",
+                "type": "function",
+                "function": {"name": s, "arguments": "{}"},
+            }
         return None
 
     fn_name = m_fn.group(1).strip()
@@ -738,7 +1093,7 @@ class ParseDelta:
 
 class StreamingResponseParser:
     """
-    Incremental state-machine parser for LFM3 output tokens.
+    Incremental state-machine parser for model output tokens.
     Cleanly separates:
       - `<think>...</think>` -> `reasoning_content`
       - `<tool_call>...</tool_call>` -> structured OpenAI `tool_calls`
@@ -749,9 +1104,26 @@ class StreamingResponseParser:
     _THINK_WATCH_TAGS   = ("</think>",) + _SPECIAL_STRIP_TAGS
     _TOOL_WATCH_TAGS    = ("</tool_call>",) + _SPECIAL_STRIP_TAGS
 
-    def __init__(self, started_in_thinking: bool = False, tool_schemas: dict[str, dict[str, Any]] | None = None):
+    def __init__(
+        self,
+        started_in_thinking: bool = False,
+        tool_schemas: dict[str, dict[str, Any]] | None = None,
+        special_strip_tags: tuple[str, ...] | None = None,
+        think_open: str = "<think>",
+        think_close: str = "</think>",
+        tool_open: str = "<tool_call>",
+        tool_close: str = "</tool_call>",
+    ):
         self.state = "THINK" if started_in_thinking else "CONTENT"
         self.tool_schemas = tool_schemas or {}
+        self.think_open = think_open
+        self.think_close = think_close
+        self.tool_open = tool_open
+        self.tool_close = tool_close
+        self._strip_tags = special_strip_tags if special_strip_tags is not None else _SPECIAL_STRIP_TAGS
+        self._content_watch_tags = (think_open, tool_open) + self._strip_tags
+        self._think_watch_tags = (think_close,) + self._strip_tags
+        self._tool_watch_tags = (tool_close,) + self._strip_tags
         self.buf = ""
         self.tool_buf = ""
         self.tool_count = 0
@@ -770,7 +1142,7 @@ class StreamingResponseParser:
         return self._drain(final=True)
 
     def _strip_specials(self, s: str) -> str:
-        for st in _SPECIAL_STRIP_TAGS:
+        for st in self._strip_tags:
             if st in s:
                 s = s.replace(st, "")
         return s
@@ -779,13 +1151,13 @@ class StreamingResponseParser:
         out = ParseDelta()
         while True:
             if self.state == "THINK":
-                idx = self.buf.find("</think>")
+                idx = self.buf.find(self.think_close)
                 if idx != -1:
                     chunk = self._strip_specials(self.buf[:idx])
                     if chunk:
                         out.reasoning_content += chunk
                         self.full_reasoning += chunk
-                    self.buf = self.buf[idx + len("</think>"):]
+                    self.buf = self.buf[idx + len(self.think_close):]
                     self.state = "CONTENT"
                     continue
                 if final:
@@ -795,7 +1167,7 @@ class StreamingResponseParser:
                         self.full_reasoning += chunk
                     self.buf = ""
                     break
-                hold = _partial_tag_suffix_len(self.buf, self._THINK_WATCH_TAGS)
+                hold = _partial_tag_suffix_len(self.buf, self._think_watch_tags)
                 emit_n = len(self.buf) - hold
                 if emit_n > 0:
                     chunk = self._strip_specials(self.buf[:emit_n])
@@ -806,10 +1178,10 @@ class StreamingResponseParser:
                 break
 
             elif self.state == "TOOL":
-                idx = self.buf.find("</tool_call>")
+                idx = self.buf.find(self.tool_close)
                 if idx != -1:
                     self.tool_buf += self.buf[:idx]
-                    self.buf = self.buf[idx + len("</tool_call>"):]
+                    self.buf = self.buf[idx + len(self.tool_close):]
                     tc = parse_tool_call_xml(self.tool_buf, self.tool_schemas, index=self.tool_count)
                     if tc is not None:
                         self.tool_count += 1
@@ -819,7 +1191,7 @@ class StreamingResponseParser:
                     self.state = "CONTENT"
                     continue
                 if final:
-                    # Truncated tool call on max_tokens — try to recover if <function=...> is present
+                    # Truncated tool call on max_tokens — try to recover if tool body is parseable
                     self.tool_buf += self.buf
                     self.buf = ""
                     tc = parse_tool_call_xml(self.tool_buf, self.tool_schemas, index=self.tool_count)
@@ -830,7 +1202,7 @@ class StreamingResponseParser:
                     self.tool_buf = ""
                     self.state = "CONTENT"
                     break
-                hold = _partial_tag_suffix_len(self.buf, self._TOOL_WATCH_TAGS)
+                hold = _partial_tag_suffix_len(self.buf, self._tool_watch_tags)
                 keep_n = len(self.buf) - hold
                 if keep_n > 0:
                     self.tool_buf += self.buf[:keep_n]
@@ -838,19 +1210,19 @@ class StreamingResponseParser:
                 break
 
             else:  # CONTENT
-                # Check earliest occurrence of <think> or <tool_call>
-                i_th = self.buf.find("<think>")
-                i_tc = self.buf.find("<tool_call>")
-                candidates = [(i, tag) for i, tag in ((i_th, "<think>"), (i_tc, "<tool_call>")) if i != -1]
+                # Check earliest occurrence of think_open or tool_open
+                i_th = self.buf.find(self.think_open)
+                i_tc = self.buf.find(self.tool_open)
+                candidates = [(i, tag) for i, tag in ((i_th, self.think_open), (i_tc, self.tool_open)) if i != -1]
                 if candidates:
                     pos, tag = min(candidates, key=lambda x: x[0])
                     pre = self._strip_specials(self.buf[:pos])
                     # Don't emit pure whitespace sitting directly between </think> and <tool_call>
-                    if pre and not (tag == "<tool_call>" and not self.full_content and not pre.strip()):
+                    if pre and not (tag == self.tool_open and not self.full_content and not pre.strip()):
                         out.content += pre
                         self.full_content += pre
                     self.buf = self.buf[pos + len(tag):]
-                    if tag == "<think>":
+                    if tag == self.think_open:
                         self.state = "THINK"
                     else:
                         self.state = "TOOL"
@@ -869,7 +1241,7 @@ class StreamingResponseParser:
                 # hold briefly so whitespace before `<tool_call>` doesn't become stray content!
                 if not self.full_content and self.buf and not self.buf.strip() and len(self.buf) < 8:
                     break
-                hold = _partial_tag_suffix_len(self.buf, self._CONTENT_WATCH_TAGS)
+                hold = _partial_tag_suffix_len(self.buf, self._content_watch_tags)
                 emit_n = len(self.buf) - hold
                 if emit_n > 0:
                     prefix_chunk = self.buf[:emit_n]

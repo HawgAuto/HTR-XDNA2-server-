@@ -28,12 +28,16 @@ os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 import argparse
 import asyncio
+import atexit
 import json
+import subprocess
 import sys
 import time
 import uuid
 from contextlib import asynccontextmanager
 from typing import Any
+
+import httpx
 
 # Ensure src/ is importable regardless of working directory
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -98,7 +102,7 @@ class CompletionRequest(BaseModel):
 
     model: str | None = None
     prompt: str | list[str]
-    max_tokens: int = 256
+    max_tokens: int | None = None
     temperature: float = 0.0
     top_p: float = 1.0
     top_k: int = 0
@@ -136,6 +140,249 @@ class DecideBatchRequest(BaseModel):
     set_size: int | None = None
 
 
+class DecisionsModeRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    mode: str = "toggle"  # "combined" | "split" | "toggle"
+    port: int | None = None
+    proxy: bool | None = None
+
+
+class DecisionsSplitManager:
+    """Manages runtime combined <-> split toggling of d1-Omni-2B onto a dedicated server process."""
+
+    def __init__(
+        self,
+        scheduler: EngineScheduler,
+        *,
+        initial_mode: str = "combined",
+        decisions_host: str = "0.0.0.0",
+        decisions_port: int = 8099,
+        proxy_decisions: bool = True,
+        decisions_kv_blocks: int = 512,
+        decisions_max_seq: int = 4096,
+        is_child: bool = False,
+    ):
+        self.scheduler = scheduler
+        self.initial_mode = initial_mode
+        self.mode: str = "combined"
+        self.decisions_host = decisions_host
+        self.decisions_port = int(decisions_port)
+        self.proxy_decisions = bool(proxy_decisions)
+        self.decisions_kv_blocks = int(decisions_kv_blocks)
+        self.decisions_max_seq = int(decisions_max_seq)
+        self.is_child = bool(is_child)
+
+        self._lock = asyncio.Lock()
+        self._proc: subprocess.Popen | None = None
+        self._log_fp = None
+        self._log_path: str | None = None
+        self._http: httpx.AsyncClient | None = None
+        atexit.register(self._stop_child_sync)
+
+    @property
+    def internal_url(self) -> str:
+        return f"http://127.0.0.1:{self.decisions_port}"
+
+    @property
+    def advertised_url(self) -> str:
+        host = self.decisions_host
+        return f"http://{host}:{self.decisions_port}"
+
+    def _child_running(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    def _stop_child_sync(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=10)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+        if self._log_fp is not None:
+            try:
+                self._log_fp.close()
+            except Exception:
+                pass
+            self._log_fp = None
+
+    async def startup(self) -> None:
+        self._http = httpx.AsyncClient(timeout=120.0)
+        if not self.is_child and self.initial_mode == "split":
+            await self.set_mode("split")
+
+    async def shutdown(self) -> None:
+        await asyncio.to_thread(self._stop_child_sync)
+        if self._http is not None:
+            await self._http.aclose()
+            self._http = None
+
+    def health_fields(self) -> dict[str, Any]:
+        if self.is_child:
+            return {
+                "decisions_mode": "dedicated_child",
+            }
+        fields: dict[str, Any] = {
+            "decisions_mode": self.mode,
+            "decisions_port": self.decisions_port,
+            "decisions_proxy": self.proxy_decisions,
+        }
+        if self.mode == "split":
+            fields["decisions_url"] = self.advertised_url
+            fields["decisions_child_pid"] = self._proc.pid if self._proc is not None else None
+            fields["decisions_child_running"] = self._child_running()
+        return fields
+
+    async def _spawn_and_wait(self, port: int) -> None:
+        self._stop_child_sync()
+        self.decisions_port = int(port)
+        script_path = os.path.join(self.scheduler.repo_root, "openai_server.py")
+        if not os.path.exists(script_path):
+            script_path = os.path.abspath(__file__)
+
+        cmd = [
+            sys.executable,
+            script_path,
+            "--host", self.decisions_host,
+            "--port", str(self.decisions_port),
+            "--model", "d1-Omni-2B",
+            "--models", "d1-Omni-2B",
+            "--repo-root", self.scheduler.repo_root,
+            "--models-dir", self.scheduler.models_dir,
+            "--kv-dtype", self.scheduler.kv_dtype,
+            "--max-seq", str(self.decisions_max_seq),
+            "--kv-blocks", str(self.decisions_kv_blocks),
+            "--max-resident", "1",
+            "--no-auto-swap",
+            "--decisions-mode", "combined",
+            "--decisions-child",
+        ]
+        env = os.environ.copy()
+        # Cap child OpenMP threads so concurrent 8098 + 8099 runs share 16 physical Zen 5 cores cleanly
+        env["OMP_NUM_THREADS"] = os.environ.get("XDNA_DECISIONS_OMP_THREADS", "8")
+        env["OPENBLAS_NUM_THREADS"] = "1"
+        env["ROCR_VISIBLE_DEVICES"] = ""
+        env["HIP_VISIBLE_DEVICES"] = ""
+        env["CUDA_VISIBLE_DEVICES"] = ""
+
+        self._log_path = os.path.join(self.scheduler.repo_root, f"decisions-{self.decisions_port}.log")
+        self._log_fp = open(self._log_path, "a", encoding="utf-8")
+        self._proc = subprocess.Popen(
+            cmd,
+            cwd=self.scheduler.repo_root,
+            env=env,
+            stdout=self._log_fp,
+            stderr=subprocess.STDOUT,
+            **({"start_new_session": True} if os.name != "nt" else {}),
+        )
+
+        # Wait up to 30s for child /health == 200
+        assert self._http is not None
+        deadline = time.monotonic() + 30.0
+        last_err = ""
+        while time.monotonic() < deadline:
+            if not self._child_running():
+                rc = self._proc.returncode if self._proc else -1
+                tail = ""
+                try:
+                    with open(self._log_path, "r", encoding="utf-8", errors="replace") as f:
+                        tail = "".join(f.readlines()[-20:])
+                except Exception:
+                    pass
+                self._stop_child_sync()
+                raise RuntimeError(f"Dedicated d1-Omni-2B server exited early (rc={rc}): {tail}")
+            try:
+                r = await self._http.get(f"{self.internal_url}/health", timeout=2.0)
+                if r.status_code == 200:
+                    return
+                last_err = f"HTTP {r.status_code}"
+            except Exception as exc:
+                last_err = str(exc)
+            await asyncio.sleep(0.25)
+
+        self._stop_child_sync()
+        raise RuntimeError(f"Timed out waiting for dedicated d1-Omni-2B server on :{self.decisions_port} ({last_err})")
+
+    async def set_mode(
+        self,
+        mode: str = "toggle",
+        port: int | None = None,
+        proxy: bool | None = None,
+    ) -> dict[str, Any]:
+        if self.is_child:
+            raise ValueError("Cannot toggle decisions mode on a dedicated d1-Omni-2B child instance")
+
+        async with self._lock:
+            target = (mode or "toggle").strip().lower()
+            if target == "toggle":
+                target = "combined" if self.mode == "split" else "split"
+            if target not in ("combined", "split"):
+                raise ValueError(f"Invalid mode {mode!r}; expected 'combined', 'split', or 'toggle'")
+
+            if proxy is not None:
+                self.proxy_decisions = bool(proxy)
+            target_port = int(port) if port is not None else self.decisions_port
+
+            if target == "split":
+                if self.mode != "split" or not self._child_running() or target_port != self.decisions_port:
+                    await self._spawn_and_wait(target_port)
+                await asyncio.to_thread(self.scheduler.set_model_enabled, "d1-Omni-2B", False)
+                self.mode = "split"
+            else:
+                await asyncio.to_thread(self._stop_child_sync)
+                await asyncio.to_thread(self.scheduler.set_model_enabled, "d1-Omni-2B", True)
+                self.mode = "combined"
+
+        return await self.status()
+
+    async def status(self) -> dict[str, Any]:
+        child_health = None
+        child_ok = False
+        if self.mode == "split" and self._child_running() and self._http is not None:
+            try:
+                r = await self._http.get(f"{self.internal_url}/health", timeout=2.0)
+                if r.status_code == 200:
+                    child_health = r.json()
+                    child_ok = True
+            except Exception:
+                child_ok = False
+        return {
+            "mode": "dedicated_child" if self.is_child else self.mode,
+            "decisions_host": self.decisions_host,
+            "decisions_port": self.decisions_port,
+            "decisions_url": self.advertised_url if self.mode == "split" else None,
+            "proxy_decisions": self.proxy_decisions,
+            "child_pid": self._proc.pid if (self._proc is not None and self._child_running()) else None,
+            "child_running": self._child_running(),
+            "child_healthy": child_ok,
+            "child_log": self._log_path if self.mode == "split" else None,
+            "child_health": child_health,
+            "local_models": [s.canonical_id for s in self.scheduler.allowed_specs()],
+        }
+
+    async def proxy_post(self, path: str, payload: dict[str, Any]) -> JSONResponse | dict[str, Any]:
+        if not self._child_running():
+            return _openai_error(503, f"Dedicated d1-Omni-2B server on :{self.decisions_port} is not running", err_type="server_error")
+        assert self._http is not None
+        try:
+            r = await self._http.post(f"{self.internal_url}{path}", json=payload)
+            try:
+                data = r.json()
+            except Exception:
+                data = {"error": {"message": r.text, "type": "server_error"}}
+            if r.status_code == 200:
+                return data
+            return JSONResponse(status_code=r.status_code, content=data)
+        except Exception as exc:
+            return _openai_error(502, f"Failed to reach dedicated d1-Omni-2B server on :{self.decisions_port}: {exc}", err_type="server_error")
+
+
 def _normalize_stop(stop: str | list[str] | None) -> list[str]:
     if stop is None:
         return []
@@ -157,6 +404,18 @@ def _resolve_enable_thinking(req: ChatCompletionRequest) -> bool | None:
     return None
 
 
+def _resolve_reasoning_effort(req: ChatCompletionRequest) -> str | float | None:
+    eff: Any = req.reasoning_effort
+    if eff is None and req.chat_template_kwargs and "reasoning_effort" in req.chat_template_kwargs:
+        eff = req.chat_template_kwargs["reasoning_effort"]
+    if isinstance(eff, str):
+        norm = eff.strip().lower()
+        if norm in ("", "none", "off", "false", "0"):
+            return None
+        return norm
+    return eff
+
+
 def _openai_error(status_code: int, message: str, err_type: str = "invalid_request_error") -> JSONResponse:
     return JSONResponse(
         status_code=status_code,
@@ -173,13 +432,17 @@ def _build_usage(prompt_tokens: int, completion_tokens: int, cached_tokens: int)
     }
 
 
-def create_app(scheduler: EngineScheduler) -> FastAPI:
+def create_app(scheduler: EngineScheduler, split_mgr: DecisionsSplitManager | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         scheduler.start()
+        if split_mgr is not None:
+            await split_mgr.startup()
         try:
             yield
         finally:
+            if split_mgr is not None:
+                await split_mgr.shutdown()
             scheduler.stop()
 
     app = FastAPI(
@@ -198,14 +461,39 @@ def create_app(scheduler: EngineScheduler) -> FastAPI:
 
     @app.get("/health")
     async def get_health():
-        return scheduler.health()
+        snap = scheduler.health()
+        if split_mgr is not None:
+            snap.update(split_mgr.health_fields())
+        return snap
+
+    @app.get("/v1/decisions/mode")
+    @app.get("/api/v1/decisions/mode")
+    @app.get("/v1/admin/decisions-mode")
+    async def get_decisions_mode():
+        if split_mgr is None:
+            return {"mode": "combined", "local_models": [s.canonical_id for s in scheduler.allowed_specs()]}
+        return await split_mgr.status()
+
+    @app.post("/v1/decisions/mode")
+    @app.post("/api/v1/decisions/mode")
+    @app.post("/v1/admin/decisions-mode")
+    async def set_decisions_mode(body: DecisionsModeRequest | None = None):
+        if split_mgr is None:
+            return _openai_error(400, "Decisions split manager is not configured on this server")
+        req = body or DecisionsModeRequest()
+        try:
+            return await split_mgr.set_mode(mode=req.mode, port=req.port, proxy=req.proxy)
+        except ValueError as exc:
+            return _openai_error(400, str(exc))
+        except Exception as exc:
+            return _openai_error(500, str(exc), err_type="server_error")
 
     @app.get("/v1/models")
     async def list_models():
         created = int(scheduler.start_time)
         data = []
         active_id = scheduler.active_spec.canonical_id if scheduler.active_spec else scheduler.default_model
-        for sp in MODEL_SPECS:
+        for sp in scheduler.allowed_specs():
             data.append({
                 "id": sp.canonical_id,
                 "object": "model",
@@ -234,6 +522,11 @@ def create_app(scheduler: EngineScheduler) -> FastAPI:
             sp = resolve_model_spec(model_id, scheduler.default_model)
         except ValueError as exc:
             return _openai_error(404, str(exc), err_type="invalid_request_error")
+        if not scheduler.is_model_allowed(sp.canonical_id):
+            hint = ""
+            if sp.canonical_id == "d1-Omni-2B" and split_mgr is not None and split_mgr.mode == "split":
+                hint = f" (currently running in split mode on {split_mgr.advertised_url})"
+            return _openai_error(404, f"Model {sp.canonical_id!r} is not hosted on this server{hint}")
         active_id = scheduler.active_spec.canonical_id if scheduler.active_spec else scheduler.default_model
         return {
             "id": sp.canonical_id,
@@ -261,6 +554,10 @@ def create_app(scheduler: EngineScheduler) -> FastAPI:
             spec = resolve_model_spec(body.model, scheduler.default_model)
         except ValueError as exc:
             return _openai_error(404, str(exc))
+        if not scheduler.is_model_allowed(spec.canonical_id):
+            if spec.canonical_id == "d1-Omni-2B" and split_mgr is not None and split_mgr.mode == "split":
+                return _openai_error(409, f"d1-Omni-2B is running in split mode on {split_mgr.advertised_url}")
+            return _openai_error(404, f"Model {spec.canonical_id!r} is not enabled on this server")
 
         if not body.messages:
             return _openai_error(400, "`messages` must be a non-empty list")
@@ -275,7 +572,7 @@ def create_app(scheduler: EngineScheduler) -> FastAPI:
 
         max_tok = body.max_completion_tokens if body.max_completion_tokens is not None else body.max_tokens
         if max_tok is None:
-            max_tok = 512
+            max_tok = scheduler.max_seq - 1
         max_tok = max(1, min(int(max_tok), scheduler.max_seq - 1))
 
         req_id = f"chatcmpl-{uuid.uuid4().hex[:16]}"
@@ -291,6 +588,8 @@ def create_app(scheduler: EngineScheduler) -> FastAPI:
             tools=body.tools,
             tool_choice=body.tool_choice,
             enable_thinking=_resolve_enable_thinking(body),
+            reasoning_effort=_resolve_reasoning_effort(body),
+            chat_template_kwargs=body.chat_template_kwargs,
             modalities=modalities,
             use_audio_in_video=body.use_audio_in_video,
             video_fps=body.video_fps,
@@ -471,6 +770,10 @@ def create_app(scheduler: EngineScheduler) -> FastAPI:
             spec = resolve_model_spec(body.model, scheduler.default_model)
         except ValueError as exc:
             return _openai_error(404, str(exc))
+        if not scheduler.is_model_allowed(spec.canonical_id):
+            if spec.canonical_id == "d1-Omni-2B" and split_mgr is not None and split_mgr.mode == "split":
+                return _openai_error(409, f"d1-Omni-2B is running in split mode on {split_mgr.advertised_url}")
+            return _openai_error(404, f"Model {spec.canonical_id!r} is not enabled on this server")
 
         prompt_str = body.prompt[0] if isinstance(body.prompt, list) else body.prompt
         req_id = f"cmpl-{uuid.uuid4().hex[:16]}"
@@ -484,7 +787,7 @@ def create_app(scheduler: EngineScheduler) -> FastAPI:
             is_chat=False,
             raw_prompt=prompt_str,
             sampling=SamplingParams(
-                max_tokens=max(1, min(int(body.max_tokens), scheduler.max_seq - 1)),
+                max_tokens=max(1, min(int(body.max_tokens) if body.max_tokens is not None else scheduler.max_seq - 1, scheduler.max_seq - 1)),
                 temperature=float(body.temperature),
                 top_p=float(body.top_p),
                 top_k=int(body.top_k),
@@ -584,6 +887,16 @@ def create_app(scheduler: EngineScheduler) -> FastAPI:
         if not body.questions:
             return _openai_error(400, "`questions` must be a non-empty object")
 
+        if split_mgr is not None and split_mgr.mode == "split":
+            if split_mgr.proxy_decisions:
+                return await split_mgr.proxy_post("/api/v1/decide", body.model_dump(exclude_none=True))
+            return _openai_error(
+                409,
+                f"d1-Omni-2B Decisions API is running in split mode on {split_mgr.advertised_url}/api/v1/decide",
+            )
+        if not scheduler.is_model_allowed("d1-Omni-2B"):
+            return _openai_error(404, "d1-Omni-2B is not enabled on this server instance")
+
         loop = asyncio.get_running_loop()
         fut: asyncio.Future = loop.create_future()
         dreq = DecisionRequest(
@@ -614,6 +927,13 @@ def create_app(scheduler: EngineScheduler) -> FastAPI:
     @app.post("/api/v1/decide/batch")
     @app.post("/v1/decide/batch")
     async def decide_batch_endpoint(body: DecideBatchRequest):
+        if split_mgr is not None and split_mgr.mode == "split":
+            if split_mgr.proxy_decisions:
+                return await split_mgr.proxy_post("/api/v1/decide/batch", body.model_dump(exclude_none=True))
+            return _openai_error(
+                409,
+                f"d1-Omni-2B Decisions API is running in split mode on {split_mgr.advertised_url}/api/v1/decide/batch",
+            )
         results = []
         for item in body.requests:
             merged = DecideRequest(
@@ -653,7 +973,27 @@ def main() -> None:
     ap.add_argument("--no-warm-mm", action="store_true", help="Unload inactive Omni multimodal towers on swap to minimize CPU RAM")
     ap.add_argument("--preload-all", action="store_true", help="Pre-warm all available models at startup for fast first hot-swap")
     ap.add_argument("--no-spec", action="store_true", help="Disable single-sequence lossless M=8 speculative decode")
+    ap.add_argument("--models", default=None, help="Comma-separated allowlist of models to serve (e.g. LFM3-Omni-2B,LFM3-1.7B)")
+    ap.add_argument("--exclude-models", default=None, help="Comma-separated models to exclude (e.g. d1-Omni-2B)")
+    ap.add_argument("--decisions-mode", choices=["combined", "split"], default="combined", help="Host d1-Omni-2B in-process ('combined') or on a separate server instance ('split')")
+    ap.add_argument("--decisions-host", default=None, help="Bind host for split d1-Omni-2B server (default: same as --host)")
+    ap.add_argument("--decisions-port", type=int, default=8099, help="Bind port for split d1-Omni-2B server (default: 8099)")
+    ap.add_argument("--decisions-kv-blocks", type=int, default=512, help="KV blocks for split d1-Omni-2B server (default: 512)")
+    ap.add_argument("--decisions-max-seq", type=int, default=4096, help="Max sequence length for split d1-Omni-2B server (default: 4096)")
+    ap.add_argument("--no-decisions-proxy", action="store_true", help="In split mode, return 409 on :8098/api/v1/decide instead of proxying to --decisions-port")
+    ap.add_argument("--decisions-child", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args()
+
+    allowed_models: list[str] | None = None
+    if args.models:
+        allowed_models = [m.strip() for m in args.models.split(",") if m.strip()]
+    if args.exclude_models:
+        excluded = {resolve_model_spec(m.strip()).canonical_id for m in args.exclude_models.split(",") if m.strip()}
+        base = allowed_models if allowed_models is not None else [s.canonical_id for s in MODEL_SPECS]
+        allowed_models = [m for m in base if resolve_model_spec(m).canonical_id not in excluded]
+    if args.decisions_mode == "split" and not args.decisions_child:
+        base = allowed_models if allowed_models is not None else [s.canonical_id for s in MODEL_SPECS]
+        allowed_models = [m for m in base if resolve_model_spec(m).canonical_id != "d1-Omni-2B"]
 
     sched = EngineScheduler(
         repo_root=args.repo_root,
@@ -669,8 +1009,19 @@ def main() -> None:
         max_resident=args.max_resident,
         warm_mm=not args.no_warm_mm,
         preload_all=args.preload_all,
+        allowed_models=allowed_models,
     )
-    app = create_app(sched)
+    split_mgr = DecisionsSplitManager(
+        sched,
+        initial_mode=args.decisions_mode,
+        decisions_host=args.decisions_host or args.host,
+        decisions_port=args.decisions_port,
+        proxy_decisions=not args.no_decisions_proxy,
+        decisions_kv_blocks=args.decisions_kv_blocks,
+        decisions_max_seq=args.decisions_max_seq,
+        is_child=args.decisions_child,
+    )
+    app = create_app(sched, split_mgr)
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 
 

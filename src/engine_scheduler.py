@@ -29,13 +29,7 @@ import numpy as np
 from tokenizers import Tokenizer
 
 from chat_protocol import (
-    OMNI_PLACEHOLDER_IDS,
-    TOK_AUDIO_START,
-    TOK_EOS,
-    TOK_IM_END,
-    TOK_MIXED_START,
-    TOK_TEXT_END,
-    TOK_VISION_END,
+    ChatProtocol,
     PreparedPrompt,
     StreamingResponseParser,
     build_chat_prompt,
@@ -602,6 +596,8 @@ class GenerationRequest:
     tools: list[dict[str, Any]] | None = None
     tool_choice: Any = None
     enable_thinking: bool | None = None
+    reasoning_effort: str | float | None = None
+    chat_template_kwargs: dict[str, Any] | None = None
     modalities: list[str] = field(default_factory=lambda: ["text"])
     use_audio_in_video: bool = False
     video_fps: float = 2.0
@@ -626,6 +622,14 @@ class DecisionRequest:
     loop: asyncio.AbstractEventLoop | None = None
     future: asyncio.Future | None = None
     cancel_event: threading.Event = field(default_factory=threading.Event)
+
+
+@dataclass
+class _ControlRequest:
+    action: str  # "evict"
+    model: str
+    done_event: threading.Event = field(default_factory=threading.Event)
+    error: str | None = None
 
 
 @dataclass
@@ -691,6 +695,7 @@ class EngineScheduler:
         max_resident: int = 1,
         warm_mm: bool = True,
         preload_all: bool = False,
+        allowed_models: list[str] | None = None,
     ):
         self.repo_root = os.path.abspath(
             repo_root or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -712,16 +717,22 @@ class EngineScheduler:
         self.max_resident = max(1, int(max_resident))
         self.warm_mm = bool(warm_mm)
         self.preload_all = bool(preload_all)
+        if allowed_models is not None:
+            self._allowed_models: set[str] | None = {resolve_model_spec(m).canonical_id for m in allowed_models}
+            if self.default_model not in self._allowed_models and self._allowed_models:
+                self.default_model = next(s.canonical_id for s in MODEL_SPECS if s.canonical_id in self._allowed_models)
+        else:
+            self._allowed_models = None
 
         self.start_time = time.time()
-        self._req_queue: queue.Queue[GenerationRequest | DecisionRequest | None] = queue.Queue()
+        self._req_queue: queue.Queue[GenerationRequest | DecisionRequest | _ControlRequest | None] = queue.Queue()
         self._stop_flag = threading.Event()
         self._ready_event = threading.Event()
         self._init_error: Exception | None = None
 
         self._shared_rt: SharedXdnaRuntime | None = None
         self._assets_cache: dict[str, ModelWeightAssets] = {}
-        self._cpu_cache: dict[str, tuple[OmniRuntime, Tokenizer, D1DecisionRuntime | None]] = {}
+        self._cpu_cache: dict[str, tuple[OmniRuntime, Tokenizer, ChatProtocol, D1DecisionRuntime | None]] = {}
         self._resident: OrderedDict[str, _ResidentEngine] = OrderedDict()
 
         self.active_spec: ModelSpec | None = None
@@ -729,6 +740,7 @@ class EngineScheduler:
         self.omni: OmniRuntime | None = None
         self.d1: D1DecisionRuntime | None = None
         self.tokenizer: Tokenizer | None = None
+        self.protocol: ChatProtocol | None = None
         self.cache: RadixPrefixCache | None = None
         self._conv_state_elems: int = 0
 
@@ -764,11 +776,46 @@ class EngineScheduler:
     def submit_decision(self, req: DecisionRequest) -> None:
         self._req_queue.put(req)
 
+    def allowed_specs(self) -> list[ModelSpec]:
+        with self._lock:
+            allowed = set(self._allowed_models) if self._allowed_models is not None else None
+        if allowed is None:
+            return list(MODEL_SPECS)
+        return [s for s in MODEL_SPECS if s.canonical_id in allowed]
+
+    def is_model_allowed(self, canonical_id: str) -> bool:
+        with self._lock:
+            if self._allowed_models is None:
+                return True
+            return canonical_id in self._allowed_models
+
+    def set_model_enabled(self, model_name: str, enabled: bool, wait_timeout: float = 60.0) -> None:
+        cid = resolve_model_spec(model_name).canonical_id
+        with self._lock:
+            if self._allowed_models is None:
+                self._allowed_models = {s.canonical_id for s in MODEL_SPECS}
+            if enabled:
+                self._allowed_models.add(cid)
+            else:
+                self._allowed_models.discard(cid)
+                if not self._allowed_models:
+                    self._allowed_models.add(cid)
+                    raise ValueError("Cannot disable the last remaining model on this server")
+                if self.default_model == cid:
+                    self.default_model = next(s.canonical_id for s in MODEL_SPECS if s.canonical_id in self._allowed_models)
+        if not enabled and self._worker.is_alive():
+            ctrl = _ControlRequest(action="evict", model=cid)
+            self._req_queue.put(ctrl)
+            if not ctrl.done_event.wait(timeout=wait_timeout):
+                raise TimeoutError(f"Timed out waiting to evict {cid} from scheduler")
+            if ctrl.error:
+                raise RuntimeError(ctrl.error)
+
     def health(self) -> dict[str, Any]:
         with self._lock:
             snap = dict(self._stats_snapshot)
         snap["uptime_sec"] = round(time.time() - self.start_time, 2)
-        snap["available_models"] = [s.canonical_id for s in MODEL_SPECS]
+        snap["available_models"] = [s.canonical_id for s in self.allowed_specs()]
         snap["auto_swap"] = self.auto_swap
         return snap
 
@@ -817,6 +864,7 @@ class EngineScheduler:
         self.omni = None
         self.d1 = None
         self.tokenizer = None
+        self.protocol = None
         self.cache = None
         self.active_spec = None
         gc.collect()
@@ -862,34 +910,36 @@ class EngineScheduler:
             self._assets_cache[cid] = assets
         return assets, hf_dir
 
-    def _get_cpu_components(self, spec: ModelSpec, hf_dir: str, npu: So4NpuModel) -> tuple[OmniRuntime, Tokenizer, D1DecisionRuntime | None]:
+    def _get_cpu_components(self, spec: ModelSpec, hf_dir: str, npu: So4NpuModel) -> tuple[OmniRuntime, Tokenizer, ChatProtocol, D1DecisionRuntime | None]:
         cid = spec.canonical_id
         cached = self._cpu_cache.get(cid)
         if cached is not None:
-            omni, tok, d1 = cached
+            omni, tok, proto, d1 = cached
             if d1 is not None:
                 d1.npu = npu
-            return omni, tok, d1
+            return omni, tok, proto, d1
         tok_path = os.path.join(hf_dir, "tokenizer.json")
         omni = OmniRuntime(hf_dir, num_threads=16)
         tok = Tokenizer.from_file(tok_path)
+        proto = ChatProtocol.from_model_dir(hf_dir, tokenizer=tok)
         d1 = D1DecisionRuntime(hf_dir, npu, omni) if (spec.has_d1 or cid == "d1-Omni-2B") else None
         if self.warm_mm:
-            self._cpu_cache[cid] = (omni, tok, d1)
-        return omni, tok, d1
+            self._cpu_cache[cid] = (omni, tok, proto, d1)
+        return omni, tok, proto, d1
 
     def _new_prefix_cache(self, npu: So4NpuModel) -> RadixPrefixCache:
         def _zero_blk(pb: int):
             npu.lib.so4_engine_kv_zero_block(npu.eng, pb)
         return RadixPrefixCache(self.num_kv_blocks, _zero_blk, max_conv_snapshots=128)
 
-    def _activate_bundle(self, bundle: _ResidentEngine, omni: OmniRuntime, tok: Tokenizer, d1: D1DecisionRuntime | None) -> None:
+    def _activate_bundle(self, bundle: _ResidentEngine, omni: OmniRuntime, tok: Tokenizer, proto: ChatProtocol, d1: D1DecisionRuntime | None) -> None:
         self.active_spec = bundle.spec
         self.npu = bundle.npu
         self.cache = bundle.cache
         self._conv_state_elems = bundle.conv_state_elems
         self.omni = omni
         self.tokenizer = tok
+        self.protocol = proto
         self.d1 = d1
         if d1 is not None:
             d1.npu = bundle.npu
@@ -898,9 +948,10 @@ class EngineScheduler:
 
     def _preload_all_models(self) -> None:
         """Optionally pre-warm all installed shipped models at startup."""
+        allowed = self.allowed_specs()
         default_sp = resolve_model_spec(self.default_model)
-        order = [sp for sp in MODEL_SPECS if sp.canonical_id != default_sp.canonical_id]
-        if self.max_resident >= len(MODEL_SPECS):
+        order = [sp for sp in allowed if sp.canonical_id != default_sp.canonical_id]
+        if self.max_resident >= len(allowed):
             for sp in order:
                 try:
                     self._resolve_model_dirs(sp)
@@ -936,8 +987,8 @@ class EngineScheduler:
             self._resident.move_to_end(cid)
             bundle = self._resident[cid]
             _, hf_dir = self._resolve_model_dirs(spec)
-            omni, tok, d1 = self._get_cpu_components(spec, hf_dir, bundle.npu)
-            self._activate_bundle(bundle, omni, tok, d1)
+            omni, tok, proto, d1 = self._get_cpu_components(spec, hf_dir, bundle.npu)
+            self._activate_bundle(bundle, omni, tok, proto, d1)
             dt_ms = (time.perf_counter() - t0) * 1e3
             self._last_swap_ms = round(dt_ms, 2)
             self._last_swap_mode = "resident_ptr"
@@ -952,14 +1003,14 @@ class EngineScheduler:
         if len(self._resident) >= self.max_resident:
             evict_id, lru = self._resident.popitem(last=False)
             if lru.npu.shape_signature() == assets.shape_sig:
-                omni, tok, d1 = self._get_cpu_components(spec, hf_dir, lru.npu)
+                omni, tok, proto, d1 = self._get_cpu_components(spec, hf_dir, lru.npu)
                 timings = lru.npu.hot_rebind(assets, tokenizer=tok)
                 # Reset prefix cache over the reused KV pool
                 new_cache = self._new_prefix_cache(lru.npu)
                 ck1 = max(1, lru.npu.conv_k - 1)
                 bundle = _ResidentEngine(spec=spec, npu=lru.npu, cache=new_cache, conv_state_elems=lru.npu.n_layers * ck1 * lru.npu.H)
                 self._resident[cid] = bundle
-                self._activate_bundle(bundle, omni, tok, d1)
+                self._activate_bundle(bundle, omni, tok, proto, d1)
                 dt_ms = (time.perf_counter() - t0) * 1e3
                 self._last_swap_ms = round(dt_ms, 2)
                 self._last_swap_mode = "warm_rebind"
@@ -991,7 +1042,7 @@ class EngineScheduler:
             npu.close()
             raise RuntimeError(f"so4_engine_init_paged failed with rc={rc}")
 
-        omni, tok, d1 = self._get_cpu_components(spec, hf_dir, npu)
+        omni, tok, proto, d1 = self._get_cpu_components(spec, hf_dir, npu)
         ck1 = max(1, npu.conv_k - 1)
         bundle = _ResidentEngine(
             spec=spec,
@@ -1000,7 +1051,7 @@ class EngineScheduler:
             conv_state_elems=npu.n_layers * ck1 * npu.H,
         )
         self._resident[cid] = bundle
-        self._activate_bundle(bundle, omni, tok, d1)
+        self._activate_bundle(bundle, omni, tok, proto, d1)
 
         dt_ms = (time.perf_counter() - t0) * 1e3
         self._last_swap_ms = round(dt_ms, 2)
@@ -1024,7 +1075,7 @@ class EngineScheduler:
     def _compute_checkpoints(self, token_ids: list[int], cached_tokens: int) -> list[int]:
         """
         Determines smart 16-token-aligned ConvState checkpoint positions during prefill:
-          - End of system prompt / message turns (`TOK_IM_END`) and media spans (`TOK_VISION_END`)
+          - End of system prompt / message turns and media spans (`protocol.boundary_ids`)
           - Every 512 tokens (exact native NPU turbo prefill chunk size -> 0.00ms overhead!)
           - Final full 16-token block before the tail (`((M - 1) // 16) * 16`)
         """
@@ -1035,9 +1086,10 @@ class EngineScheduler:
 
         pts: set[int] = set()
         # Natural semantic boundaries (first 4 message/vision endings)
+        boundary_ids = self.protocol.boundary_ids if self.protocol is not None else set()
         sem_hits = 0
         for idx, tid in enumerate(token_ids):
-            if tid in (TOK_IM_END, TOK_VISION_END):
+            if tid in boundary_ids:
                 b = ((idx + 1) // KV_BLOCK_SIZE) * KV_BLOCK_SIZE
                 if cached_tokens < b <= last_full and b >= 32:
                     pts.add(b)
@@ -1143,6 +1195,7 @@ class EngineScheduler:
                 output_mode = "text"
 
             # Build prompt & encode any vision/video/audio media
+            assert self.protocol is not None
             if req.is_chat:
                 prep = build_chat_prompt(
                     messages=req.messages or [],
@@ -1157,12 +1210,15 @@ class EngineScheduler:
                     use_audio_in_video=req.use_audio_in_video,
                     video_fps=req.video_fps,
                     video_max_frames=req.video_max_frames,
+                    protocol=self.protocol,
+                    reasoning_effort=req.reasoning_effort,
+                    chat_template_kwargs=req.chat_template_kwargs,
                 )
             else:
                 raw_p = req.raw_prompt or ""
                 ids = self.tokenizer.encode(raw_p, add_special_tokens=False).ids
-                if not ids or ids[0] != 124894:
-                    ids = [124894] + ids
+                if self.protocol.bos_id is not None and (not ids or ids[0] != self.protocol.bos_id):
+                    ids = [self.protocol.bos_id] + ids
                 prep = PreparedPrompt(
                     token_ids=ids,
                     inputs_embeds=None,
@@ -1245,7 +1301,7 @@ class EngineScheduler:
             proposer.seed(prep.token_ids)
             rng = np.random.default_rng(req.sampling.seed)
             parser = (
-                StreamingResponseParser(
+                self.protocol.make_parser(
                     started_in_thinking=prep.started_in_thinking,
                     tool_schemas=prep.tool_schemas,
                 )
@@ -1353,9 +1409,8 @@ class EngineScheduler:
             slot.finish_reason = "length"
             return
 
-        eos_ids = {TOK_IM_END, TOK_EOS}
-        if slot.output_mode == "text":
-            eos_ids.add(TOK_TEXT_END)
+        assert self.protocol is not None
+        eos_ids = self.protocol.stop_ids_for_mode(slot.output_mode)
 
         # Speech frame step (AUDIO or INTERLEAVED speaking phase)
         if slot.output_mode != "text" and slot.speaking:
@@ -1367,7 +1422,8 @@ class EngineScheduler:
                 history=list(slot.audio_hist) if slot.audio_hist else None,
             )
             slot.next_embed = np.ascontiguousarray(nxt_emb, dtype=np.float32)
-            slot.all_token_ids.append(125032)  # <|audio_out|>
+            if self.protocol.audio_out_id is not None:
+                slot.all_token_ids.append(self.protocol.audio_out_id)
             if is_eos:
                 slot.audio_done = True
                 slot.speaking = False
@@ -1386,9 +1442,7 @@ class EngineScheduler:
             return
 
         # Text token step
-        suppress = list(OMNI_PLACEHOLDER_IDS)
-        if self.active_spec.is_omni:
-            suppress.extend([TOK_MIXED_START, TOK_AUDIO_START])
+        suppress = self.protocol.suppress_ids_for_mode(slot.output_mode, is_omni=self.active_spec.is_omni)
         rep_hist = None
         if sp.repetition_penalty != 1.0:
             rep_hist = slot.all_token_ids[-256:]
@@ -1404,11 +1458,11 @@ class EngineScheduler:
             presence_penalty=sp.presence_penalty,
             rep_history=rep_hist,
             gen_counts=slot.gen_counts,
-            suppress_ids=suppress if self.active_spec.is_omni else None,
+            suppress_ids=suppress or None,
             rng=slot.rng,
         )
 
-        if slot.output_mode == "interleaved" and tid == TOK_TEXT_END:
+        if slot.output_mode == "interleaved" and self.protocol.text_end_id is not None and tid == self.protocol.text_end_id:
             slot.text_done = True
             slot.speaking = True
             slot.all_token_ids.append(tid)
@@ -1547,8 +1601,9 @@ class EngineScheduler:
         preds = [int(am_arr[i]) for i in range(M)]
 
         # On Omni models, suppress mode/placeholder tokens by verifying none appeared
+        assert self.protocol is not None
         if self.active_spec.is_omni:
-            bad = set(OMNI_PLACEHOLDER_IDS) | {TOK_MIXED_START, TOK_AUDIO_START}
+            bad = set(self.protocol.suppress_ids_for_mode("text", is_omni=True))
             if any(p in bad for p in preds):
                 self.npu.lib.so4_engine_slot_rollback_to_step(self.npu.eng, slot.slot_id, saved_pos, 0)
                 return False
@@ -1568,7 +1623,7 @@ class EngineScheduler:
             )
         slot.proposer.append_accepted(accepted_in)
 
-        eos_ids = {TOK_IM_END, TOK_EOS, TOK_TEXT_END}
+        eos_ids = self.protocol.stop_ids_for_mode("text")
         emitted_seq = draft[:n_acc] + [bonus_tok]
         for t in emitted_seq:
             if t in eos_ids:
@@ -1657,6 +1712,30 @@ class EngineScheduler:
             if s.finished:
                 self._finalize_slot(s)
 
+    def _handle_control(self, ctrl: _ControlRequest) -> None:
+        try:
+            if ctrl.action == "evict":
+                cid = ctrl.model
+                if self.active_spec is not None and self.active_spec.canonical_id == cid:
+                    fallback = self.allowed_specs()[0]
+                    for sp in self.allowed_specs():
+                        if sp.canonical_id == self.default_model:
+                            fallback = sp
+                            break
+                    self._load_model(fallback, count_swap=False)
+                evicted = self._resident.pop(cid, None)
+                if evicted is not None and evicted.npu is not self.npu:
+                    try:
+                        evicted.npu.close()
+                    except Exception as exc:
+                        print(f"[SCHED] Warning closing evicted NPU model {cid}: {exc}", flush=True)
+                self._cpu_cache.pop(cid, None)
+                self._update_health_snapshot()
+        except Exception as exc:
+            ctrl.error = str(exc)
+        finally:
+            ctrl.done_event.set()
+
     def _drain_incoming_queue(self, block: bool = False) -> None:
         if block:
             try:
@@ -1720,8 +1799,16 @@ class EngineScheduler:
             if self._stop_flag.is_set():
                 break
 
+            # Process control requests once active slots finish draining (or immediately if unrelated)
+            while self._pending_reqs and isinstance(self._pending_reqs[0], _ControlRequest):
+                ctrl = self._pending_reqs[0]
+                if self._active_slots and self.active_spec is not None and self.active_spec.canonical_id == ctrl.model:
+                    break
+                self._pending_reqs.popleft()
+                self._handle_control(ctrl)
+
             # Handle hot-swap check when head of pending queue wants a different model
-            if self._pending_reqs:
+            if self._pending_reqs and not isinstance(self._pending_reqs[0], _ControlRequest):
                 head = self._pending_reqs[0]
                 default_m = "d1-Omni-2B" if isinstance(head, DecisionRequest) else self.default_model
                 try:
@@ -1729,6 +1816,13 @@ class EngineScheduler:
                 except ValueError as exc:
                     bad = self._pending_reqs.popleft()
                     self._fail_req(bad, str(exc))
+                    continue
+                if not self.is_model_allowed(head_spec.canonical_id):
+                    bad = self._pending_reqs.popleft()
+                    self._fail_req(
+                        bad,
+                        f"Model {head_spec.canonical_id} is not enabled on this server instance (available: {[s.canonical_id for s in self.allowed_specs()]})",
+                    )
                     continue
 
                 if head_spec.canonical_id != self.active_spec.canonical_id:
@@ -1751,12 +1845,25 @@ class EngineScheduler:
             # Admit pending requests matching the currently loaded model
             while self._pending_reqs:
                 head = self._pending_reqs[0]
+                if isinstance(head, _ControlRequest):
+                    if self._active_slots and self.active_spec is not None and self.active_spec.canonical_id == head.model:
+                        break
+                    self._pending_reqs.popleft()
+                    self._handle_control(head)
+                    continue
                 default_m = "d1-Omni-2B" if isinstance(head, DecisionRequest) else self.default_model
                 try:
                     sp = resolve_model_spec(head.model, default_m)
                 except ValueError as exc:
                     bad = self._pending_reqs.popleft()
                     self._fail_req(bad, str(exc))
+                    continue
+                if not self.is_model_allowed(sp.canonical_id):
+                    bad = self._pending_reqs.popleft()
+                    self._fail_req(
+                        bad,
+                        f"Model {sp.canonical_id} is not enabled on this server instance (available: {[s.canonical_id for s in self.allowed_specs()]})",
+                    )
                     continue
                 if sp.canonical_id != self.active_spec.canonical_id:
                     break  # Hold until active slots drain for hot-swap
