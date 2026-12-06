@@ -440,7 +440,27 @@ class Qwen4NpuModel:
             lm1["offset"], lm1["nbytes"], lm1["wsum_offset"], lm1_su.ctypes.data, lm1_sv.ctypes.data, lm1_rs.ctypes.data,
         )
 
-        # 3. Register all 40 Layers + MoE Weights
+        # 3. Register all 40 Layers + MoE Weights (auto-supports clean sharded MoE bins or legacy L00..L39)
+        moe_shards = self.manifest.get("moe_weight_shards")
+        moe_lps = int(self.manifest.get("moe_layers_per_shard", 10))
+        moe_sc_file = self.manifest.get("moe_scales_file")
+        moe_ws_file = self.manifest.get("moe_wsum_file")
+        n_exp = int(self.manifest.get("num_experts", 256))
+        moe_w_layer_bytes = n_exp * (
+            int(self.manifest.get("moe_w13_bytes", 786432))
+            + int(self.manifest.get("moe_w2_bytes", 393216))
+        )
+        moe_sc_layer_bytes = n_exp * int(self.manifest.get("moe_scales_floats_per_expert", 8704)) * 4
+        moe_ws_layer_bytes = n_exp * int(self.manifest.get("moe_wsum_ints_per_expert", 3072)) * 4
+        use_sharded_w = bool(
+            moe_shards
+            and moe_lps > 0
+            and len(moe_shards) * moe_lps >= Q4_N_LAYERS
+            and all((self.model_dir / s).is_file() for s in moe_shards)
+        )
+        use_sharded_sc = bool(moe_sc_file and (self.model_dir / moe_sc_file).is_file())
+        use_sharded_ws = bool(moe_ws_file and (self.model_dir / moe_ws_file).is_file())
+
         layer_types = self.manifest["layer_types"]
         gdn_i = 0
         qsa_i = 0
@@ -486,6 +506,19 @@ class Qwen4NpuModel:
             rw = f32(f"L{l}.router_w")
             sgw = f32(f"L{l}.sh_gate_w")
 
+            moe_w_spec = (
+                f"{self.model_dir / moe_shards[l // moe_lps]}@{(l % moe_lps) * moe_w_layer_bytes}"
+                if use_sharded_w else str(self.model_dir / f"weights_moe_L{l:02d}.bin")
+            )
+            moe_sc_spec = (
+                f"{self.model_dir / moe_sc_file}@{l * moe_sc_layer_bytes}"
+                if use_sharded_sc else str(self.model_dir / f"scales_moe_L{l:02d}.bin")
+            )
+            moe_ws_spec = (
+                f"{self.model_dir / moe_ws_file}@{l * moe_ws_layer_bytes}"
+                if use_sharded_ws else str(self.model_dir / f"wsum_moe_L{l:02d}.bin")
+            )
+
             self.lib.q4_engine_register_layer(
                 self.eng, l, is_qsa, sub_idx,
                 ahc_n.ctypes.data, ahc_i.ctypes.data, am[f"L{l}.attn_hc.down"]["offset"], am[f"L{l}.attn_hc.up"]["offset"],
@@ -496,9 +529,9 @@ class Qwen4NpuModel:
                 sh13["offset"], sh13["nbytes"], sh13["wsum_offset"], sh13_su.ctypes.data, sh13_sv.ctypes.data, sh13_rs.ctypes.data,
                 sh2["offset"], sh2["nbytes"], sh2["wsum_offset"], sh2_su.ctypes.data, sh2_sv.ctypes.data, sh2_rs.ctypes.data,
                 rw.ctypes.data, sgw.ctypes.data,
-                str(self.model_dir / f"weights_moe_L{l:02d}.bin").encode(),
-                str(self.model_dir / f"scales_moe_L{l:02d}.bin").encode(),
-                str(self.model_dir / f"wsum_moe_L{l:02d}.bin").encode(),
+                moe_w_spec.encode(),
+                moe_sc_spec.encode(),
+                moe_ws_spec.encode(),
             )
 
         params.close()

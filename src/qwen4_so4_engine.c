@@ -14914,6 +14914,28 @@ void q4_engine_set_final_and_lm(
   };
 }
 
+static int q4_fread_at(const char* path_spec, void* dst, size_t nbytes) {
+  const char* at = strrchr(path_spec, '@');
+  FILE* f = NULL;
+  if (at && at[1] >= '0' && at[1] <= '9') {
+    char buf[4096];
+    size_t plen = (size_t)(at - path_spec);
+    if (plen >= sizeof(buf)) return 0;
+    memcpy(buf, path_spec, plen);
+    buf[plen] = '\0';
+    unsigned long long off = strtoull(at + 1, NULL, 10);
+    f = fopen(buf, "rb");
+    if (!f) return 0;
+    if (fseeko(f, (off_t)off, SEEK_SET) != 0) { fclose(f); return 0; }
+  } else {
+    f = fopen(path_spec, "rb");
+    if (!f) return 0;
+  }
+  int ok = (fread(dst, 1, nbytes, f) == nbytes);
+  fclose(f);
+  return ok;
+}
+
 void q4_engine_register_layer(
     q4_engine_t* e, int l, int is_qsa, int sub_idx,
     const float* ahc_norm, const float* ahc_inj, size_t ahc_down_off, size_t ahc_up_off,
@@ -15023,22 +15045,16 @@ void q4_engine_register_layer(
     L->moe_w = (uint8_t*)q4_alloc_huge(wb);
     L->moe_w_is_bo = 0;
   }
-  FILE* fw = fopen(moe_w_path, "rb");
-  if (!fw || fread(L->moe_w, 1, wb, fw) != wb) { fprintf(stderr, "FATAL: read %s\n", moe_w_path); abort(); }
-  fclose(fw);
+  if (!q4_fread_at(moe_w_path, L->moe_w, wb)) { fprintf(stderr, "FATAL: read %s\n", moe_w_path); abort(); }
   if (L->moe_w_is_bo) q4_clflush_range(L->moe_w, wb);
 
   size_t sb = (size_t)Q4_N_EXPERTS * Q4_MOE_SC_F * sizeof(float);
   L->moe_scales = (float*)aligned_alloc(64, (sb + 63) & ~(size_t)63);
-  FILE* fs = fopen(moe_sc_path, "rb");
-  if (!fs || fread(L->moe_scales, 1, sb, fs) != sb) { fprintf(stderr, "FATAL: read %s\n", moe_sc_path); abort(); }
-  fclose(fs);
+  if (!q4_fread_at(moe_sc_path, L->moe_scales, sb)) { fprintf(stderr, "FATAL: read %s\n", moe_sc_path); abort(); }
 
   size_t wsb = (size_t)Q4_N_EXPERTS * Q4_MOE_WS_I * sizeof(int32_t);
   L->moe_wsum = (int32_t*)aligned_alloc(64, (wsb + 63) & ~(size_t)63);
-  FILE* fws = fopen(moe_ws_path, "rb");
-  if (!fws || fread(L->moe_wsum, 1, wsb, fws) != wsb) { fprintf(stderr, "FATAL: read %s\n", moe_ws_path); abort(); }
-  fclose(fws);
+  if (!q4_fread_at(moe_ws_path, L->moe_wsum, wsb)) { fprintf(stderr, "FATAL: read %s\n", moe_ws_path); abort(); }
 
   // Wave 35C: Reclaim -648 MiB dead BF16 HC weights inside aux_bf16 once all 40 layers + final_hc are packed to INT8!
   if (l == Q4_N_LAYERS - 1 && e->aux_bf16 && e->hc_int8 && e->final_hc.down_i8 && !getenv("HTR_KEEP_HC_BF16")) {
