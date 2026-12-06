@@ -12,12 +12,14 @@
 #include <math.h>
 #include <omp.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <time.h>
+#include <unistd.h>
 
 // External XDNA HAL (libxdna_hal.so)
 extern void*    xdna_open(const char* uri);
@@ -8362,6 +8364,16 @@ static void q4_hc_combine_and_mix_m1(
 // =========================================================================
 static void* q4_ple_async_worker(void* arg) {
   q4_engine_t* e = (q4_engine_t*)arg;
+  // Wave 68: Unpin async PLE worker from OMP tid=0's Core 0 so NVMe I/O + LRU never contend with tid=0!
+  {
+    cpu_set_t cs;
+    CPU_ZERO(&cs);
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu < 1) ncpu = 32;
+    if (ncpu > CPU_SETSIZE) ncpu = CPU_SETSIZE;
+    for (long c = 0; c < ncpu; ++c) CPU_SET((int)c, &cs);
+    (void)sched_setaffinity(0, sizeof(cs), &cs);
+  }
   for (;;) {
     pthread_mutex_lock(&e->ple_mu);
     while (e->ple_job_state == 0) pthread_cond_wait(&e->ple_cv_go, &e->ple_mu);
@@ -14852,8 +14864,8 @@ int q4_engine_enable_k5_dense(
   e->res_gdn_in_np = 6;
   e->res_qsa_in_np = 4;
   e->res_moe_w13_n = 1;
-  // Wave 64C: K5bb MTP shortlist 48 NPU / 112 CPU passes -> exact 448/16 = 28 b128/core (0 tail imbalance!)
-  if (e->mtp_lm_np == 0) e->mtp_lm_np = 48;
+  // Wave 68: K5bb MTP shortlist 40 NPU / 120 CPU passes -> exact 480/16 = 30 b128/core (-0.20..-0.76ms M1K3/M2K3/M4K1!)
+  if (e->mtp_lm_np == 0) e->mtp_lm_np = 40;
   return 0;
 }
 

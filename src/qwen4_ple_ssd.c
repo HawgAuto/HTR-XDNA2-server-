@@ -80,6 +80,7 @@ typedef struct { int64_t id; int64_t pos; } idpos_t;
 
 typedef struct {
   int kind; // 0 = cold pread, 1 = parallel scatter memcpy
+  int do_willneed; // Wave 68: parallel batched POSIX_FADV_WILLNEED per worker (16 NVMe queues!)
   const int32_t *fds;
   const int64_t *offs, *lens, *outs;
   char *out;
@@ -183,11 +184,28 @@ static void run_part(int part) {
   const int64_t b = g_job.n * part / g_nparts;
   const int64_t e = g_job.n * (part + 1) / g_nparts;
   if (g_job.kind == 0) {
-    for (int64_t k = b; k < e; k++) {
-      const int32_t i = g_job.items[k];
-      const int r = read_rest(g_job.fds[i], g_job.out + g_job.outs[i],
-                              g_job.lens[i], g_job.offs[i], g_job.done0[k]);
-      if (r) atomic_store_explicit(&g_err, r, memory_order_relaxed);
+    if (g_job.do_willneed) {
+      for (int64_t k0 = b; k0 < e; k0 += 12) {
+        int64_t k1 = k0 + 12; if (k1 > e) k1 = e;
+        for (int64_t k = k0; k < k1; k++) {
+          const int32_t i = g_job.items[k];
+          posix_fadvise(g_job.fds[i], (off_t)(g_job.offs[i] + g_job.done0[k]),
+                        (off_t)(g_job.lens[i] - g_job.done0[k]), POSIX_FADV_WILLNEED);
+        }
+        for (int64_t k = k0; k < k1; k++) {
+          const int32_t i = g_job.items[k];
+          const int r = read_rest(g_job.fds[i], g_job.out + g_job.outs[i],
+                                  g_job.lens[i], g_job.offs[i], g_job.done0[k]);
+          if (r) atomic_store_explicit(&g_err, r, memory_order_relaxed);
+        }
+      }
+    } else {
+      for (int64_t k = b; k < e; k++) {
+        const int32_t i = g_job.items[k];
+        const int r = read_rest(g_job.fds[i], g_job.out + g_job.outs[i],
+                                g_job.lens[i], g_job.offs[i], g_job.done0[k]);
+        if (r) atomic_store_explicit(&g_err, r, memory_order_relaxed);
+      }
     }
   } else {
     const int64_t rb = g_job.sc_rb;
@@ -288,7 +306,7 @@ static int ple_gather_locked(const int32_t *fds, const int64_t *offs, const int6
       const char *e = getenv("PLE_GATHER_V2_MODE");
       mode = (e && *e) ? atoi(e) : -2;
     }
-    if (mode == -2) mode = big ? 0 : 1;
+    if (mode == -2) mode = big ? 3 : 1;
     if (mode == 1 || mode == 2) {
       for (int64_t c = 0; c < nc; c++) {
         const int32_t i = items[c];
@@ -306,6 +324,7 @@ static int ple_gather_locked(const int32_t *fds, const int64_t *offs, const int6
     int k = nthreads - 1;
     if (k > nc - 1) k = (int)(nc - 1);
     g_job.kind = 0;
+    g_job.do_willneed = (mode == 3) ? 1 : 0;
     g_job.fds = fds; g_job.offs = offs; g_job.lens = lens; g_job.outs = outs; g_job.out = out;
     g_job.items = items; g_job.done0 = done0; g_job.n = nc;
     dispatch_pool(k);
@@ -514,6 +533,7 @@ qwen4_ple_ssd_t *qwen4_ple_open(
     }
     if (fd < 0) {
       fd = open(shard_paths[i], O_RDONLY | O_CLOEXEC);
+      if (fd >= 0) (void)posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
     }
     if (fd < 0) {
       for (int k = 0; k < i; k++) if (c->pfd[k] >= 0) close(c->pfd[k]);
