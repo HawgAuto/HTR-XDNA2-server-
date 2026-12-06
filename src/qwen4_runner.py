@@ -7,12 +7,15 @@ from __future__ import annotations
 
 import argparse
 from collections import OrderedDict
+import copy
 import ctypes
 from dataclasses import dataclass
 import json
 import os
+import re
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -276,15 +279,47 @@ class Qwen4ChatProtocol:
         self,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
-        enable_thinking: bool = False,
+        enable_thinking: bool | None = False,
+        reasoning_effort: str | None = None,
     ) -> tuple[str, list[int]]:
         if self.template is not None:
             try:
+                norm_msgs: list[dict[str, Any]] = []
+                for m in messages:
+                    mc = copy.deepcopy(m)
+                    if mc.get("role") == "assistant" and mc.get("tool_calls"):
+                        for tc in mc["tool_calls"]:
+                            if isinstance(tc, dict):
+                                fn = tc.get("function")
+                                if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
+                                    try:
+                                        parsed_a = json.loads(fn["arguments"])
+                                        fn["arguments"] = parsed_a if isinstance(parsed_a, dict) else {"raw": fn["arguments"]}
+                                    except Exception:
+                                        fn["arguments"] = {"raw": fn["arguments"]}
+                                elif isinstance(tc.get("arguments"), str):
+                                    try:
+                                        parsed_a = json.loads(tc["arguments"])
+                                        tc["arguments"] = parsed_a if isinstance(parsed_a, dict) else {"raw": tc["arguments"]}
+                                    except Exception:
+                                        tc["arguments"] = {"raw": tc["arguments"]}
+                    norm_msgs.append(mc)
+                eff = reasoning_effort
+                if eff == "medium":
+                    eff = "high"
+                if eff not in (None, "xhigh", "high", "low", "off"):
+                    eff = None
+                et = enable_thinking
+                if et is False and eff not in (None, "off"):
+                    eff = "off"
+                elif et is True and eff == "off":
+                    eff = "high"
                 rendered = self.template.render(
-                    messages=messages,
+                    messages=norm_msgs,
                     tools=tools or None,
                     add_generation_prompt=True,
-                    enable_thinking=enable_thinking,
+                    enable_thinking=et,
+                    reasoning_effort=eff,
                 )
                 return rendered, self.encode(rendered)
             except Exception:
@@ -296,10 +331,118 @@ class Qwen4ChatProtocol:
             content = m.get("content", "") or ""
             parts.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
         parts.append("<|im_start|>assistant\n")
-        if not enable_thinking:
+        if enable_thinking is False:
             parts.append("<think>\n\n</think>\n\n")
         rendered = "".join(parts)
         return rendered, self.encode(rendered)
+
+    @staticmethod
+    def parse_assistant_output(
+        raw_text: str,
+        thinking_prefilled: bool = False,
+        tools: list[dict[str, Any]] | None = None,
+    ) -> tuple[str, str | None, list[dict[str, Any]] | None]:
+        """Parse Qwen4 </think> reasoning and XML/JSON <tool_call> blocks into OpenAI fields."""
+        text = raw_text.replace("<|im_end|>", "").replace("<|endoftext|>", "")
+        reasoning: str | None = None
+        body = text
+
+        if "</think>" in text:
+            before, after = text.split("</think>", 1)
+            if before.lstrip().startswith("<think>"):
+                before = before.lstrip()[len("<think>"):]
+            r_clean = before.strip()
+            if r_clean:
+                reasoning = r_clean
+            body = after.lstrip("\r\n")
+        elif thinking_prefilled:
+            # Truncated mid-thought before </think>
+            r_clean = text.lstrip()
+            if r_clean.startswith("<think>"):
+                r_clean = r_clean[len("<think>"):]
+            reasoning = r_clean.strip() or None
+            body = ""
+
+        # Build parameter type map from tool schemas (if supplied)
+        param_types: dict[str, dict[str, str]] = {}
+        if tools:
+            for t in tools:
+                fn = t.get("function", t) if isinstance(t, dict) else None
+                if isinstance(fn, dict) and fn.get("name"):
+                    props = (fn.get("parameters") or {}).get("properties") or {}
+                    param_types[str(fn["name"])] = {
+                        str(k): str(v.get("type", "")) for k, v in props.items() if isinstance(v, dict)
+                    }
+
+        tool_calls: list[dict[str, Any]] = []
+        if "<tool_call>" in body:
+            def _coerce_val(fn_name: str, p_name: str, raw_v: str) -> Any:
+                v_s = raw_v
+                # Strip single leading/trailing newline added by Qwen4 XML format
+                if v_s.startswith("\n"):
+                    v_s = v_s[1:]
+                if v_s.endswith("\n"):
+                    v_s = v_s[:-1]
+                expected = param_types.get(fn_name, {}).get(p_name, "")
+                if expected == "string":
+                    return v_s
+                st = v_s.strip()
+                if expected in ("integer", "number", "boolean", "array", "object") or (
+                    st and (st[0] in "{[" or st in ("true", "false", "null"))
+                ):
+                    try:
+                        return json.loads(st)
+                    except Exception:
+                        pass
+                if not expected and st:
+                    # Also parse clean integer/float literals if schema didn't force string
+                    if re.fullmatch(r"-?(?:0|[1-9]\d*)(?:\.\d+)?", st):
+                        try:
+                            return json.loads(st)
+                        except Exception:
+                            pass
+                return v_s
+
+            def _extract_tc(match: re.Match[str]) -> str:
+                inner = match.group(1).strip()
+                m_fn = re.search(r"<function=([^>\r\n]+)>([\s\S]*?)</function>", inner)
+                if m_fn:
+                    fn_name = m_fn.group(1).strip()
+                    fn_body = m_fn.group(2)
+                    args: dict[str, Any] = {}
+                    for pm in re.finditer(r"<parameter=([^>\r\n]+)>([\s\S]*?)</parameter>", fn_body):
+                        pn = pm.group(1).strip()
+                        args[pn] = _coerce_val(fn_name, pn, pm.group(2))
+                    tool_calls.append({
+                        "id": f"call_{uuid.uuid4().hex[:24]}",
+                        "type": "function",
+                        "function": {
+                            "name": fn_name,
+                            "arguments": json.dumps(args, ensure_ascii=False),
+                        },
+                    })
+                    return ""
+                # JSON fallback inside <tool_call>{...}</tool_call>
+                try:
+                    obj = json.loads(inner)
+                    if isinstance(obj, dict) and "name" in obj:
+                        a = obj.get("arguments", {})
+                        tool_calls.append({
+                            "id": f"call_{uuid.uuid4().hex[:24]}",
+                            "type": "function",
+                            "function": {
+                                "name": str(obj["name"]),
+                                "arguments": a if isinstance(a, str) else json.dumps(a, ensure_ascii=False),
+                            },
+                        })
+                        return ""
+                except Exception:
+                    pass
+                return match.group(0)
+
+            body = re.sub(r"<tool_call>([\s\S]*?)</tool_call>", _extract_tc, body).strip()
+
+        return body, reasoning, (tool_calls if tool_calls else None)
 
 
 class Qwen4NpuModel:

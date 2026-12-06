@@ -197,11 +197,17 @@ class Qwen4Scheduler:
             self._emit(req, "error", error)
         else:
             self.completed_requests += 1
+            raw_text = (
+                self.model.protocol.decode(req.gen_ids, skip_special=False)
+                if (self.model is not None and req.gen_ids)
+                else req.prev_text
+            )
             self._emit(req, "done", {
                 "finish_reason": reason,
                 "completion_tokens": req.emitted,
                 "prefill_ms": round(req.prefill_ms, 2),
                 "text": req.prev_text,
+                "raw_text": raw_text,
             })
         if slot >= 0:
             # Wave 49: Zero-TTFT post-finish turn snapshot AFTER emitting "done" (0.0 ms added to finished req,
@@ -852,15 +858,18 @@ class ChatRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
     model: str = MODEL_ID
     messages: list[dict[str, Any]]
-    max_tokens: int | None = 512
-    temperature: float | None = 0.7
+    max_tokens: int | None = None
+    max_completion_tokens: int | None = None
+    temperature: float | None = 1.0
     top_p: float | None = 0.95
     top_k: int | None = 20
     repetition_penalty: float | None = 1.0
     stop: str | list[str] | None = None
     stream: bool | None = False
     seed: int | None = None
-    enable_thinking: bool | None = False
+    enable_thinking: bool | None = None
+    reasoning_effort: str | None = None
+    chat_template_kwargs: dict[str, Any] | None = None
     tools: list[dict[str, Any]] | None = None
 
 
@@ -949,17 +958,33 @@ def create_app(args: argparse.Namespace) -> FastAPI:
     async def chat_completions(req: ChatRequest, raw_request: Request):
         s = sched_box["sched"]
         assert s is not None and s.model is not None
-        _, prompt_ids = s.model.protocol.render_prompt(
-            req.messages, tools=req.tools, enable_thinking=bool(req.enable_thinking)
+        ctk = req.chat_template_kwargs or {}
+        eff = req.reasoning_effort or ctk.get("reasoning_effort") or getattr(args, "reasoning_effort", None)
+        if req.enable_thinking is not None:
+            et: bool | None = bool(req.enable_thinking)
+        elif "enable_thinking" in ctk and ctk["enable_thinking"] is not None:
+            et = bool(ctk["enable_thinking"])
+        elif eff is not None:
+            et = (eff != "off")
+        else:
+            et = True if getattr(args, "default_thinking", False) else False
+        rendered, prompt_ids = s.model.protocol.render_prompt(
+            req.messages, tools=req.tools, enable_thinking=et, reasoning_effort=eff
         )
+        thinking_prefilled = rendered.endswith("<think>")
+        req_max = req.max_completion_tokens if req.max_completion_tokens is not None else req.max_tokens
+        if req_max is None or int(req_max) <= 0:
+            max_toks = max(1, min(16384, s.max_seq - len(prompt_ids) - 1))
+        else:
+            max_toks = int(req_max)
         req_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
         created = int(time.time())
         loop = asyncio.get_running_loop()
         gen = s.submit(
             req_id=req_id,
             prompt_ids=prompt_ids,
-            max_tokens=int(req.max_tokens or 512),
-            temperature=float(req.temperature if req.temperature is not None else 0.7),
+            max_tokens=max_toks,
+            temperature=float(req.temperature if req.temperature is not None else 1.0),
             top_p=float(req.top_p if req.top_p is not None else 0.95),
             top_k=int(req.top_k if req.top_k is not None else 20),
             repetition_penalty=float(req.repetition_penalty if req.repetition_penalty is not None else 1.0),
@@ -974,6 +999,21 @@ def create_app(args: argparse.Namespace) -> FastAPI:
                 if kind == "error":
                     return JSONResponse({"error": {"message": str(payload), "type": "server_error"}}, status_code=400)
                 if kind == "done":
+                    content, reasoning, tool_calls = s.model.protocol.parse_assistant_output(
+                        payload.get("raw_text", payload["text"]),
+                        thinking_prefilled=thinking_prefilled,
+                        tools=req.tools,
+                    )
+                    msg: dict[str, Any] = {"role": "assistant", "content": content}
+                    if reasoning is not None:
+                        msg["reasoning_content"] = reasoning
+                    fin_reason = payload["finish_reason"]
+                    if tool_calls:
+                        msg["tool_calls"] = tool_calls
+                        if not content:
+                            msg["content"] = None
+                        if fin_reason == "stop":
+                            fin_reason = "tool_calls"
                     return JSONResponse({
                         "id": req_id,
                         "object": "chat.completion",
@@ -981,8 +1021,8 @@ def create_app(args: argparse.Namespace) -> FastAPI:
                         "model": req.model or MODEL_ID,
                         "choices": [{
                             "index": 0,
-                            "message": {"role": "assistant", "content": payload["text"]},
-                            "finish_reason": payload["finish_reason"],
+                            "message": msg,
+                            "finish_reason": fin_reason,
                         }],
                         "usage": {
                             "prompt_tokens": len(prompt_ids),
@@ -999,17 +1039,38 @@ def create_app(args: argparse.Namespace) -> FastAPI:
                         break
                     kind, payload = await gen.queue.get()
                     if kind == "delta":
-                        chunk = {
-                            "id": req_id, "object": "chat.completion.chunk",
-                            "created": created, "model": req.model or MODEL_ID,
-                            "choices": [{"index": 0, "delta": {"content": payload}, "finish_reason": None}],
-                        }
-                        yield f"data: {json.dumps(chunk)}\n\n"
+                        # When tools or thinking are active, emit parsed reasoning/content/tool_calls cleanly at done
+                        if not (thinking_prefilled or req.tools):
+                            chunk = {
+                                "id": req_id, "object": "chat.completion.chunk",
+                                "created": created, "model": req.model or MODEL_ID,
+                                "choices": [{"index": 0, "delta": {"content": payload}, "finish_reason": None}],
+                            }
+                            yield f"data: {json.dumps(chunk)}\n\n"
                     elif kind == "done":
+                        fin_reason = payload["finish_reason"]
+                        if thinking_prefilled or req.tools:
+                            content, reasoning, tool_calls = s.model.protocol.parse_assistant_output(
+                                payload.get("raw_text", payload["text"]),
+                                thinking_prefilled=thinking_prefilled,
+                                tools=req.tools,
+                            )
+                            if reasoning:
+                                yield f"data: {json.dumps({'id': req_id, 'object': 'chat.completion.chunk', 'created': created, 'model': req.model or MODEL_ID, 'choices': [{'index': 0, 'delta': {'reasoning_content': reasoning}, 'finish_reason': None}]})}\n\n"
+                            if content:
+                                yield f"data: {json.dumps({'id': req_id, 'object': 'chat.completion.chunk', 'created': created, 'model': req.model or MODEL_ID, 'choices': [{'index': 0, 'delta': {'content': content}, 'finish_reason': None}]})}\n\n"
+                            if tool_calls:
+                                tc_deltas = [
+                                    {"index": idx, "id": tc["id"], "type": "function", "function": tc["function"]}
+                                    for idx, tc in enumerate(tool_calls)
+                                ]
+                                yield f"data: {json.dumps({'id': req_id, 'object': 'chat.completion.chunk', 'created': created, 'model': req.model or MODEL_ID, 'choices': [{'index': 0, 'delta': {'tool_calls': tc_deltas}, 'finish_reason': None}]})}\n\n"
+                                if fin_reason == "stop":
+                                    fin_reason = "tool_calls"
                         fin = {
                             "id": req_id, "object": "chat.completion.chunk",
                             "created": created, "model": req.model or MODEL_ID,
-                            "choices": [{"index": 0, "delta": {}, "finish_reason": payload["finish_reason"]}],
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": fin_reason}],
                             "usage": {
                                 "prompt_tokens": len(prompt_ids),
                                 "completion_tokens": payload["completion_tokens"],
@@ -1117,6 +1178,8 @@ def main() -> None:
     ap.add_argument("--mtp-k", type=int, default=3, help="Native MTP speculative draft depth (1..7)")
     ap.add_argument("--mtp-min-margin", type=float, default=1.2, help="MTP top1-top2 logit margin early-stop threshold")
     ap.add_argument("--chunk-prefill-size", type=int, default=512, help="Max prefill tokens per chunk when active decode streams exist (0=disable)")
+    ap.add_argument("--default-thinking", action="store_true", help="Enable Qwen4 thinking (<think>) by default when not specified in request")
+    ap.add_argument("--reasoning-effort", default=None, choices=["xhigh", "high", "low", "off"], help="Default Qwen4 reasoning effort")
     args = ap.parse_args()
     app = create_app(args)
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
