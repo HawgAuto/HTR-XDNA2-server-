@@ -681,7 +681,11 @@ class Qwen4Scheduler:
             )
             if min_room >= 2:
                 use_mtp = self.mtp_enable and self.model.mtp_enabled and self.mtp_k > 0
-                k_mspec = 2 if (B == 2 and min_room >= 3 and (not use_mtp or self.mtp_k >= 2)) else 1
+                if B == 2:
+                    k_cap = min(3, min_room - 1)
+                    k_mspec = min(k_cap, self.mtp_k) if use_mtp else k_cap
+                else:
+                    k_mspec = 1
                 mm_mspec = self.mtp_min_margin if (k_mspec >= 2 and use_mtp) else 0.0
                 preset_rows: list[list[int]] = []
                 can_mspec = True
@@ -739,7 +743,7 @@ class Qwen4Scheduler:
                         return
 
         try:
-            ams, lgs = self.model.step_batch(slot_ids, tok_ids, return_logits=any_need_logits)
+            ams, lgs = self.model.step_batch(slot_ids, tok_ids, return_logits=any_need_logits, reuse_buf=True)
             self.batch_steps[B] = self.batch_steps.get(B, 0) + 1
         except Exception as exc:
             for req in self._active:
