@@ -1,0 +1,1765 @@
+#!/usr/bin/env python3
+"""
+Qwen4-35B-A3B Native XDNA2 NPU + Zen 5 Runner with SSD PLE Offload & Bounded Hot PLE LRU Cache.
+ZERO GPU touch — runs 100% on AMD Strix Halo XDNA2 NPU (32 AIE2P cores) + 16-core Zen 5 AVX-512.
+"""
+from __future__ import annotations
+
+import argparse
+from collections import OrderedDict
+import ctypes
+from dataclasses import dataclass
+import json
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Any, Iterator
+
+os.environ["ROCR_VISIBLE_DEVICES"] = ""
+os.environ["HIP_VISIBLE_DEVICES"] = ""
+os.environ["CUDA_VISIBLE_DEVICES"] = ""
+os.environ.setdefault("OMP_NUM_THREADS", "16")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
+import numpy as np
+from jinja2 import Environment
+from jinja2.ext import Extension
+from tokenizers import Tokenizer
+
+Q4_N_LAYERS = 40
+Q4_VOCAB = 248320
+Q4_MAX_SLOTS = 8
+Q4_EOS_IDS = {248046, 248044}  # <|im_end|>, <|endoftext|>
+
+
+class _GenerationExtension(Extension):
+    tags = {"generation"}
+
+    def parse(self, parser):
+        next(parser.stream)
+        return parser.parse_statements(("name:endgeneration",), drop_needle=True)
+
+
+class NgramIndex:
+    """Wave 22A: O(1) incremental n-gram lookup index over FULL prompt+output history (no window cap!)."""
+
+    __slots__ = ("_tokens", "_pos3", "_pos4", "_pos5", "_indexed", "_min_n")
+
+    def __init__(self, initial_tokens: list[int] | None = None, min_n: int = 3) -> None:
+        self._tokens: list[int] = []
+        self._pos3: dict[tuple[int, int, int], int] = {}
+        self._pos4: dict[tuple[int, int, int, int], int] = {}
+        self._pos5: dict[tuple[int, int, int, int, int], int] = {}
+        self._indexed: int = 0
+        self._min_n: int = 4 if min_n >= 4 else 3
+        if initial_tokens:
+            self.sync(initial_tokens)
+
+    def sync(self, seen_ids: list[int]) -> None:
+        """Wave 49: C-speed zip-update incremental n-gram index (skips unused 3-gram when min_n=4!)."""
+        old_n = self._indexed
+        new_n = len(seen_ids)
+        if new_n <= old_n:
+            return
+        self._tokens = seen_ids
+        if self._min_n <= 3 and new_n >= 4:
+            p0 = 0 if old_n < 4 else (old_n - 3)
+            end = new_n - 3
+            if end - p0 <= 8:
+                pos3 = self._pos3
+                for p in range(p0, end):
+                    pos3[(seen_ids[p], seen_ids[p + 1], seen_ids[p + 2])] = p
+            else:
+                s = seen_ids
+                self._pos3.update(zip(zip(s[p0:end], s[p0 + 1:end + 1], s[p0 + 2:end + 2]), range(p0, end)))
+        if new_n >= 5:
+            p0 = 0 if old_n < 5 else (old_n - 4)
+            end = new_n - 4
+            if end - p0 <= 8:
+                pos4 = self._pos4
+                for p in range(p0, end):
+                    pos4[(seen_ids[p], seen_ids[p + 1], seen_ids[p + 2], seen_ids[p + 3])] = p
+            else:
+                s = seen_ids
+                self._pos4.update(zip(zip(s[p0:end], s[p0 + 1:end + 1], s[p0 + 2:end + 2], s[p0 + 3:end + 3]), range(p0, end)))
+        if new_n >= 6:
+            p0 = 0 if old_n < 6 else (old_n - 5)
+            end = new_n - 5
+            if end - p0 <= 8:
+                pos5 = self._pos5
+                for p in range(p0, end):
+                    pos5[(seen_ids[p], seen_ids[p + 1], seen_ids[p + 2], seen_ids[p + 3], seen_ids[p + 4])] = p
+            else:
+                s = seen_ids
+                self._pos5.update(zip(zip(s[p0:end], s[p0 + 1:end + 1], s[p0 + 2:end + 2], s[p0 + 3:end + 3], s[p0 + 4:end + 4]), range(p0, end)))
+        self._indexed = new_n
+
+    def draft(
+        self,
+        seen_ids: list[int],
+        stop_ids: set[int] | None = None,
+        max_draft: int = 7,
+        min_n: int = 3,
+    ) -> list[int]:
+        """O(1) lookup of longest recent n-gram match (5 -> 4 -> 3) with adaptive draft length."""
+        if len(seen_ids) != self._indexed:
+            self.sync(seen_ids)
+        n_tot = len(seen_ids)
+        if n_tot < max(5, min_n + 2) or max_draft <= 0:
+            return []
+        stops = stop_ids or Q4_EOS_IDS
+        checks = (
+            (5, self._pos5, max_draft),
+            (4, self._pos4, min(max_draft, 5)),
+            (3, self._pos3, min(max_draft, 3)),
+        )
+        for ng, tbl, cap in checks:
+            if ng < min_n or n_tot <= ng:
+                continue
+            key = tuple(seen_ids[n_tot - ng:])
+            p = tbl.get(key)
+            if p is not None:
+                c0 = p + ng
+                k_lim = min(cap, n_tot - c0)
+                if k_lim > 0:
+                    out: list[int] = []
+                    for t in seen_ids[c0:c0 + k_lim]:
+                        if t in stops:
+                            break
+                        out.append(int(t))
+                    if out:
+                        return out
+        return []
+
+
+def draft_ngram_tokens(
+    seen_ids: list[int],
+    stop_ids: set[int] | None = None,
+    max_draft: int = 7,
+    min_n: int = 3,
+    max_n: int = 5,
+    window: int = 4096,
+) -> list[int]:
+    """Ultra-fast O(window) prompt+output n-gram drafter (zero model overhead!)."""
+    n_tot = len(seen_ids)
+    if n_tot < min_n + 2 or max_draft <= 0:
+        return []
+    start = max(0, n_tot - window)
+    stops = stop_ids or Q4_EOS_IDS
+    for ng in range(min(max_n, n_tot - 1), min_n - 1, -1):
+        pat = seen_ids[n_tot - ng:]
+        last_t = pat[-1]
+        lim = n_tot - ng - 1
+        for pos in range(lim, start - 1, -1):
+            if seen_ids[pos + ng - 1] == last_t and seen_ids[pos:pos + ng] == pat:
+                # Adaptive draft length: longer n-gram match -> higher confidence -> up to K=7 (M=8)!
+                cap = max_draft if ng >= 5 else (min(max_draft, 5) if ng == 4 else min(max_draft, 3))
+                k_lim = min(cap, n_tot - (pos + ng))
+                if k_lim <= 0:
+                    continue
+                cand = seen_ids[pos + ng:pos + ng + k_lim]
+                out: list[int] = []
+                for t in cand:
+                    if t in stops:
+                        break
+                    out.append(int(t))
+                if out:
+                    return out
+    return []
+
+
+def _logits_to_dist(
+    logits: np.ndarray,
+    temperature: float = 1.0,
+    top_p: float = 0.95,
+    top_k: int = 20,
+    repetition_penalty: float = 1.0,
+    seen_tokens: list[int] | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fast O(V) argpartition distribution builder (<0.2 ms even when top_k=0!)."""
+    lg = logits.astype(np.float32, copy=True)
+    if repetition_penalty != 1.0 and seen_tokens:
+        uniq = np.unique(np.asarray(seen_tokens, dtype=np.int64))
+        vals = lg[uniq]
+        lg[uniq] = np.where(vals < 0, vals * repetition_penalty, vals / repetition_penalty)
+    if temperature <= 1e-6:
+        am = int(np.argmax(lg))
+        return np.array([am], dtype=np.int64), np.array([1.0], dtype=np.float64)
+    lg /= float(temperature)
+    k = top_k if (0 < top_k < lg.size) else min(256, lg.size)
+    idx = np.argpartition(lg, -k)[-k:]
+    sub = lg[idx]
+    order = np.argsort(sub)[::-1]
+    idx = idx[order]
+    sub = sub[order]
+    sub = sub - float(sub[0])
+    probs = np.exp(sub).astype(np.float64)
+    probs /= float(probs.sum() + 1e-12)
+    if 0.0 < top_p < 1.0:
+        csum = np.cumsum(probs)
+        cut = int(np.searchsorted(csum, top_p)) + 1
+        cut = max(1, min(cut, len(probs)))
+        idx = idx[:cut]
+        probs = probs[:cut]
+        probs /= float(probs.sum())
+    return idx, probs
+
+
+def sample_token(
+    logits: np.ndarray,
+    temperature: float = 1.0,
+    top_p: float = 0.95,
+    top_k: int = 20,
+    repetition_penalty: float = 1.0,
+    seen_tokens: list[int] | None = None,
+    rng: np.random.Generator | None = None,
+) -> int:
+    idx, probs = _logits_to_dist(logits, temperature, top_p, top_k, repetition_penalty, seen_tokens)
+    if len(idx) == 1:
+        return int(idx[0])
+    if rng is None:
+        rng = np.random.default_rng()
+    return int(rng.choice(idx, p=probs))
+
+
+class Qwen4ChatProtocol:
+    def __init__(self, model_dir: str | Path):
+        model_dir = Path(model_dir)
+        tok_path = model_dir / "tokenizer.json"
+        if not tok_path.is_file():
+            tok_path = model_dir / "tokenizer-compat" / "tokenizer.json"
+        self.tokenizer = Tokenizer.from_file(str(tok_path))
+
+        tpl_path = model_dir / "chat_template.jinja"
+        if not tpl_path.is_file():
+            tpl_path = model_dir / "tokenizer-compat" / "chat_template.jinja"
+        self.template = None
+        if tpl_path.is_file():
+            env = Environment(extensions=[_GenerationExtension])
+            env.filters["tojson"] = lambda obj, **kw: json.dumps(obj, ensure_ascii=False, **kw)
+            self.template = env.from_string(tpl_path.read_text(encoding="utf-8"))
+
+        self.im_start = self.tokenizer.token_to_id("<|im_start|>") or 248045
+        self.im_end = self.tokenizer.token_to_id("<|im_end|>") or 248046
+        self.eos_id = self.tokenizer.token_to_id("<|endoftext|>") or 248044
+        self.stop_ids = {self.im_end, self.eos_id}
+
+    def encode(self, text: str) -> list[int]:
+        return self.tokenizer.encode(text, add_special_tokens=False).ids
+
+    def decode(self, ids: list[int], skip_special: bool = True) -> str:
+        return self.tokenizer.decode(ids, skip_special_tokens=skip_special)
+
+    def render_prompt(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        enable_thinking: bool = False,
+    ) -> tuple[str, list[int]]:
+        if self.template is not None:
+            try:
+                rendered = self.template.render(
+                    messages=messages,
+                    tools=tools or None,
+                    add_generation_prompt=True,
+                    enable_thinking=enable_thinking,
+                )
+                return rendered, self.encode(rendered)
+            except Exception:
+                pass
+        # Clean ChatML fallback
+        parts = []
+        for m in messages:
+            role = m.get("role", "user")
+            content = m.get("content", "") or ""
+            parts.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
+        parts.append("<|im_start|>assistant\n")
+        if not enable_thinking:
+            parts.append("<think>\n\n</think>\n\n")
+        rendered = "".join(parts)
+        return rendered, self.encode(rendered)
+
+
+class Qwen4NpuModel:
+    def __init__(
+        self,
+        model_dir: str | Path,
+        repo_root: str | Path = "/path/to/htr-xdna-server",
+        max_seq: int = 8192,
+        ple_cache_bytes: int | None = None,
+        npu_pf_min_m: int = 200,
+        npu_moe_min_cnt: int = 999,
+        moe_dec_mode: int = 0,
+        lm_mode: int = 2,
+        prefix_cache_bytes: int | None = None,
+        enable_mtp: bool | None = None,
+    ):
+        self.model_dir = Path(model_dir)
+        self.repo_root = Path(repo_root)
+        self.max_seq = int(max_seq)
+        if prefix_cache_bytes is None:
+            prefix_cache_bytes = int(os.environ.get("HTR_Q4_PREFIX_CACHE_BYTES", str(4 * 1024**3)))
+        self.prefix_cache_max_bytes = max(0, int(prefix_cache_bytes))
+        self._prefix_cache: OrderedDict[tuple[int, ...], tuple[int, int, int, bool]] = OrderedDict()
+        # value: (snap_ptr, nbytes, last_argmax, has_logits)
+        self._prefix_cache_bytes = 0
+        self._slot_tokens: list[list[int]] = [[] for _ in range(Q4_MAX_SLOTS)]
+        self._slot_last_am: list[int] = [-1] * Q4_MAX_SLOTS
+        self._slot_last_lg: list[np.ndarray | None] = [None] * Q4_MAX_SLOTS
+        self.prefix_hits = 0
+        self.hot_slot_hits = 0
+        self.prefix_misses = 0
+        self.prefix_saved_tokens = 0
+        self.prefix_evictions = 0
+        self.spec_attempts = 0
+        self.spec_drafted = 0
+        self.spec_accepted = 0
+        self.ngram_attempts = 0
+        self.ngram_drafted = 0
+        self.ngram_accepted = 0
+        self.mtp_attempts = 0
+        self.mtp_drafted = 0
+        self.mtp_accepted = 0
+        self.mtp_loaded = False
+        self.mtp_enabled = False
+
+        t0 = time.perf_counter()
+        self.manifest = json.loads((self.model_dir / "manifest_qwen4.json").read_text())
+        self.ple_manifest = json.loads((self.model_dir / "ple_ssd_manifest.json").read_text())
+        self.protocol = Qwen4ChatProtocol(self.model_dir)
+
+        self.lib = ctypes.CDLL(str(self.repo_root / "libqwen4_so4.so"))
+        self._bind_ctypes()
+
+        kdir = str(self.repo_root / "kernels" / "qwen4").encode()
+        self.eng = self.lib.q4_engine_create(
+            kdir,
+            str(self.model_dir / "lut_vldb4x32.bin").encode(),
+            str(self.model_dir / "codebook_i8.npy").encode(),
+            str(self.model_dir / "weights_dense_so4.bin").encode(),
+            str(self.model_dir / "wsum_dense.bin").encode(),
+            str(self.model_dir / "weights_bf16_aux.bin").encode(),
+            str(self.model_dir / "embed_tokens.bf16.bin").encode(),
+            self.max_seq,
+        )
+        if not self.eng:
+            raise RuntimeError("q4_engine_create failed!")
+
+        self.lib.q4_engine_set_tunables(self.eng, npu_pf_min_m, npu_moe_min_cnt, moe_dec_mode, lm_mode)
+
+        params = np.load(self.model_dir / "params_qwen4.npz")
+        dm = self.manifest["dense_matrices"]
+        am = self.manifest["aux_bf16"]
+
+        def f32(key: str) -> np.ndarray:
+            return np.ascontiguousarray(params[key], dtype=np.float32)
+
+        def i64(key: str) -> np.ndarray:
+            return np.ascontiguousarray(params[key], dtype=np.int64)
+
+        # 1. Register SSD PLE + Hot-Row LRU Cache + Layer-1 PLE weights
+        parts = self.ple_manifest["parts"]
+        nparts = len(parts)
+        c_paths = (ctypes.c_char_p * nparts)(*[(p["path"] if os.path.isabs(p["path"]) else str(self.model_dir / p["path"])).encode() for p in parts])
+        c_bases = np.ascontiguousarray([p["offset"] for p in parts], dtype=np.int64)
+        c_rows = np.ascontiguousarray([p["rows"] for p in parts], dtype=np.int64)
+        cache_b = (
+            ctypes.c_uint64(0xFFFFFFFFFFFFFFFF).value
+            if ple_cache_bytes is None
+            else int(ple_cache_bytes)
+        )
+
+        p_mults = i64("ple.layer_multipliers")
+        p_sizes = i64("ple.ngram_heads_vocab_sizes")
+        p_offs = i64("ple.ngram_heads_offsets")
+        p_conv = f32("ple.conv1d")
+        p_nk = f32("ple.norm_key")
+        p_nq = f32("ple.norm_query")
+        p_nc = f32("ple.norm_conv")
+        pk, pv = dm["ple.key_proj"], dm["ple.value_proj"]
+        pk_su, pk_sv, pk_rs = f32("ple.key_proj.su"), f32("ple.key_proj.sv"), f32("ple.key_proj.rs")
+        pv_su, pv_sv, pv_rs = f32("ple.value_proj.su"), f32("ple.value_proj.sv"), f32("ple.value_proj.rs")
+
+        rc = self.lib.q4_engine_init_ple_ssd(
+            self.eng, c_paths, c_bases.ctypes.data, c_rows.ctypes.data,
+            nparts, int(self.ple_manifest["shard_stride"]), int(self.ple_manifest["row_bytes"]),
+            int(self.ple_manifest["total_rows"]), ctypes.c_uint64(cache_b),
+            p_mults.ctypes.data, p_sizes.ctypes.data, p_offs.ctypes.data,
+            p_conv.ctypes.data, p_nk.ctypes.data, p_nq.ctypes.data, p_nc.ctypes.data,
+            pk["offset"], pk["nbytes"], pk["wsum_offset"], pk_su.ctypes.data, pk_sv.ctypes.data, pk_rs.ctypes.data,
+            pv["offset"], pv["nbytes"], pv["wsum_offset"], pv_su.ctypes.data, pv_sv.ctypes.data, pv_rs.ctypes.data,
+        )
+        if rc != 0:
+            raise RuntimeError(f"q4_engine_init_ple_ssd failed rc={rc}")
+
+        # 2. Register Final HC Mixer & LM Head
+        fhc_n = f32("final_hc.norm")
+        lm0, lm1 = dm["lm_head_h0"], dm["lm_head_h1"]
+        lm0_su, lm0_sv, lm0_rs = f32("lm_head_h0.su"), f32("lm_head_h0.sv"), f32("lm_head_h0.rs")
+        lm1_su, lm1_sv, lm1_rs = f32("lm_head_h1.su"), f32("lm_head_h1.sv"), f32("lm_head_h1.rs")
+        self.lib.q4_engine_set_final_and_lm(
+            self.eng,
+            fhc_n.ctypes.data, am["final_hc.down"]["offset"], am["final_hc.up"]["offset"],
+            lm0["offset"], lm0["nbytes"], lm0["wsum_offset"], lm0_su.ctypes.data, lm0_sv.ctypes.data, lm0_rs.ctypes.data,
+            lm1["offset"], lm1["nbytes"], lm1["wsum_offset"], lm1_su.ctypes.data, lm1_sv.ctypes.data, lm1_rs.ctypes.data,
+        )
+
+        # 3. Register all 40 Layers + MoE Weights
+        layer_types = self.manifest["layer_types"]
+        gdn_i = 0
+        qsa_i = 0
+        for l in range(Q4_N_LAYERS):
+            is_qsa = 1 if layer_types[l] == "full_attention" else 0
+            sub_idx = qsa_i if is_qsa else gdn_i
+            if is_qsa:
+                qsa_i += 1
+            else:
+                gdn_i += 1
+
+            ahc_n = f32(f"L{l}.attn_hc.norm")
+            ahc_i = f32(f"L{l}.attn_hc.inject")
+            mhc_n = f32(f"L{l}.mlp_hc.norm")
+            mhc_i = f32(f"L{l}.mlp_hc.inject")
+
+            in_name = f"L{l}.qkv" if is_qsa else f"L{l}.qkvz"
+            out_name = f"L{l}.o_proj" if is_qsa else f"L{l}.out_proj"
+            mi, mo = dm[in_name], dm[out_name]
+            mi_su, mi_sv, mi_rs = f32(f"{in_name}.su"), f32(f"{in_name}.sv"), f32(f"{in_name}.rs")
+            mo_su, mo_sv, mo_rs = f32(f"{out_name}.su"), f32(f"{out_name}.sv"), f32(f"{out_name}.rs")
+
+            if not is_qsa:
+                gA = f32(f"L{l}.gdn.A_log")
+                gdt = f32(f"L{l}.gdn.dt_bias")
+                gc = f32(f"L{l}.gdn.conv1d")
+                ga = f32(f"L{l}.gdn.in_a")
+                gb = f32(f"L{l}.gdn.in_b")
+                gn = f32(f"L{l}.gdn.norm")
+                q_args = (0, 0, 0, 0, 0)
+                g_args = (gA.ctypes.data, gdt.ctypes.data, gc.ctypes.data, ga.ctypes.data, gb.ctypes.data, gn.ctypes.data)
+            else:
+                qqn = f32(f"L{l}.qsa.q_norm")
+                qkn = f32(f"L{l}.qsa.k_norm")
+                qiqn = f32(f"L{l}.qsa.idx_q_norm")
+                qikn = f32(f"L{l}.qsa.idx_k_norm")
+                g_args = (0, 0, 0, 0, 0, 0)
+                q_args = (qqn.ctypes.data, qkn.ctypes.data, qiqn.ctypes.data, qikn.ctypes.data, am[f"L{l}.qsa.idx_qk_proj"]["offset"])
+
+            sh13, sh2 = dm[f"L{l}.sh_w13"], dm[f"L{l}.sh_w2"]
+            sh13_su, sh13_sv, sh13_rs = f32(f"L{l}.sh_w13.su"), f32(f"L{l}.sh_w13.sv"), f32(f"L{l}.sh_w13.rs")
+            sh2_su, sh2_sv, sh2_rs = f32(f"L{l}.sh_w2.su"), f32(f"L{l}.sh_w2.sv"), f32(f"L{l}.sh_w2.rs")
+            rw = f32(f"L{l}.router_w")
+            sgw = f32(f"L{l}.sh_gate_w")
+
+            self.lib.q4_engine_register_layer(
+                self.eng, l, is_qsa, sub_idx,
+                ahc_n.ctypes.data, ahc_i.ctypes.data, am[f"L{l}.attn_hc.down"]["offset"], am[f"L{l}.attn_hc.up"]["offset"],
+                mhc_n.ctypes.data, mhc_i.ctypes.data, am[f"L{l}.mlp_hc.down"]["offset"], am[f"L{l}.mlp_hc.up"]["offset"],
+                mi["shape"][0], mi["offset"], mi["nbytes"], mi["wsum_offset"], mi_su.ctypes.data, mi_sv.ctypes.data, mi_rs.ctypes.data,
+                mo["offset"], mo["nbytes"], mo["wsum_offset"], mo_su.ctypes.data, mo_sv.ctypes.data, mo_rs.ctypes.data,
+                *g_args, *q_args,
+                sh13["offset"], sh13["nbytes"], sh13["wsum_offset"], sh13_su.ctypes.data, sh13_sv.ctypes.data, sh13_rs.ctypes.data,
+                sh2["offset"], sh2["nbytes"], sh2["wsum_offset"], sh2_su.ctypes.data, sh2_sv.ctypes.data, sh2_rs.ctypes.data,
+                rw.ctypes.data, sgw.ctypes.data,
+                str(self.model_dir / f"weights_moe_L{l:02d}.bin").encode(),
+                str(self.model_dir / f"scales_moe_L{l:02d}.bin").encode(),
+                str(self.model_dir / f"wsum_moe_L{l:02d}.bin").encode(),
+            )
+
+        params.close()
+
+        # 4. Wave 36A: Auto-load lean Native MTP sidecar (~344 MiB) if present and enabled
+        mtp_manifest_path = self.model_dir / "manifest_mtp.json"
+        if enable_mtp is None:
+            enable_mtp = os.environ.get("HTR_DISABLE_MTP", "0") != "1"
+        if enable_mtp and mtp_manifest_path.is_file():
+            self._load_mtp(mtp_manifest_path)
+
+        self.lib.q4_slot_reset(self.eng, 0)
+        self.load_time_s = time.perf_counter() - t0
+        st = self.get_stats()
+        mtp_tag = " | Native MTP: ON (~344 MiB)" if self.mtp_loaded else ""
+        print(
+            f"[Qwen4-35B-A3B NPU] Loaded 40 layers in {self.load_time_s:.2f}s{mtp_tag} | "
+            f"PLE SSD: {self.ple_manifest['total_rows']:,} rows ({self.ple_manifest['total_rows']*self.ple_manifest['row_bytes']/1024**3:.2f} GiB on NVMe) | "
+            f"Hot PLE LRU Cache: {st['ple_cache_arena_mb']:.1f} MiB ({st['ple_cache_cap_rows']:,} rows)",
+            flush=True,
+        )
+
+    def _load_mtp(self, manifest_path: Path) -> None:
+        m_mtp = json.loads(manifest_path.read_text())
+        p_mtp = np.load(self.model_dir / "params_mtp.npz")
+        dm = m_mtp["dense_matrices"]
+        am = m_mtp["aux_bf16"]
+
+        def f32(key: str) -> np.ndarray:
+            return np.ascontiguousarray(p_mtp[key], dtype=np.float32)
+
+        pfe = f32("pre_fc_norm_embedding")
+        pfh = f32("pre_fc_norm_hidden")
+        fhcn = f32("final_hc.norm")
+        ahcn = f32("L0.attn_hc.norm")
+        ahci = f32("L0.attn_hc.inject")
+        mhcn = f32("L0.mlp_hc.norm")
+        mhci = f32("L0.mlp_hc.inject")
+
+        mi, mo = dm["L0.qkv"], dm["L0.o_proj"]
+        mi_su, mi_sv, mi_rs = f32("L0.qkv.su"), f32("L0.qkv.sv"), f32("L0.qkv.rs")
+        mo_su, mo_sv, mo_rs = f32("L0.o_proj.su"), f32("L0.o_proj.sv"), f32("L0.o_proj.rs")
+
+        qqn = f32("L0.qsa.q_norm")
+        qkn = f32("L0.qsa.k_norm")
+        qiqn = f32("L0.qsa.idx_q_norm")
+        qikn = f32("L0.qsa.idx_k_norm")
+
+        sh13, sh2 = dm["L0.sh_w13"], dm["L0.sh_w2"]
+        sh13_su, sh13_sv, sh13_rs = f32("L0.sh_w13.su"), f32("L0.sh_w13.sv"), f32("L0.sh_w13.rs")
+        sh2_su, sh2_sv, sh2_rs = f32("L0.sh_w2.su"), f32("L0.sh_w2.sv"), f32("L0.sh_w2.rs")
+        rw = f32("L0.router_w")
+        sgw = f32("L0.sh_gate_w")
+
+        rc = self.lib.q4_engine_load_mtp(
+            self.eng,
+            str(self.model_dir / "weights_mtp_dense_so4.bin").encode(),
+            str(self.model_dir / "wsum_mtp_dense.bin").encode(),
+            str(self.model_dir / "weights_mtp_aux_bf16.bin").encode(),
+            pfe.ctypes.data, pfh.ctypes.data,
+            am["fc_embedding"]["offset"], am["fc_hidden"]["offset"],
+            fhcn.ctypes.data, am["final_hc.down"]["offset"], am["final_hc.up"]["offset"],
+            ahcn.ctypes.data, ahci.ctypes.data, am["L0.attn_hc.down"]["offset"], am["L0.attn_hc.up"]["offset"],
+            mhcn.ctypes.data, mhci.ctypes.data, am["L0.mlp_hc.down"]["offset"], am["L0.mlp_hc.up"]["offset"],
+            mi["offset"], mi["nbytes"], mi["wsum_offset"], mi_su.ctypes.data, mi_sv.ctypes.data, mi_rs.ctypes.data,
+            mo["offset"], mo["nbytes"], mo["wsum_offset"], mo_su.ctypes.data, mo_sv.ctypes.data, mo_rs.ctypes.data,
+            qqn.ctypes.data, qkn.ctypes.data, qiqn.ctypes.data, qikn.ctypes.data, am["L0.qsa.idx_qk_proj"]["offset"],
+            sh13["offset"], sh13["nbytes"], sh13["wsum_offset"], sh13_su.ctypes.data, sh13_sv.ctypes.data, sh13_rs.ctypes.data,
+            sh2["offset"], sh2["nbytes"], sh2["wsum_offset"], sh2_su.ctypes.data, sh2_sv.ctypes.data, sh2_rs.ctypes.data,
+            rw.ctypes.data, sgw.ctypes.data,
+            str(self.model_dir / "weights_mtp_moe.bin").encode(),
+            str(self.model_dir / "scales_mtp_moe.bin").encode(),
+            str(self.model_dir / "wsum_mtp_moe.bin").encode(),
+        )
+        p_mtp.close()
+        if rc != 0:
+            raise RuntimeError(f"q4_engine_load_mtp failed rc={rc}")
+        self.mtp_loaded = True
+        self.mtp_enabled = True
+
+    def _bind_ctypes(self) -> None:
+        L = self.lib
+        L.q4_engine_create.argtypes = [ctypes.c_char_p] * 7 + [ctypes.c_int]
+        L.q4_engine_create.restype = ctypes.c_void_p
+        L.q4_engine_destroy.argtypes = [ctypes.c_void_p]
+        L.q4_engine_set_tunables.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        L.q4_engine_init_ple_ssd.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_char_p), ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_uint64,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        L.q4_engine_init_ple_ssd.restype = ctypes.c_int
+        L.q4_engine_set_final_and_lm.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t,
+            ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        L.q4_engine_register_layer.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t,
+            ctypes.c_int, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
+            ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+        ]
+        L.q4_slot_reset.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        L.q4_slot_reset.restype = ctypes.c_int
+        L.q4_slot_get_seq_len.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        L.q4_slot_get_seq_len.restype = ctypes.c_int
+        L.q4_slot_save_snapshot.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int32, ctypes.c_void_p]
+        L.q4_slot_save_snapshot.restype = ctypes.c_void_p
+        L.q4_slot_restore_snapshot.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+        L.q4_slot_restore_snapshot.restype = ctypes.c_int
+        L.q4_snapshot_get_last.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+        L.q4_snapshot_get_last.restype = ctypes.c_int
+        L.q4_snapshot_bytes.argtypes = [ctypes.c_void_p]
+        L.q4_snapshot_bytes.restype = ctypes.c_size_t
+        L.q4_snapshot_free.argtypes = [ctypes.c_void_p]
+        L.q4_snapshot_free_pooled.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        L.q4_engine_forward.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p
+        ]
+        L.q4_engine_forward.restype = ctypes.c_int
+        L.q4_engine_decode_batch.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p
+        ]
+        L.q4_engine_decode_batch.restype = ctypes.c_int
+        L.q4_engine_prefill_batch.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        L.q4_engine_prefill_batch.restype = ctypes.c_int
+        L.q4_engine_spec_verify.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p
+        ]
+        L.q4_engine_spec_verify.restype = ctypes.c_int
+        L.q4_engine_spec_commit.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+        L.q4_engine_spec_commit.restype = ctypes.c_int
+        L.q4_engine_spec_verify_multi.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p
+        ]
+        L.q4_engine_spec_verify_multi.restype = ctypes.c_int
+        L.q4_engine_spec_verify_multi_ex.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        L.q4_engine_spec_verify_multi_ex.restype = ctypes.c_int
+        L.q4_engine_spec_commit_multi.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int
+        ]
+        L.q4_engine_spec_commit_multi.restype = ctypes.c_int
+        L.q4_engine_mspec_draft_verify.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        L.q4_engine_mspec_draft_verify.restype = ctypes.c_int
+        L.q4_engine_mspec_draft_verify_k.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_int, ctypes.c_float,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        L.q4_engine_mspec_draft_verify_k.restype = ctypes.c_int
+        L.q4_engine_set_hybrid_dec.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        L.q4_engine_set_hc_int8.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        L.q4_engine_set_so4_pf.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        L.q4_engine_reset_prof.argtypes = [ctypes.c_void_p]
+        L.q4_engine_get_prof.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        L.q4_engine_get_stats.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+        L.q4_engine_load_mtp.argtypes = [
+            ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t,
+            ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t,
+            ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
+            ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+        ]
+        L.q4_engine_load_mtp.restype = ctypes.c_int
+        L.q4_engine_set_mtp.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        L.q4_engine_set_mtp_opts.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+        L.q4_engine_set_res_batch_moe.argtypes = [ctypes.c_void_p, ctypes.c_float, ctypes.c_float]
+        L.q4_engine_mtp_draft.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int64, ctypes.c_int, ctypes.c_void_p, ctypes.c_float
+        ]
+        L.q4_engine_mtp_draft.restype = ctypes.c_int
+        L.q4_engine_mtp_spec_greedy.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int64, ctypes.c_int, ctypes.c_float,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        L.q4_engine_mtp_spec_greedy.restype = ctypes.c_int
+        L.q4_engine_mtp_spec_verify.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int64, ctypes.c_int, ctypes.c_float,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        L.q4_engine_mtp_spec_verify.restype = ctypes.c_int
+        L.q4_engine_reset_mtp_prof.argtypes = [ctypes.c_void_p]
+        L.q4_engine_get_mtp_prof.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+
+    def set_mtp(self, enabled: bool) -> None:
+        if not self.mtp_loaded:
+            self.mtp_enabled = False
+            return
+        self.lib.q4_engine_set_mtp(self.eng, 1 if enabled else 0)
+        self.mtp_enabled = bool(enabled)
+
+    def set_mtp_opts(self, vocab_cap: int = 81920, lm_np: int = 0) -> None:
+        self.lib.q4_engine_set_mtp_opts(self.eng, int(vocab_cap), int(lm_np))
+
+    def set_res_batch_moe(self, w13_cost: float = 26.5, w2_cost: float = 0.0) -> None:
+        self.lib.q4_engine_set_res_batch_moe(
+            self.eng, ctypes.c_float(float(w13_cost)), ctypes.c_float(float(w2_cost))
+        )
+
+    def mtp_draft(
+        self,
+        slot_id: int,
+        last_tok: int,
+        k: int = 2,
+        min_margin: float = 1.0,
+    ) -> list[int]:
+        if not self.mtp_enabled or k <= 0:
+            return []
+        k_c = min(int(k), 7)
+        out = np.empty(k_c, dtype=np.int64)
+        n = int(self.lib.q4_engine_mtp_draft(
+            self.eng, int(slot_id), int(last_tok), k_c, out.ctypes.data, ctypes.c_float(float(min_margin))
+        ))
+        return [int(out[i]) for i in range(n)] if n > 0 else []
+
+    def reset_mtp_prof(self) -> None:
+        self.lib.q4_engine_reset_mtp_prof(self.eng)
+
+    def get_mtp_prof(self) -> dict[str, float]:
+        p = np.zeros(4, dtype=np.float64)
+        self.lib.q4_engine_get_mtp_prof(self.eng, p.ctypes.data)
+        return {
+            "sync_kv_ms": round(float(p[0]) * 1e3, 3),
+            "fusion_hc_ms": round(float(p[1]) * 1e3, 3),
+            "qsa_moe_ms": round(float(p[2]) * 1e3, 3),
+            "lm_head_ms": round(float(p[3]) * 1e3, 3),
+        }
+
+    def reset(self, slot_id: int = 0) -> None:
+        self.lib.q4_slot_reset(self.eng, slot_id)
+        if 0 <= slot_id < Q4_MAX_SLOTS:
+            self._slot_tokens[slot_id] = []
+            self._slot_last_am[slot_id] = -1
+            self._slot_last_lg[slot_id] = None
+
+    def forward(
+        self,
+        token_ids: list[int],
+        slot_id: int = 0,
+        return_logits: bool = True,
+        compute_lm: bool = True,
+    ) -> tuple[int, np.ndarray | None]:
+        arr = np.ascontiguousarray(token_ids, dtype=np.int64)
+        logits = np.empty(Q4_VOCAB, dtype=np.float32) if return_logits else None
+        need_lm = compute_lm or return_logits
+        argmax = ctypes.c_int32(-1)
+        rc = self.lib.q4_engine_forward(
+            self.eng, slot_id, arr.ctypes.data, len(arr),
+            logits.ctypes.data if logits is not None else 0,
+            ctypes.byref(argmax) if need_lm else 0,
+        )
+        if rc != 0:
+            raise RuntimeError(f"q4_engine_forward failed rc={rc}")
+        am = int(argmax.value) if need_lm else -1
+        if 0 <= slot_id < Q4_MAX_SLOTS:
+            self._slot_tokens[slot_id].extend(int(t) for t in token_ids)
+            self._slot_last_am[slot_id] = am
+            self._slot_last_lg[slot_id] = logits.copy() if logits is not None else None
+        return am, logits
+
+    def step_batch(
+        self,
+        slot_ids: list[int],
+        token_ids: list[int],
+        return_logits: bool = False,
+    ) -> tuple[list[int], np.ndarray | None]:
+        B = len(slot_ids)
+        if B == 1:
+            am, lg = self.forward([token_ids[0]], slot_id=slot_ids[0], return_logits=return_logits)
+            return [am], (lg[None, :] if lg is not None else None)
+        s_arr = np.ascontiguousarray(slot_ids, dtype=np.int32)
+        t_arr = np.ascontiguousarray(token_ids, dtype=np.int64)
+        logits = np.empty((B, Q4_VOCAB), dtype=np.float32) if return_logits else None
+        ams = np.empty(B, dtype=np.int32)
+        rc = self.lib.q4_engine_decode_batch(
+            self.eng, s_arr.ctypes.data, t_arr.ctypes.data, B,
+            logits.ctypes.data if logits is not None else 0,
+            ams.ctypes.data,
+        )
+        if rc != 0:
+            raise RuntimeError(f"q4_engine_decode_batch failed rc={rc}")
+        out_ams = [int(x) for x in ams]
+        for i, sid in enumerate(slot_ids):
+            if 0 <= sid < Q4_MAX_SLOTS:
+                self._slot_tokens[sid].append(int(token_ids[i]))
+                self._slot_last_am[sid] = out_ams[i]
+                self._slot_last_lg[sid] = logits[i].copy() if logits is not None else None
+        return out_ams, logits
+
+    def prefill_batch(
+        self,
+        slot_ids: list[int],
+        token_lists: list[list[int]],
+        return_logits: bool = False,
+    ) -> tuple[list[int], np.ndarray | None]:
+        """Packed variable-length multi-slot prefill (B = 1..8, sum(lens) <= 512)."""
+        B = len(slot_ids)
+        if B == 1:
+            am, lg = self.forward(token_lists[0], slot_id=slot_ids[0], return_logits=return_logits)
+            return [am], (lg[None, :] if lg is not None else None)
+        flat: list[int] = []
+        lens: list[int] = []
+        for tl in token_lists:
+            flat.extend(int(t) for t in tl)
+            lens.append(len(tl))
+        s_arr = np.ascontiguousarray(slot_ids, dtype=np.int32)
+        t_arr = np.ascontiguousarray(flat, dtype=np.int64)
+        l_arr = np.ascontiguousarray(lens, dtype=np.int32)
+        logits = np.empty((B, Q4_VOCAB), dtype=np.float32) if return_logits else None
+        ams = np.empty(B, dtype=np.int32)
+        rc = self.lib.q4_engine_prefill_batch(
+            self.eng, s_arr.ctypes.data, t_arr.ctypes.data, l_arr.ctypes.data, B,
+            logits.ctypes.data if logits is not None else 0,
+            ams.ctypes.data,
+        )
+        if rc != 0:
+            raise RuntimeError(f"q4_engine_prefill_batch failed rc={rc}")
+        out_ams = [int(x) for x in ams]
+        for i, sid in enumerate(slot_ids):
+            if 0 <= sid < Q4_MAX_SLOTS:
+                self._slot_tokens[sid].extend(int(t) for t in token_lists[i])
+                self._slot_last_am[sid] = out_ams[i]
+                self._slot_last_lg[sid] = logits[i].copy() if logits is not None else None
+        return out_ams, logits
+
+    def _put_prefix_snapshot(self, slot_id: int, last_am: int = -1, last_lg: np.ndarray | None = None) -> None:
+        if self.prefix_cache_max_bytes <= 0:
+            return
+        toks = self._slot_tokens[slot_id]
+        if len(toks) < 24:
+            return
+        key = tuple(toks)
+        existing = self._prefix_cache.get(key)
+        if existing is not None:
+            # Upgrade greedy-only snapshot with logits if needed, else just touch LRU
+            if last_lg is not None and not existing[3]:
+                self._prefix_cache.pop(key)
+                self._prefix_cache_bytes -= existing[1]
+                self.lib.q4_snapshot_free_pooled(self.eng, ctypes.c_void_p(existing[0]))
+            else:
+                self._prefix_cache.move_to_end(key)
+                return
+        lg_ptr = last_lg.ctypes.data if last_lg is not None else 0
+        sn = self.lib.q4_slot_save_snapshot(self.eng, slot_id, int(last_am), lg_ptr)
+        if not sn:
+            return
+        nb = int(self.lib.q4_snapshot_bytes(ctypes.c_void_p(sn)))
+        if nb > self.prefix_cache_max_bytes:
+            self.lib.q4_snapshot_free_pooled(self.eng, ctypes.c_void_p(sn))
+            return
+        while self._prefix_cache and (self._prefix_cache_bytes + nb > self.prefix_cache_max_bytes):
+            _, old = self._prefix_cache.popitem(last=False)
+            self._prefix_cache_bytes -= old[1]
+            self.lib.q4_snapshot_free_pooled(self.eng, ctypes.c_void_p(old[0]))
+            self.prefix_evictions += 1
+        self._prefix_cache[key] = (int(sn), nb, int(last_am), last_lg is not None)
+        self._prefix_cache_bytes += nb
+
+    def _find_boundary_splits(self, prompt_ids: list[int], matched_len: int) -> list[int]:
+        """Wave 25A: Find natural system/multi-turn <|im_end|> boundaries PLUS exact semantic
+        paragraph-break ('\\n\\n', token 271) or 64-tok block snapshot inside long user/RAG bodies
+        so sequential RAG-in-user & multi-turn requests reuse 95%+ of shared prefixes with ZERO
+        redundant near-end splits!
+        """
+        if self.prefix_cache_max_bytes <= 0:
+            return []
+        im_end = self.protocol.im_end
+        n = len(prompt_ids)
+        splits: list[int] = []
+        prev = matched_len
+        # 1. System-end and multi-turn history <|im_end|> boundaries (skip tiny <64 tok splits that double cold short-prompt TTFT!)
+        for i in range(max(64, matched_len), n - 16):
+            if prompt_ids[i] == im_end:
+                cut = i + 1
+                if cut < n and prompt_ids[cut] == 198:  # '\n'
+                    cut += 1
+                min_gap = 64
+                if cut - prev >= min_gap and cut <= n - 16:
+                    splits.append(cut)
+                    prev = cut
+                    if len(splits) >= 3:
+                        break
+        # 2. Long user/RAG body snapshot: if tail after last split is >= 320 toks, snap right at the last
+        #    '\n\n' (token 271) before the question (caches 100% of the shared RAG document!), else 64-tok grid!
+        last_cut = splits[-1] if splits else matched_len
+        if n - last_cut >= 320:
+            doc_cut = -1
+            lo = max(last_cut + 192, n - 160)
+            hi = n - 14
+            for i in range(hi, lo - 1, -1):
+                if prompt_ids[i] == 271:  # '\n\n' in Qwen BPE
+                    doc_cut = i + 1
+                    break
+            if doc_cut < 0:
+                blk = ((n - 40) // 64) * 64
+                if blk - last_cut >= 192 and n - blk >= 16:
+                    doc_cut = blk
+            if doc_cut > last_cut and n - doc_cut >= 14:
+                splits.append(doc_cut)
+        # Wave 32A: Drop tiny (<96 tok) initial system-prompt split when a long (>=320 tok) doc/multi-turn split
+        # follows right after — avoids an extra full 40-layer 11.52 GiB weight pass (~85 ms) on cold long RAG!
+        if len(splits) >= 2 and (splits[0] - matched_len) < 96 and (splits[-1] - splits[0]) >= 320:
+            splits.pop(0)
+        return splits
+
+    def prepare_slot_prefix(
+        self,
+        free_slots: list[int],
+        prompt_ids: list[int],
+        return_logits: bool = False,
+    ) -> tuple[int, int, int, np.ndarray | None]:
+        """Select optimal free slot (Hot-Slot > Prefix Cache > Cold) WITHOUT running delta forward yet.
+        Returns (slot, matched_len, exact_am_or_neg1, exact_lg_or_None).
+        """
+        n = len(prompt_ids)
+        best_hot_slot = -1
+        best_hot_len = 0
+        for s in free_slots:
+            st = self._slot_tokens[s]
+            sl = len(st)
+            if sl == 0 or sl > n:
+                continue
+            if sl == n:
+                if return_logits and self._slot_last_lg[s] is None:
+                    continue
+                if not return_logits and self._slot_last_am[s] < 0:
+                    continue
+            if st[0] == prompt_ids[0] and st[-1] == prompt_ids[sl - 1] and prompt_ids[:sl] == st:
+                if sl > best_hot_len:
+                    best_hot_len = sl
+                    best_hot_slot = s
+
+        best_cache_key: tuple[int, ...] | None = None
+        best_cache_len = 0
+        if self._prefix_cache:
+            for key, entry in self._prefix_cache.items():
+                kl = len(key)
+                if kl <= best_hot_len or kl <= best_cache_len or kl > n:
+                    continue
+                if kl == n:
+                    if return_logits and not entry[3]:
+                        continue
+                    if not return_logits and entry[2] < 0:
+                        continue
+                if key[0] == prompt_ids[0] and key[-1] == prompt_ids[kl - 1] and key[kl >> 1] == prompt_ids[kl >> 1]:
+                    if tuple(prompt_ids[:kl]) == key:
+                        best_cache_len = kl
+                        best_cache_key = key
+
+        if best_hot_slot >= 0 and best_hot_len >= best_cache_len:
+            slot = best_hot_slot
+            self.hot_slot_hits += 1
+            self.prefix_saved_tokens += best_hot_len
+            if best_hot_len == n:
+                lg = self._slot_last_lg[slot].copy() if (return_logits and self._slot_last_lg[slot] is not None) else None
+                return slot, n, self._slot_last_am[slot], lg
+            return slot, best_hot_len, -1, None
+        if best_cache_key is not None:
+            slot = min(free_slots, key=lambda s: len(self._slot_tokens[s]))
+            if len(self._slot_tokens[slot]) >= 64:
+                self._put_prefix_snapshot(slot, self._slot_last_am[slot], self._slot_last_lg[slot])
+            entry = self._prefix_cache[best_cache_key]
+            self._prefix_cache.move_to_end(best_cache_key)
+            rc = self.lib.q4_slot_restore_snapshot(self.eng, slot, ctypes.c_void_p(entry[0]))
+            if rc != 0:
+                raise RuntimeError(f"q4_slot_restore_snapshot failed rc={rc}")
+            self._slot_tokens[slot] = list(best_cache_key)
+            self.prefix_hits += 1
+            self.prefix_saved_tokens += best_cache_len
+            if best_cache_len == n:
+                am_c = ctypes.c_int32(0)
+                lg = np.empty(Q4_VOCAB, dtype=np.float32) if return_logits else None
+                rc2 = self.lib.q4_snapshot_get_last(
+                    ctypes.c_void_p(entry[0]), ctypes.byref(am_c), lg.ctypes.data if lg is not None else 0
+                )
+                if rc2 != 0:
+                    raise RuntimeError(f"q4_snapshot_get_last failed rc={rc2}")
+                self._slot_last_am[slot] = int(am_c.value)
+                self._slot_last_lg[slot] = lg.copy() if lg is not None else None
+                return slot, n, int(am_c.value), lg
+            return slot, best_cache_len, -1, None
+        slot = min(free_slots, key=lambda s: len(self._slot_tokens[s]))
+        if len(self._slot_tokens[slot]) >= 64:
+            self._put_prefix_snapshot(slot, self._slot_last_am[slot], self._slot_last_lg[slot])
+        self.reset(slot)
+        self.prefix_misses += 1
+        return slot, 0, -1, None
+
+    def select_and_prefill(
+        self,
+        free_slots: list[int],
+        prompt_ids: list[int],
+        return_logits: bool = False,
+        defer_snapshot: bool = False,
+    ) -> tuple[int, int, np.ndarray | None, int]:
+        """Pick optimal free slot (Zero-Copy Hot-Slot > Prefix Cache > Cold) and prefill delta tokens.
+        Returns (chosen_slot, argmax, logits_or_None, cached_prefix_tokens).
+        When defer_snapshot=True, sets self._pending_snap=(slot, am, lg_or_None) so caller can emit
+        the first SSE token immediately before calling flush_deferred_snapshot()!
+        """
+        self._pending_snap: tuple[int, int, np.ndarray | None] | None = None
+        n = len(prompt_ids)
+        best_hot_slot = -1
+        best_hot_len = 0
+        for s in free_slots:
+            st = self._slot_tokens[s]
+            sl = len(st)
+            if sl == 0 or sl > n:
+                continue
+            if sl == n:
+                if return_logits and self._slot_last_lg[s] is None:
+                    continue
+                if not return_logits and self._slot_last_am[s] < 0:
+                    continue
+            if st[0] == prompt_ids[0] and st[-1] == prompt_ids[sl - 1] and prompt_ids[:sl] == st:
+                if sl > best_hot_len:
+                    best_hot_len = sl
+                    best_hot_slot = s
+
+        best_cache_key: tuple[int, ...] | None = None
+        best_cache_len = 0
+        if self._prefix_cache:
+            for key, entry in self._prefix_cache.items():
+                kl = len(key)
+                if kl <= best_hot_len or kl <= best_cache_len or kl > n:
+                    continue
+                if kl == n:
+                    if return_logits and not entry[3]:
+                        continue
+                    if not return_logits and entry[2] < 0:
+                        continue
+                if key[0] == prompt_ids[0] and key[-1] == prompt_ids[kl - 1] and key[kl >> 1] == prompt_ids[kl >> 1]:
+                    if tuple(prompt_ids[:kl]) == key:
+                        best_cache_len = kl
+                        best_cache_key = key
+
+        # Case 1: Zero-Copy Hot-Slot Continuation (0.0 ms restore!)
+        was_hot_hit = False
+        if best_hot_slot >= 0 and best_hot_len >= best_cache_len:
+            was_hot_hit = True
+            slot = best_hot_slot
+            matched = best_hot_len
+            self.hot_slot_hits += 1
+            self.prefix_saved_tokens += matched
+            if matched == n:
+                lg = self._slot_last_lg[slot].copy() if (return_logits and self._slot_last_lg[slot] is not None) else None
+                return slot, self._slot_last_am[slot], lg, matched
+        # Case 2: LRU Prefix State Cache Hit (~0.7 ms parallel restore!)
+        elif best_cache_key is not None:
+            # Prefer an empty/shortest free slot to preserve other hot conversations
+            slot = min(free_slots, key=lambda s: len(self._slot_tokens[s]))
+            # Snapshot evicted hot conversation if valuable
+            if len(self._slot_tokens[slot]) >= 64:
+                self._put_prefix_snapshot(slot, self._slot_last_am[slot], self._slot_last_lg[slot])
+            entry = self._prefix_cache[best_cache_key]
+            self._prefix_cache.move_to_end(best_cache_key)
+            rc = self.lib.q4_slot_restore_snapshot(self.eng, slot, ctypes.c_void_p(entry[0]))
+            if rc != 0:
+                raise RuntimeError(f"q4_slot_restore_snapshot failed rc={rc}")
+            self._slot_tokens[slot] = list(best_cache_key)
+            matched = best_cache_len
+            self.prefix_hits += 1
+            self.prefix_saved_tokens += matched
+            if matched == n:
+                am_c = ctypes.c_int32(0)
+                lg = np.empty(Q4_VOCAB, dtype=np.float32) if return_logits else None
+                rc2 = self.lib.q4_snapshot_get_last(
+                    ctypes.c_void_p(entry[0]), ctypes.byref(am_c), lg.ctypes.data if lg is not None else 0
+                )
+                if rc2 != 0:
+                    raise RuntimeError(f"q4_snapshot_get_last failed rc={rc2}")
+                self._slot_last_am[slot] = int(am_c.value)
+                self._slot_last_lg[slot] = lg.copy() if lg is not None else None
+                return slot, int(am_c.value), lg, matched
+        # Case 3: Cold miss
+        else:
+            slot = min(free_slots, key=lambda s: len(self._slot_tokens[s]))
+            if len(self._slot_tokens[slot]) >= 64:
+                self._put_prefix_snapshot(slot, self._slot_last_am[slot], self._slot_last_lg[slot])
+            self.reset(slot)
+            matched = 0
+            self.prefix_misses += 1
+
+        # Wave 16C: Multi-boundary snapshots (system + multi-doc RAG + multi-turn) with ZERO LM-head overhead!
+        for split_at in self._find_boundary_splits(prompt_ids, matched):
+            if split_at > matched:
+                self.forward(prompt_ids[matched:split_at], slot_id=slot, return_logits=False, compute_lm=False)
+                self._put_prefix_snapshot(slot, -1, None)
+                matched = split_at
+
+        am, lg = self.forward(prompt_ids[matched:], slot_id=slot, return_logits=return_logits)
+        # Cache full prompt prefix ONLY when it adds substantial new prefix (>= 64 toks beyond last boundary/cache)
+        # so sequential RAG questions over a cached doc don't flood LRU with useless 90 MiB leaf snapshots!
+        if n >= 32 and not was_hot_hit and (n - matched >= 64 or matched == 0):
+            if defer_snapshot:
+                self._pending_snap = (slot, am, lg if return_logits else None)
+            else:
+                self._put_prefix_snapshot(slot, am, lg if return_logits else None)
+        return slot, am, lg, best_hot_len if was_hot_hit else best_cache_len
+
+    def flush_deferred_snapshot(self) -> None:
+        ps = getattr(self, "_pending_snap", None)
+        if ps is not None:
+            self._pending_snap = None
+            self._put_prefix_snapshot(ps[0], ps[1], ps[2])
+
+    def snapshot_slot_if_long(self, slot_id: int) -> None:
+        if 0 <= slot_id < Q4_MAX_SLOTS and len(self._slot_tokens[slot_id]) >= 64:
+            self._put_prefix_snapshot(slot_id, self._slot_last_am[slot_id], self._slot_last_lg[slot_id])
+
+    def spec_step_greedy(
+        self,
+        slot_id: int,
+        last_tok: int,
+        draft_tokens: list[int],
+        source: str = "ngram",
+    ) -> tuple[list[int], int]:
+        """Verify [last_tok, *draft_tokens] in 1 batched pass with exact state rollback/commit.
+        Returns (emitted_tokens, n_accepted_drafts).
+        """
+        K = len(draft_tokens)
+        if K <= 0 or K > 7:
+            am, _ = self.forward([last_tok], slot_id=slot_id, return_logits=False)
+            return [am], 0
+        toks = [int(last_tok)] + [int(t) for t in draft_tokens]
+        M = len(toks)
+        t_arr = np.ascontiguousarray(toks, dtype=np.int64)
+        ams = np.empty(M, dtype=np.int32)
+        rc = self.lib.q4_engine_spec_verify(self.eng, slot_id, t_arr.ctypes.data, M, 0, ams.ctypes.data)
+        if rc != 0:
+            raise RuntimeError(f"q4_engine_spec_verify failed rc={rc}")
+
+        acc = 0
+        while acc < K and int(ams[acc]) == draft_tokens[acc]:
+            acc += 1
+        n_commit = acc + 1
+        rc2 = self.lib.q4_engine_spec_commit(self.eng, slot_id, n_commit)
+        if rc2 != 0:
+            raise RuntimeError(f"q4_engine_spec_commit failed rc={rc2}")
+
+        bonus = int(ams[acc])
+        emitted = list(draft_tokens[:acc]) + [bonus]
+        if 0 <= slot_id < Q4_MAX_SLOTS:
+            self._slot_tokens[slot_id].extend(toks[:n_commit])
+            self._slot_last_am[slot_id] = bonus
+            self._slot_last_lg[slot_id] = None
+        self.spec_attempts += 1
+        self.spec_drafted += K
+        self.spec_accepted += acc
+        if source == "mtp":
+            self.mtp_attempts += 1
+            self.mtp_drafted += K
+            self.mtp_accepted += acc
+        else:
+            self.ngram_attempts += 1
+            self.ngram_drafted += K
+            self.ngram_accepted += acc
+        return emitted, acc
+
+    def spec_step_sampled(
+        self,
+        slot_id: int,
+        last_tok: int,
+        draft_tokens: list[int],
+        temperature: float = 0.7,
+        top_p: float = 0.95,
+        top_k: int = 20,
+        repetition_penalty: float = 1.0,
+        seen_tokens: list[int] | None = None,
+        rng: np.random.Generator | None = None,
+        source: str = "ngram",
+    ) -> tuple[list[int], int]:
+        """Wave 12A: Lossless Leviathan rejection-sampling speculative verification for temperature > 0!
+        Exact target distribution equivalence for deterministic n-gram drafts (q(d)=1).
+        """
+        K = len(draft_tokens)
+        if rng is None:
+            rng = np.random.default_rng()
+        if K <= 0 or K > 7:
+            am, lg = self.forward([last_tok], slot_id=slot_id, return_logits=True)
+            tok = sample_token(lg, temperature, top_p, top_k, repetition_penalty, seen_tokens, rng)
+            return [tok], 0
+        toks = [int(last_tok)] + [int(t) for t in draft_tokens]
+        M = len(toks)
+        t_arr = np.ascontiguousarray(toks, dtype=np.int64)
+        logits_all = np.empty((M, Q4_VOCAB), dtype=np.float32)
+        ams = np.empty(M, dtype=np.int32)
+        rc = self.lib.q4_engine_spec_verify(self.eng, slot_id, t_arr.ctypes.data, M, logits_all.ctypes.data, ams.ctypes.data)
+        if rc != 0:
+            raise RuntimeError(f"q4_engine_spec_verify failed rc={rc}")
+
+        cur_seen = list(seen_tokens) if (repetition_penalty != 1.0 and seen_tokens is not None) else None
+        acc = 0
+        bonus = -1
+        for i in range(K):
+            idx, probs = _logits_to_dist(
+                logits_all[i], temperature, top_p, top_k, repetition_penalty, cur_seen
+            )
+            d = draft_tokens[i]
+            hit = np.where(idx == d)[0]
+            p_d = float(probs[hit[0]]) if hit.size > 0 else 0.0
+            if float(rng.random()) < p_d:
+                acc += 1
+                if cur_seen is not None:
+                    cur_seen.append(d)
+            else:
+                # Exact residual distribution: p'(x) proportional to max(0, p(x) - 1_{x==d})
+                res_p = probs.copy()
+                if hit.size > 0:
+                    res_p[hit[0]] = 0.0
+                s = float(res_p.sum())
+                if s > 1e-12:
+                    res_p /= s
+                    bonus = int(rng.choice(idx, p=res_p))
+                else:
+                    bonus = int(idx[0])
+                break
+
+        if bonus < 0:
+            idx, probs = _logits_to_dist(
+                logits_all[K], temperature, top_p, top_k, repetition_penalty, cur_seen
+            )
+            bonus = int(idx[0]) if len(idx) == 1 else int(rng.choice(idx, p=probs))
+
+        n_commit = acc + 1
+        rc2 = self.lib.q4_engine_spec_commit(self.eng, slot_id, n_commit)
+        if rc2 != 0:
+            raise RuntimeError(f"q4_engine_spec_commit failed rc={rc2}")
+
+        emitted = list(draft_tokens[:acc]) + [bonus]
+        if 0 <= slot_id < Q4_MAX_SLOTS:
+            self._slot_tokens[slot_id].extend(toks[:n_commit])
+            self._slot_last_am[slot_id] = int(ams[acc])
+            self._slot_last_lg[slot_id] = logits_all[acc].copy()
+        self.spec_attempts += 1
+        self.spec_drafted += K
+        self.spec_accepted += acc
+        if source == "mtp":
+            self.mtp_attempts += 1
+            self.mtp_drafted += K
+            self.mtp_accepted += acc
+        else:
+            self.ngram_attempts += 1
+            self.ngram_drafted += K
+            self.ngram_accepted += acc
+        return emitted, acc
+
+    def mtp_spec_step_greedy(
+        self,
+        slot_id: int,
+        last_tok: int,
+        k: int = 3,
+        min_margin: float = 1.2,
+    ) -> tuple[list[int], int] | None:
+        """Wave 36B: Fused 1-epoch Native MTP draft + target spec_verify + overlapped-exit spec_commit!"""
+        if not self.mtp_enabled or k <= 0:
+            return None
+        k_c = min(int(k), 7)
+        emitted_arr = np.empty(k_c + 1, dtype=np.int64)
+        n_dr = ctypes.c_int(0)
+        n_ac = ctypes.c_int(0)
+        n_emit = int(self.lib.q4_engine_mtp_spec_greedy(
+            self.eng, int(slot_id), int(last_tok), k_c, ctypes.c_float(float(min_margin)),
+            emitted_arr.ctypes.data, ctypes.byref(n_dr), ctypes.byref(n_ac),
+        ))
+        if n_emit < 0:
+            raise RuntimeError(f"q4_engine_mtp_spec_greedy failed rc={n_emit}")
+        if n_emit == 0:
+            return None
+        acc = int(n_ac.value)
+        nd = int(n_dr.value)
+        emitted = [int(emitted_arr[i]) for i in range(n_emit)]
+        if 0 <= slot_id < Q4_MAX_SLOTS:
+            self._slot_tokens[slot_id].append(int(last_tok))
+            if acc > 0:
+                self._slot_tokens[slot_id].extend(emitted[:acc])
+            self._slot_last_am[slot_id] = emitted[acc]
+            self._slot_last_lg[slot_id] = None
+        self.spec_attempts += 1
+        self.spec_drafted += nd
+        self.spec_accepted += acc
+        self.mtp_attempts += 1
+        self.mtp_drafted += nd
+        self.mtp_accepted += acc
+        return emitted, acc
+
+    def mtp_spec_step_sampled(
+        self,
+        slot_id: int,
+        last_tok: int,
+        k: int = 3,
+        min_margin: float = 1.2,
+        temperature: float = 0.7,
+        top_p: float = 0.95,
+        top_k: int = 20,
+        repetition_penalty: float = 1.0,
+        seen_tokens: list[int] | None = None,
+        rng: np.random.Generator | None = None,
+    ) -> tuple[list[int], int] | None:
+        """Wave 36B: Fused 1-epoch Native MTP draft + target spec_verify + Leviathan rejection sampling!"""
+        if not self.mtp_enabled or k <= 0:
+            return None
+        if rng is None:
+            rng = np.random.default_rng()
+        k_c = min(int(k), 7)
+        draft_arr = np.empty(k_c, dtype=np.int64)
+        logits_all = np.empty((k_c + 1, Q4_VOCAB), dtype=np.float32)
+        ams = np.empty(k_c + 1, dtype=np.int32)
+        nd = int(self.lib.q4_engine_mtp_spec_verify(
+            self.eng, int(slot_id), int(last_tok), k_c, ctypes.c_float(float(min_margin)),
+            draft_arr.ctypes.data, logits_all.ctypes.data, ams.ctypes.data,
+        ))
+        if nd < 0:
+            raise RuntimeError(f"q4_engine_mtp_spec_verify failed rc={nd}")
+        if nd == 0:
+            return None
+        draft_tokens = [int(draft_arr[i]) for i in range(nd)]
+        cur_seen = list(seen_tokens) if (repetition_penalty != 1.0 and seen_tokens is not None) else None
+        acc = 0
+        bonus = -1
+        for i in range(nd):
+            idx, probs = _logits_to_dist(
+                logits_all[i], temperature, top_p, top_k, repetition_penalty, cur_seen
+            )
+            d = draft_tokens[i]
+            hit = np.where(idx == d)[0]
+            p_d = float(probs[hit[0]]) if hit.size > 0 else 0.0
+            if float(rng.random()) < p_d:
+                acc += 1
+                if cur_seen is not None:
+                    cur_seen.append(d)
+            else:
+                res_p = probs.copy()
+                if hit.size > 0:
+                    res_p[hit[0]] = 0.0
+                s = float(res_p.sum())
+                if s > 1e-12:
+                    res_p /= s
+                    bonus = int(rng.choice(idx, p=res_p))
+                else:
+                    bonus = int(idx[0])
+                break
+        if bonus < 0:
+            idx, probs = _logits_to_dist(
+                logits_all[nd], temperature, top_p, top_k, repetition_penalty, cur_seen
+            )
+            bonus = int(idx[0]) if len(idx) == 1 else int(rng.choice(idx, p=probs))
+        n_commit = acc + 1
+        rc2 = self.lib.q4_engine_spec_commit(self.eng, slot_id, n_commit)
+        if rc2 != 0:
+            raise RuntimeError(f"q4_engine_spec_commit failed rc={rc2}")
+        emitted = list(draft_tokens[:acc]) + [bonus]
+        if 0 <= slot_id < Q4_MAX_SLOTS:
+            self._slot_tokens[slot_id].append(int(last_tok))
+            if acc > 0:
+                self._slot_tokens[slot_id].extend(draft_tokens[:acc])
+            self._slot_last_am[slot_id] = int(ams[acc])
+            self._slot_last_lg[slot_id] = logits_all[acc].copy()
+        self.spec_attempts += 1
+        self.spec_drafted += nd
+        self.spec_accepted += acc
+        self.mtp_attempts += 1
+        self.mtp_drafted += nd
+        self.mtp_accepted += acc
+        return emitted, acc
+
+    def spec_step_multi_batch(
+        self,
+        slot_ids: list[int],
+        last_toks: list[int],
+        preset_drafts: list[int] | list[list[int]],
+        need_logits_flags: list[bool],
+        temperatures: list[float] | None = None,
+        top_ps: list[float] | None = None,
+        top_ks: list[int] | None = None,
+        repetition_penalties: list[float] | None = None,
+        seen_lists: list[list[int]] | None = None,
+        rngs: list[np.random.Generator] | None = None,
+        k_per_slot: int = 1,
+        min_margin: float = 0.0,
+    ) -> tuple[list[list[int]], list[int]] | None:
+        """Wave 39B + 40C: Concurrent Multi-Slot Speculative Decoding with Batched Native MTP!
+        Supports B = 2..4, K = 1..3 with B * (K + 1) <= 8 (e.g. B=2 adaptive K=1..2, B=3 K=1, B=4 K=1).
+        preset_drafts may be list[int] (K=1) or list[list[int]] (B x K); entries >= 0 use preset (N-gram),
+        -1 drafts via single-OMP 16-core Batched Native MTP inside the SAME 32-core resident NPU epoch!
+        Supports mixed greedy & exact lossless Leviathan sampled requests.
+        Returns (emitted_per_slot, acc_per_slot) or None if batch is ineligible.
+        """
+        B = len(slot_ids)
+        K = int(k_per_slot)
+        if B < 2 or B > 4 or K < 1 or K > 3 or B * (K + 1) > Q4_MAX_SLOTS:
+            return None
+        if len(preset_drafts) == B and isinstance(preset_drafts[0], (list, tuple)):
+            flat_presets: list[int] = []
+            for row in preset_drafts:
+                if len(row) != K:
+                    return None
+                flat_presets.extend(int(x) for x in row)
+        else:
+            if len(preset_drafts) != B * K:
+                return None
+            flat_presets = [int(x) for x in preset_drafts]  # type: ignore[arg-type]
+
+        caller_step = K + 1
+        s_arr = np.ascontiguousarray(slot_ids, dtype=np.int32)
+        lt_arr = np.ascontiguousarray(last_toks, dtype=np.int64)
+        dr_arr = np.ascontiguousarray(flat_presets, dtype=np.int64)
+        ams = np.empty(B * caller_step, dtype=np.int32)
+        used_mtp = np.zeros(B, dtype=np.int32)
+        eff_k_c = ctypes.c_int(0)
+        any_lg = any(need_logits_flags)
+
+        def _record_stats(s: int, eff_k: int, acc: int) -> None:
+            self.spec_attempts += 1
+            self.spec_drafted += eff_k
+            self.spec_accepted += acc
+            mtp_dr = 0
+            mtp_ac = 0
+            ng_dr = 0
+            ng_ac = 0
+            for j in range(eff_k):
+                if flat_presets[s * K + j] < 0:
+                    mtp_dr += 1
+                    if j < acc:
+                        mtp_ac += 1
+                else:
+                    ng_dr += 1
+                    if j < acc:
+                        ng_ac += 1
+            if mtp_dr > 0:
+                self.mtp_attempts += 1
+                self.mtp_drafted += mtp_dr
+                self.mtp_accepted += mtp_ac
+            if ng_dr > 0:
+                self.ngram_attempts += 1
+                self.ngram_drafted += ng_dr
+                self.ngram_accepted += ng_ac
+
+        if not any_lg:
+            ncs = np.empty(B, dtype=np.int32)
+            emitted_flat = np.empty(B * caller_step, dtype=np.int64)
+            rc = int(self.lib.q4_engine_mspec_draft_verify_k(
+                self.eng, s_arr.ctypes.data, lt_arr.ctypes.data, dr_arr.ctypes.data,
+                B, K, ctypes.c_float(float(min_margin)),
+                0, ams.ctypes.data, used_mtp.ctypes.data,
+                1, ncs.ctypes.data, emitted_flat.ctypes.data, ctypes.byref(eff_k_c),
+            ))
+            if rc in (-4, -5):
+                return None
+            if rc != 0:
+                raise RuntimeError(f"q4_engine_mspec_draft_verify_k(greedy) failed rc={rc}")
+            eff_k = int(eff_k_c.value)
+            emitted_out: list[list[int]] = []
+            acc_out: list[int] = []
+            for s in range(B):
+                sid = int(slot_ids[s])
+                nc = int(ncs[s])
+                acc = nc - 1
+                em = [int(emitted_flat[s * caller_step + j]) for j in range(nc)]
+                emitted_out.append(em)
+                acc_out.append(acc)
+                if 0 <= sid < Q4_MAX_SLOTS:
+                    self._slot_tokens[sid].append(int(last_toks[s]))
+                    for j in range(acc):
+                        self._slot_tokens[sid].append(int(dr_arr[s * K + j]))
+                    self._slot_last_am[sid] = em[-1]
+                    self._slot_last_lg[sid] = None
+                _record_stats(s, eff_k, acc)
+            return emitted_out, acc_out
+
+        # Mixed or all-sampled batch: exact lossless Leviathan rejection sampling per request!
+        logits_all = np.empty((B * caller_step, Q4_VOCAB), dtype=np.float32)
+        rc = int(self.lib.q4_engine_mspec_draft_verify_k(
+            self.eng, s_arr.ctypes.data, lt_arr.ctypes.data, dr_arr.ctypes.data,
+            B, K, ctypes.c_float(float(min_margin)),
+            logits_all.ctypes.data, ams.ctypes.data, used_mtp.ctypes.data,
+            0, 0, 0, ctypes.byref(eff_k_c),
+        ))
+        if rc in (-4, -5):
+            return None
+        if rc != 0:
+            raise RuntimeError(f"q4_engine_mspec_draft_verify_k(sampled) failed rc={rc}")
+
+        eff_k = int(eff_k_c.value)
+        ms_step = eff_k + 1
+        emitted_out = []
+        acc_out = []
+        ncs_list: list[int] = []
+        for s in range(B):
+            slot_drafts = [int(dr_arr[s * K + j]) for j in range(eff_k)]
+            if not need_logits_flags[s]:
+                acc = 0
+                while acc < eff_k and int(ams[s * ms_step + acc]) == slot_drafts[acc]:
+                    acc += 1
+                em = slot_drafts[:acc] + [int(ams[s * ms_step + acc])]
+            else:
+                temp = temperatures[s] if temperatures is not None else 0.7
+                tp = top_ps[s] if top_ps is not None else 0.95
+                tk = top_ks[s] if top_ks is not None else 20
+                rep = repetition_penalties[s] if repetition_penalties is not None else 1.0
+                seen = seen_lists[s] if seen_lists is not None else None
+                rng = rngs[s] if (rngs is not None and rngs[s] is not None) else np.random.default_rng()
+                cur_seen = list(seen) if (rep != 1.0 and seen is not None) else None
+                acc = 0
+                bonus = -1
+                for j in range(eff_k):
+                    idx, probs = _logits_to_dist(logits_all[s * ms_step + j], temp, tp, tk, rep, cur_seen)
+                    d = slot_drafts[j]
+                    hit = np.where(idx == d)[0]
+                    p_d = float(probs[hit[0]]) if hit.size > 0 else 0.0
+                    if float(rng.random()) < p_d:
+                        acc += 1
+                        if cur_seen is not None:
+                            cur_seen.append(d)
+                    else:
+                        res_p = probs.copy()
+                        if hit.size > 0:
+                            res_p[hit[0]] = 0.0
+                        sm = float(res_p.sum())
+                        if sm > 1e-12:
+                            res_p /= sm
+                            bonus = int(rng.choice(idx, p=res_p))
+                        else:
+                            bonus = int(idx[0])
+                        break
+                if bonus < 0:
+                    idx1, probs1 = _logits_to_dist(logits_all[s * ms_step + eff_k], temp, tp, tk, rep, cur_seen)
+                    bonus = int(idx1[0]) if len(idx1) == 1 else int(rng.choice(idx1, p=probs1))
+                em = slot_drafts[:acc] + [bonus]
+            ncs_list.append(acc + 1)
+            emitted_out.append(em)
+            acc_out.append(acc)
+
+        ncs_arr = np.ascontiguousarray(ncs_list, dtype=np.int32)
+        rc2 = int(self.lib.q4_engine_spec_commit_multi(self.eng, s_arr.ctypes.data, ncs_arr.ctypes.data, B))
+        if rc2 != 0:
+            raise RuntimeError(f"q4_engine_spec_commit_multi failed rc={rc2}")
+
+        for s in range(B):
+            sid = int(slot_ids[s])
+            acc = acc_out[s]
+            if 0 <= sid < Q4_MAX_SLOTS:
+                self._slot_tokens[sid].append(int(last_toks[s]))
+                for j in range(acc):
+                    self._slot_tokens[sid].append(int(dr_arr[s * K + j]))
+                self._slot_last_am[sid] = int(ams[s * ms_step + acc])
+                self._slot_last_lg[sid] = logits_all[s * ms_step + acc].copy() if need_logits_flags[s] else None
+            _record_stats(s, eff_k, acc)
+        return emitted_out, acc_out
+
+    def generate_stream(
+        self,
+        prompt_ids: list[int],
+        max_tokens: int = 128,
+        temperature: float = 0.0,
+        top_p: float = 0.95,
+        top_k: int = 20,
+        repetition_penalty: float = 1.0,
+        seed: int | None = None,
+        slot_id: int = 0,
+        use_spec: bool = True,
+        mtp_k: int = 3,
+        mtp_min_margin: float = 1.2,
+    ) -> Iterator[dict[str, Any]]:
+        self.reset(slot_id)
+        rng = np.random.default_rng(seed) if seed is not None else np.random.default_rng()
+        need_logits = (temperature > 1e-6) or (repetition_penalty != 1.0)
+        t_pf0 = time.perf_counter()
+        argmax, logits = self.forward(prompt_ids, slot_id=slot_id, return_logits=need_logits)
+        pf_s = time.perf_counter() - t_pf0
+
+        seen = list(prompt_ids)
+        ngram_idx = NgramIndex(seen) if use_spec else None
+        tok = sample_token(logits, temperature, top_p, top_k, repetition_penalty, seen, rng) if need_logits else argmax
+        t_dec0 = time.perf_counter()
+        emitted = 0
+
+        if tok in self.protocol.stop_ids or emitted >= max_tokens:
+            return
+        emitted += 1
+        seen.append(tok)
+        yield {
+            "token_id": tok,
+            "prefill_s": pf_s,
+            "decode_s": time.perf_counter() - t_dec0,
+            "emitted": emitted,
+        }
+
+        while emitted < max_tokens:
+            rem = min(max_tokens - emitted, self.max_seq - 1 - len(seen))
+            if rem <= 0:
+                break
+            out_toks: list[int] | None = None
+            if use_spec and rem >= 2:
+                use_mtp = self.mtp_enabled and mtp_k > 0
+                ngram_d: list[int] = []
+                if ngram_idx is not None and rem >= 3:
+                    ngram_d = ngram_idx.draft(
+                        seen, stop_ids=self.protocol.stop_ids, max_draft=min(7, rem - 1),
+                        min_n=5 if use_mtp else 3,
+                    )
+                if len(ngram_d) >= (4 if use_mtp else 1):
+                    if need_logits:
+                        out_toks, _acc = self.spec_step_sampled(
+                            slot_id, tok, ngram_d,
+                            temperature=temperature, top_p=top_p, top_k=top_k,
+                            repetition_penalty=repetition_penalty, seen_tokens=seen, rng=rng,
+                            source="ngram",
+                        )
+                    else:
+                        out_toks, _acc = self.spec_step_greedy(slot_id, tok, ngram_d, source="ngram")
+                elif use_mtp:
+                    k_use = min(mtp_k, rem - 1)
+                    if need_logits:
+                        res = self.mtp_spec_step_sampled(
+                            slot_id, tok, k=k_use, min_margin=mtp_min_margin,
+                            temperature=temperature, top_p=top_p, top_k=top_k,
+                            repetition_penalty=repetition_penalty, seen_tokens=seen, rng=rng,
+                        )
+                    else:
+                        res = self.mtp_spec_step_greedy(slot_id, tok, k=k_use, min_margin=mtp_min_margin)
+                    if res is not None:
+                        out_toks, _acc = res
+                elif ngram_d:
+                    if need_logits:
+                        out_toks, _acc = self.spec_step_sampled(
+                            slot_id, tok, ngram_d,
+                            temperature=temperature, top_p=top_p, top_k=top_k,
+                            repetition_penalty=repetition_penalty, seen_tokens=seen, rng=rng,
+                            source="ngram",
+                        )
+                    else:
+                        out_toks, _acc = self.spec_step_greedy(slot_id, tok, ngram_d, source="ngram")
+            if out_toks is not None:
+                for nxt in out_toks:
+                    if nxt in self.protocol.stop_ids:
+                        return
+                    emitted += 1
+                    seen.append(nxt)
+                    tok = nxt
+                    yield {
+                        "token_id": tok,
+                        "prefill_s": pf_s,
+                        "decode_s": time.perf_counter() - t_dec0,
+                        "emitted": emitted,
+                    }
+                    if emitted >= max_tokens:
+                        return
+            else:
+                argmax, logits = self.forward([tok], slot_id=slot_id, return_logits=need_logits)
+                tok = sample_token(logits, temperature, top_p, top_k, repetition_penalty, seen, rng) if need_logits else argmax
+                if tok in self.protocol.stop_ids:
+                    return
+                emitted += 1
+                seen.append(tok)
+                yield {
+                    "token_id": tok,
+                    "prefill_s": pf_s,
+                    "decode_s": time.perf_counter() - t_dec0,
+                    "emitted": emitted,
+                }
+
+    def get_stats(self) -> dict[str, Any]:
+        ple18 = np.zeros(18, dtype=np.uint64)
+        eng4 = np.zeros(4, dtype=np.uint64)
+        ple_s = ctypes.c_double(0.0)
+        self.lib.q4_engine_get_stats(self.eng, ple18.ctypes.data, eng4.ctypes.data, ctypes.byref(ple_s))
+        lookups = int(ple18[5])
+        hits = int(ple18[6])
+        return {
+            "npu_dispatches": int(eng4[0]),
+            "total_prefill_tokens": int(eng4[1]),
+            "total_decode_tokens": int(eng4[2]),
+            "slot0_seq_len": int(eng4[3]),
+            "ple_time_s": round(float(ple_s.value), 4),
+            "ple_cache_budget_mb": round(int(ple18[0]) / (1024**2), 1),
+            "ple_cache_cap_rows": int(ple18[1]),
+            "ple_cache_used_rows": int(ple18[2]),
+            "ple_cache_arena_mb": round(int(ple18[3]) / (1024**2), 1),
+            "ple_calls": int(ple18[4]),
+            "ple_lookups": lookups,
+            "ple_hits": hits,
+            "ple_misses": int(ple18[7]),
+            "ple_evictions": int(ple18[8]),
+            "ple_hit_rate": round(hits / lookups, 4) if lookups > 0 else 0.0,
+            "ple_ssd_runs": int(ple18[9]),
+            "ple_ssd_mb_read": round(int(ple18[10]) / (1024**2), 2),
+            "prefix_cache_entries": len(self._prefix_cache),
+            "prefix_cache_mb": round(self._prefix_cache_bytes / (1024**2), 1),
+            "prefix_cache_budget_mb": round(self.prefix_cache_max_bytes / (1024**2), 1),
+            "prefix_hits": self.prefix_hits,
+            "hot_slot_hits": self.hot_slot_hits,
+            "prefix_misses": self.prefix_misses,
+            "prefix_saved_tokens": self.prefix_saved_tokens,
+            "prefix_evictions": self.prefix_evictions,
+            "prefix_hit_rate": round(
+                (self.prefix_hits + self.hot_slot_hits)
+                / max(1, self.prefix_hits + self.hot_slot_hits + self.prefix_misses),
+                4,
+            ),
+            "spec_attempts": self.spec_attempts,
+            "spec_drafted": self.spec_drafted,
+            "spec_accepted": self.spec_accepted,
+            "spec_accept_rate": round(self.spec_accepted / max(1, self.spec_drafted), 4),
+            "ngram_attempts": self.ngram_attempts,
+            "ngram_drafted": self.ngram_drafted,
+            "ngram_accepted": self.ngram_accepted,
+            "ngram_accept_rate": round(self.ngram_accepted / max(1, self.ngram_drafted), 4),
+            "mtp_loaded": self.mtp_loaded,
+            "mtp_enabled": self.mtp_enabled,
+            "mtp_attempts": self.mtp_attempts,
+            "mtp_drafted": self.mtp_drafted,
+            "mtp_accepted": self.mtp_accepted,
+            "mtp_accept_rate": round(self.mtp_accepted / max(1, self.mtp_drafted), 4),
+        }
+
+    def close(self) -> None:
+        for _, entry in self._prefix_cache.items():
+            self.lib.q4_snapshot_free(ctypes.c_void_p(entry[0]))
+        self._prefix_cache.clear()
+        self._prefix_cache_bytes = 0
+        if getattr(self, "eng", None):
+            self.lib.q4_engine_destroy(self.eng)
+            self.eng = None
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model-dir", default="/path/to/xdna-engine/models/Qwen4-35B-A3B-HTR-SO4")
+    ap.add_argument("--repo-root", default="/path/to/htr-xdna-server")
+    ap.add_argument("--prompt", default="Explain what an AMD XDNA2 NPU is in two crisp sentences.")
+    ap.add_argument("--max-tokens", type=int, default=64)
+    ap.add_argument("--temperature", type=float, default=0.0)
+    ap.add_argument("--ple-cache-mb", type=int, default=2048)
+    ap.add_argument("--moe-dec-mode", type=int, default=0)
+    ap.add_argument("--lm-mode", type=int, default=1)
+    ap.add_argument("--enable-thinking", action="store_true")
+    args = ap.parse_args()
+
+    model = Qwen4NpuModel(
+        args.model_dir,
+        repo_root=args.repo_root,
+        ple_cache_bytes=args.ple_cache_mb * 1024 * 1024,
+        moe_dec_mode=args.moe_dec_mode,
+        lm_mode=args.lm_mode,
+    )
+    _, ids = model.protocol.render_prompt([{"role": "user", "content": args.prompt}], enable_thinking=args.enable_thinking)
+    print(f"Prompt tokens: {len(ids)}", flush=True)
+    out_ids = []
+    pf_s = 0.0
+    t_d0 = None
+    for ev in model.generate_stream(ids, max_tokens=args.max_tokens, temperature=args.temperature):
+        if t_d0 is None:
+            pf_s = ev["prefill_s"]
+            t_d0 = time.perf_counter()
+        out_ids.append(ev["token_id"])
+    dec_s = (time.perf_counter() - t_d0) if t_d0 else 0.0
+    text = model.protocol.decode(out_ids)
+    print("\n=== OUTPUT ===")
+    print(text)
+    print("\n=== BENCHMARK & PLE STATS ===")
+    pf_tps = len(ids) / max(pf_s, 1e-6)
+    dec_tps = max(0, len(out_ids) - 1) / max(dec_s, 1e-6) if len(out_ids) > 1 else 0.0
+    print(f"Prefill: {len(ids)} toks in {pf_s*1e3:.1f} ms ({pf_tps:.1f} tok/s)")
+    print(f"Decode:  {len(out_ids)} toks in {dec_s:.2f} s ({dec_tps:.2f} tok/s)")
+    print(json.dumps(model.get_stats(), indent=2))
+    model.close()
+
+
+if __name__ == "__main__":
+    main()

@@ -12,6 +12,7 @@ Run fast local text, vision, video, speech (in/out), tool calling, and zero-toke
 
 - **Quantizer & Codec (`SO4-3.00`):** [`HawgAuto/HTR`](https://github.com/HawgAuto/HTR) (`htr/xdna_so4.py`, [`docs/XDNA_SO4.md`](https://github.com/HawgAuto/HTR/blob/main/docs/XDNA_SO4.md))
 - **Pre-Quantized Checkpoints on Hugging Face:**
+  - [`hstolte/Qwen4-35B-A3B-HTR-SO4`](https://huggingface.co/hstolte/Qwen4-35B-A3B-HTR-SO4) — 40L hybrid GDN + QSA sparse-attention 256xTop-8 MoE (`Qwen/Qwen4-35B-A3B`), Native MTP + NVMe-streamed 40.96 GB BF16 PLE (`15.6 GB` active / `15.34 GiB` live PSS, Apache-2.0)
   - [`hstolte/Inkling-2-Mini-HTR-SO4`](https://huggingface.co/hstolte/Inkling-2-Mini-HTR-SO4) — 48L looped 128xTop-8 sparse MoE (`thinkingmachines/Inkling-2-Mini`), Reasoning (`<think>`) + Tool Calling (`~10.6 GiB`, Apache-2.0)
   - [`hstolte/LFM3-Omni-2B-HTR-SO4`](https://huggingface.co/hstolte/LFM3-Omni-2B-HTR-SO4) — Vision + Video + Audio In/Out (24 kHz WAV) + Tool Calling (`~2.15 GB`)
   - [`hstolte/LFM3-1.7B-HTR-SO4`](https://huggingface.co/hstolte/LFM3-1.7B-HTR-SO4) — Reasoning (`<think>`) + Tool Calling (`~1.13 GB`)
@@ -30,6 +31,7 @@ Run fast local text, vision, video, speech (in/out), tool calling, and zero-toke
 - **Full Multimodal Omni Runtime (Zero GPU):** Standalone PyTorch CPU BF16 encoders/decoders (zero `trust_remote_code`) for images, videos (+ soundtrack), 16 kHz audio input, and 24 kHz WAV speech output (`modalities: ["text", "audio"]`).
 - **Native Decisions API (`POST /api/v1/decide`):** Implements the [TypeSafe / Jev Decisions API](https://jevtypesafeai.com/decision-api) over `d1-Omni-2B` using native C bidirectional `"set"` full-attention (`so4_engine_d1_forward`, `output_tokens = 0`) for parallel `choice`, `score`, `noul`, `text` / `number` JSON-pointer extraction, `multiple`, `estimate`, vision `box` grounding, and native audio classification in **`~36 ms/decision`**.
 - **Sub-Second & 1 ms Three-Way Hot-Swap:** Persistent shared XDNA2 context + cached AIE2P ELFs support both **Low-RAM Warm-Swap** (`--max-resident 1 --preload-all`, **`~235–315 ms`**, `4.47 GiB` RSS, single NPU weight slab + KV pool) and **Instant Resident Pool** (`--max-resident 3 --preload-all`, **`1.0–1.2 ms`**, `5.36 GiB` RSS, preserves Radix Prefix Caches across swaps).
+- **Wave 58 Hybrid GDN + QSA Sparse MoE Engine (`Qwen4-35B-A3B`, 40L 256xTop-8 MoE + PLE + Native MTP):** Zero-copy NVMe SSD-offloaded 40.96 GB BF16 PLE table + bounded `2 GiB` O(1) hot-row LRU cache (`libqwen4_ple_ssd.so`), full on-NPU `SO4-3.00` prefill/decode + Native MTP `K=3` + stacked lossless N-gram speculation, `LOADED_PSS = 15.34 GiB`, **`1,656.4 tok/s`** 4.2K RAG prefill, **`59.5 tok/s`** `B=1` base decode, **`92.2 tok/s`** Native MTP `K=3`, **`146.9 tok/s`** stacked N-gram+MTP, **`154.3 tok/s`** `B=4` Multi-Slot MTP, and **`182.9 tok/s`** `B=8`.
 - **Wave 6 Sparse MoE Engine (`Inkling-2-Mini`, 48L Looped 128xTop-8 MoE):** Zero-copy on-NPU `SO4-3.00` prefill MoE (`so4_pf256`/`so4_pf512` with `srs_shift=5`), column-blocked BF16 `MessageGate` + L1D-resident BF16 `BlockAttnRes`, 2MB-hugepage symmetric INT8 KV cache (`vpdpbusd`, `3.14 GiB` for 32K tokens), and **True Multi-Slot Batched Prefill** (`2.26x` faster `8x64` burst, **`722.0 tok/s`** cold prefill at `N=1,879`, **`52.3 tok/s`** lossless `Spec M=8`, **`59.2 tok/s`** `B=8` E2E, `cos = 0.996785`).
 
 ---
@@ -41,6 +43,7 @@ Run fast local text, vision, video, speech (in/out), tool calling, and zero-toke
 | **`LFM3-1.7B` (`SO4-3.00`)** | `1.13 GB` | **`7,175 tok/s`** | **`67.0 tok/s`** | **`73.0 tok/s`** | **`10.9968`** | Thinking (`<think>`) + Tool Calling |
 | **`LFM3-Omni-2B` (`SO4-3.00`)** | `2.15 GB` | **`7,037 tok/s`** | **`71.5 tok/s`** | **`154.6 tok/s`** | `14.13` | Vision + Video + Audio In/Out (24 kHz WAV) |
 | **`d1-Omni-2B` (`SO4-3.00`)** | `1.72 GB` | **`7,062 tok/s`** | **`72.2 tok/s`** | — | — | `36.2 ms/decision`, Vision `box` IoU `0.87`, `output_tokens=0` |
+| **`Qwen4-35B-A3B` (`SO4-3.00`, Wave 58)** | `15.6 GB` active (+`41 GB` NVMe PLE) | **`1,656.4 tok/s`** (`N=4,247` RAG) | **`59.5 tok/s`** | **`92.2 tok/s`** (MTP) / **`146.9 tok/s`** (stacked) | `WT2 7.078` (`+1.4%`) | 40L GDN+QSA 256xTop-8 MoE, `15.34 GiB` PSS, `B=4 MTP 154.3` / `B=8 182.9 tok/s`, exact RAG |
 | **`Inkling-2-Mini` (`SO4-3.00`, Wave 6)** | `10.6 GiB` | **`722.0 tok/s`** (`N=1,879` HTTP) | **`20.3–23.6 tok/s`** | **`52.3 tok/s`** | `cos = 0.9968` | 48L looped 128xTop-8 MoE, INT8 KV (`3.14 GiB`/32K), `B=8` `59.2 tok/s` E2E, `102.6 ms` warm repeat |
 
 - **Continuous Batching (`B=8` concurrent streams, `LFM3-Omni-2B`):** `269.5 tok/s` aggregate decode throughput.
@@ -243,6 +246,8 @@ See **[`docs/ADDING_MODELS.md`](docs/ADDING_MODELS.md)** for the full step-by-st
 | `src/d1_decision_runtime.py` | Native System One / Jev Decisions API runtime (`choice`, `score`, `noul`, `text`, `number`, `multiple`, `estimate`, `box`) |
 | `src/chat_protocol.py` | LFM3 prompt builder, multimodal placeholder expansion, streaming `<think>` & `<tool_call>` parser |
 | `src/so4_runner.py` | Low-level NPU engine loader, benchmark & perplexity runner |
+| `src/qwen4_so4_engine.c`, `src/qwen4_ple_ssd.c`, `src/qwen4_runner.py`, `src/qwen4_server.py` | Wave 58 Qwen4-35B-A3B hybrid GDN+QSA 256xTop-8 MoE engine, NVMe SSD PLE + 2 GiB LRU cache, Native MTP + stacked N-gram spec decode, OpenAI server |
+| `src/quantize_qwen4_so4.py`, `src/quantize_qwen4_mtp_so4.py`, `scripts/build_qwen4.sh`, `scripts/serve-qwen4-8102.sh`, `kernels/qwen4/` | Qwen4-35B-A3B SO4-3.00 & Native MTP quantizers, build/serve scripts, and pre-compiled AIE2P `.xdna` kernels |
 | `src/inkling2_so4_engine.c`, `src/inkling2_runner.py`, `src/inkling2_server.py` | Wave 6 Inkling-2-Mini engine (48L looped 128xTop-8 MoE, on-NPU SO4 MoE prefill, INT8 KV `vpdpbusd`, column-blocked MessageGate, BF16 BlockAttnRes, multi-slot batched prefill, OpenAI server) |
 | `src/quantize_inkling2_so4.py`, `src/inkling2_pack.c`, `src/precompute_inkling2_wsum.c` | SO4-3.00 quantizer, unified slab packer, and VNNI row-sum precomputer for Inkling-2-Mini |
 | `kernels/so4/`, `kernels/i8/`, `kernels/inkling2/` | Pre-compiled AIE2P `.xdna` ELF kernels for all shipped LFM3 and Inkling-2-Mini shapes |
@@ -273,5 +278,5 @@ The shipped kernel binaries mean **Loom compilation is not required just to serv
 ## License & Acknowledgments
 
 - **Code in this repository:** [MIT License](LICENSE).
-- **Model weights:** Published LFM3/d1 `hstolte/*-HTR-SO4` checkpoints are quantized derivatives of [LiquidAI](https://huggingface.co/LiquidAI) LFM3 models (subject to **LFM Open License v1.0**); [`hstolte/Inkling-2-Mini-HTR-SO4`](https://huggingface.co/hstolte/Inkling-2-Mini-HTR-SO4) is a quantized derivative of [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (**Apache License 2.0**).
+- **Model weights:** Published LFM3/d1 `hstolte/*-HTR-SO4` checkpoints are quantized derivatives of [LiquidAI](https://huggingface.co/LiquidAI) LFM3 models (subject to **LFM Open License v1.0**); [`hstolte/Inkling-2-Mini-HTR-SO4`](https://huggingface.co/hstolte/Inkling-2-Mini-HTR-SO4) is a quantized derivative of [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (**Apache License 2.0**); [`hstolte/Qwen4-35B-A3B-HTR-SO4`](https://huggingface.co/hstolte/Qwen4-35B-A3B-HTR-SO4) is a quantized derivative of [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) (**Apache License 2.0**).
 - Built on **[`HawgAuto/HTR`](https://github.com/HawgAuto/HTR)** (`SO4-3.00` trellis codec), AMD `amdxdna`, and the **[HRX / Loom](https://github.com/ROCm/hrx-system)** compiler and IREE-derived runtime.
