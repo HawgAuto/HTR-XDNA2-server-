@@ -633,16 +633,21 @@ class Qwen4Scheduler:
                             )
                     elif use_mtp:
                         k_use = min(self.mtp_k, rem_toks - 1)
+                        # Wave 70B: Hybrid Stacked N-gram + Native MTP Preset Padding!
+                        # When 1 <= len(ngram_d) < 3, feed lossless 4-gram tokens as preset_draft into Wave 67A Zero-LM-Head MTP!
+                        preset_d = ngram_d[:k_use] if ngram_d else None
                         if req.need_logits:
                             res = self.model.mtp_spec_step_sampled(
                                 req.slot, req.last_tok, k=k_use, min_margin=self.mtp_min_margin,
                                 temperature=req.temperature, top_p=req.top_p, top_k=req.top_k,
                                 repetition_penalty=req.repetition_penalty,
                                 seen_tokens=req.seen_ids, rng=req.rng,
+                                preset_draft=preset_d,
                             )
                         else:
                             res = self.model.mtp_spec_step_greedy(
-                                req.slot, req.last_tok, k=k_use, min_margin=self.mtp_min_margin
+                                req.slot, req.last_tok, k=k_use, min_margin=self.mtp_min_margin,
+                                preset_draft=preset_d,
                             )
                         if res is not None:
                             emitted, _acc = res

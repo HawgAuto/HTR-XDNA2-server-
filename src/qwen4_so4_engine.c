@@ -2853,6 +2853,7 @@ typedef struct q4_engine {
   int res_moe_w2_n;
   int res_b_gdn_np;
   int res_b_qsa_np;
+  int res_b_out_np;          // Wave 70A: B=2..8 hybrid NPU||CPU out_proj passes (0=auto, -1=off, 1..3)
   int res_b_lm_np;
   float res_b_w13_cost;      // Wave 38A: tunable B=2..8 NPU MoE W13 cost factor (default 22.0f)
   float res_b_w2_cost;       // Wave 38A: tunable B=2..8 NPU MoE W2 cost factor (default 19.0f)
@@ -19224,8 +19225,13 @@ static int q4_decode_batch_fused(
   const int auto_b_qsa_np = (e->dense_bpw == 5)
       ? ((B >= 6) ? 6 : ((is_spec == 1) ? 4 : 5))
       : ((is_spec == 0 && B >= 4) ? 6 : ((is_spec == 1) ? 4 : ((is_spec == 0 && B <= 3) ? 5 : 6)));
+  const int auto_b_out_np = (e->dense_bpw == 5)
+      ? ((B >= 4 && (is_spec != 0 || B >= 6)) ? 1 : 0)
+      : ((is_spec == 2 && B >= 8) ? 1 : 0);
   const int res_b_gdn_np = use_res ? ((e->res_b_gdn_np > 0) ? e->res_b_gdn_np : auto_b_gdn_np) : 0;
   const int res_b_qsa_np = use_res ? ((e->res_b_qsa_np > 0) ? e->res_b_qsa_np : auto_b_qsa_np) : 0;
+  const int res_b_out_np = (use_res && B >= 2 && B <= 8 && e->res_b_out_np >= 0)
+      ? ((e->res_b_out_np > 0) ? e->res_b_out_np : auto_b_out_np) : 0;
   const int ms_step = (is_spec == 2 && e->mspec_step >= 2) ? e->mspec_step : 2;
   const int ms_B_sl = (is_spec == 2) ? (B / ms_step) : 0;
   uint8_t* res_x_ptr = use_res ? (uint8_t*)xdna_buf_ptr(e->res_x_bo) : NULL;
@@ -19358,11 +19364,13 @@ static int q4_decode_batch_fused(
   struct { volatile int v; char pad[60]; } mb_w13_rung_s   __attribute__((aligned(64)));
   struct { int v; int pad[15]; } mb_hc_bar_cnt __attribute__((aligned(64)));
   struct { int v; int pad[15]; } mb_hc_bar_gen __attribute__((aligned(64)));
+  struct { int v; int pad[15]; } mb_out_done_s __attribute__((aligned(64)));
   int mb_ex_done[66] __attribute__((aligned(64)));
   mb_w13_claim_s.v = 0; mb_w13_done_s.v = 0;
   mb_w2_claim_s.v  = 0; mb_w2_done_s.v  = 0;
   mb_cpu_q_done_s.v = 0; mb_w13_it_s.v = 0; mb_w13_rung_s.v = 0;
   mb_hc_bar_cnt.v = 0; mb_hc_bar_gen.v = 0;
+  mb_out_done_s.v = 0;
   float    mb_lm_bv[16][Q4_MAX_SLOTS] __attribute__((aligned(64)));
   int      mb_lm_bi[16][Q4_MAX_SLOTS] __attribute__((aligned(64)));
   float    pair_w[72];
@@ -19399,7 +19407,106 @@ static int q4_decode_batch_fused(
     const __m512 vlo   = _mm512_set1_ps(-127.0f), vhi = _mm512_set1_ps(127.0f);
     const __m128i v128 = _mm_set1_epi8((char)128);
     double tm0 = 0.0, tm1 = 0.0, tm2 = 0.0;
-    int mb_hc_tgt = 0, mb_hc_my_gen = 0, mb_gdn_seq = 0, mb_ab_tgt = 0;
+    int mb_hc_tgt = 0, mb_hc_my_gen = 0, mb_gdn_seq = 0, mb_ab_tgt = 0, mb_out_seq = 0;
+    const int out_np_use = (nthr == 16) ? res_b_out_np : 0;
+
+    #define Q4_MB_OUT_CPU_BLK(SLAB, MAT, K_DIM, BLK, M0, MC) do { \
+      const uint8_t* _xu = x_out_u8 + (size_t)(M0) * (K_DIM); \
+      const float* _sx = sx_out + (M0); \
+      float* _yo = e->sc_out + (size_t)(M0) * Q4_H; \
+      if ((MC) == 1)      q4_vnni_unified_b128_m1(e, (SLAB), (MAT).wsum, (MAT).rs, (MAT).sv, Q4_H, (K_DIM), (BLK), _xu, _sx[0], _yo); \
+      else if ((MC) == 2) q4_vnni_unified_b128_m2(e, (SLAB), (MAT).wsum, (MAT).rs, (MAT).sv, Q4_H, (K_DIM), (BLK), _xu, _sx, Q4_H, _yo); \
+      else if ((MC) == 3) q4_vnni_unified_b128_m3(e, (SLAB), (MAT).wsum, (MAT).rs, (MAT).sv, Q4_H, (K_DIM), (BLK), _xu, _sx, Q4_H, _yo); \
+      else if ((MC) == 4) q4_vnni_unified_b128_m4(e, (SLAB), (MAT).wsum, (MAT).rs, (MAT).sv, Q4_H, (K_DIM), (BLK), _xu, _sx, Q4_H, _yo); \
+      else                q4_l2_fused_b128(e, (SLAB), Q4_H, (K_DIM), (MAT).wsum, (MAT).rs, (MAT).sv, (BLK), _xu, _sx, (MC), Q4_H, _yo, w_loc, y_loc); \
+    } while (0)
+
+    #define Q4_MB_OUT_PROJ(SLAB, MAT, K_DIM) do { \
+      if (out_np_use > 0) { \
+        for (int _k = 0; _k < 4; ++_k) { \
+          int _io = tid * 4 + _k; \
+          int _kt = e->kt_map_4096[_io]; \
+          int8_t _xq[Q4_MAX_SLOTS][64] __attribute__((aligned(64))); \
+          for (int _m = 0; _m < B; ++_m) { \
+            __m512 _vinv = _mm512_set1_ps(1.0f / sx_ol[_m]); \
+            const float* _src = x_out_rot + (size_t)_m * (K_DIM) + (size_t)_kt * 64; \
+            uint8_t* _dst = x_out_u8 + (size_t)_m * (K_DIM) + (size_t)_io * 64; \
+            for (int _j = 0; _j < 64; _j += 16) { \
+              __m512 _xf = _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(_mm512_load_ps(_src + _j), _vinv), vlo), vhi); \
+              __m128i _qi = _mm512_cvtepi32_epi8(_mm512_cvtps_epi32(_xf)); \
+              _mm_store_si128((__m128i*)(_xq[_m] + _j), _qi); \
+              _mm_storeu_si128((__m128i*)(_dst + _j), _mm_add_epi8(_qi, v128)); \
+            } \
+          } \
+          const int _r = _kt >> 4, _qt = _kt & 15; \
+          uint8_t* _rdst = res_x_ptr + 32768u + (size_t)_r * 8192u + (size_t)_qt * 512u; \
+          for (int _kb = 0; _kb < 8; ++_kb) { \
+            uint64_t _blk[8] __attribute__((aligned(64))) = {0,0,0,0,0,0,0,0}; \
+            for (int _m = 0; _m < B; ++_m) memcpy(&_blk[_m], _xq[_m] + _kb * 8, 8); \
+            _mm512_stream_si512((__m512i*)(_rdst + (size_t)_kb * 64u), _mm512_load_si512((const void*)_blk)); \
+          } \
+        } \
+        _mm_sfence(); \
+        _Pragma("omp barrier") \
+        if (tid == 0) q4_res_ring(e, 2u, &(MAT), 0u, (uint32_t)out_np_use, 1u, 1u, 0u); \
+        if (out_np_use == 1) { \
+          /* Wave 70A: 0-barrier overlapped 1-pass NPU (tid=0..3 wait+unpack) || 12-blk CPU (tid=4..15)! */ \
+          ++mb_out_seq; \
+          if (tid >= 4) { \
+            Q4_MB_OUT_CPU_BLK((SLAB), (MAT), (K_DIM), tid, 0, B); \
+          } else { \
+            if (tid == 0) { \
+              q4_res_wait(e); \
+              __atomic_store_n(&mb_out_done_s.v, mb_out_seq, __ATOMIC_RELEASE); \
+            } else { \
+              while (__atomic_load_n(&mb_out_done_s.v, __ATOMIC_ACQUIRE) < mb_out_seq) _mm_pause(); \
+            } \
+            q4_res_inv_b128(y_res_u8, tid); \
+            _mm_mfence(); \
+            q4_res_epilogue_b128_mb_raw(y_res_raw, 0, (MAT).rs, (MAT).sv, tid, sx_out, B, e->sc_out, Q4_H); \
+          } \
+        } else if (out_np_use == 2) { \
+          int _blk = 8 + (tid >> 1); \
+          int _half = tid & 1; \
+          int _m0 = _half ? (B >> 1) : 0; \
+          int _mc = _half ? (B - (B >> 1)) : (B >> 1); \
+          if (_mc > 0) { Q4_MB_OUT_CPU_BLK((SLAB), (MAT), (K_DIM), _blk, _m0, _mc); } \
+          if (tid == 0) q4_res_wait(e); \
+          _Pragma("omp barrier") \
+          if (tid < 8) { \
+            q4_res_inv_b128(y_res_u8, tid); \
+            _mm_mfence(); \
+            q4_res_epilogue_b128_mb_raw(y_res_raw, 0, (MAT).rs, (MAT).sv, tid, sx_out, B, e->sc_out, Q4_H); \
+          } \
+        } else { \
+          int _blk = 12 + (tid >> 2); \
+          int _q = tid & 3; \
+          int _m0 = (B * _q) / 4; \
+          int _mc = (B * (_q + 1)) / 4 - _m0; \
+          if (_mc > 0) { Q4_MB_OUT_CPU_BLK((SLAB), (MAT), (K_DIM), _blk, _m0, _mc); } \
+          if (tid == 0) q4_res_wait(e); \
+          _Pragma("omp barrier") \
+          if (tid < 12) { \
+            q4_res_inv_b128(y_res_u8, tid); \
+            _mm_mfence(); \
+            q4_res_epilogue_b128_mb_raw(y_res_raw, 0, (MAT).rs, (MAT).sv, tid, sx_out, B, e->sc_out, Q4_H); \
+          } \
+        } \
+      } else { \
+        _Pragma("omp for schedule(static)") \
+        for (int _bt = 0; _bt < B * ((K_DIM) / 64); ++_bt) { \
+          int _b = _bt >> 6, _io = _bt & 63; \
+          __m512 _vinv = _mm512_set1_ps(1.0f / sx_ol[_b]); \
+          const float* _src = x_out_rot + (size_t)_b * (K_DIM) + (size_t)e->kt_map_4096[_io] * 64; \
+          uint8_t* _dst = x_out_u8 + (size_t)_b * (K_DIM) + (size_t)_io * 64; \
+          for (int _j = 0; _j < 64; _j += 16) { \
+            __m512 _xf = _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(_mm512_load_ps(_src + _j), _vinv), vlo), vhi); \
+            _mm_storeu_si128((__m128i*)(_dst + _j), _mm_add_epi8(_mm512_cvtepi32_epi8(_mm512_cvtps_epi32(_xf)), v128)); \
+          } \
+        } \
+        if (tid < 16) { Q4_MB_OUT_CPU_BLK((SLAB), (MAT), (K_DIM), tid, 0, B); } \
+      } \
+    } while (0)
 
     #define Q4_MB_HC_BARRIER() do { \
       int _g = ++mb_hc_my_gen; \
@@ -20528,7 +20635,7 @@ static int q4_decode_batch_fused(
           }
         }
         }
-        // Phase 5+6: Wave 40C + 66B: 50/50 NPU||CPU out_proj on B=2..8 (2 passes NPU || 8 blks x B/2 tok same-CCD CPU!)
+        // Phase 5+6: Wave 70A Hybrid NPU||CPU GDN out_proj on B=2..8!
         if (tid == 0) tm2 = q4_now_s();
         {
           float sx_ol[Q4_MAX_SLOTS];
@@ -20537,21 +20644,7 @@ static int q4_decode_batch_fused(
             sx_ol[b] = (am > 1e-12f) ? (am / 127.0f) : 1.0f;
             if (tid == 0) sx_out[b] = sx_ol[b];
           }
-          #pragma omp for schedule(static)
-          for (int bt = 0; bt < B * (Q4_GDN_Z / 64); ++bt) {
-            int b = bt >> 6, io = bt & 63;
-            __m512 vinv = _mm512_set1_ps(1.0f / sx_ol[b]);
-            const float* src = x_out_rot + (size_t)b * Q4_GDN_Z + e->kt_map_4096[io] * 64;
-            uint8_t* dst = x_out_u8 + (size_t)b * Q4_GDN_Z + io * 64;
-            for (int j = 0; j < 64; j += 16) {
-              __m512 xf = _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(_mm512_load_ps(src + j), vinv), vlo), vhi);
-              _mm_storeu_si128((__m128i*)(dst + j), _mm_add_epi8(_mm512_cvtepi32_epi8(_mm512_cvtps_epi32(xf)), v128));
-            }
-          }
-          if (B == 2)      q4_vnni_unified_b128_m2(e, out_slab, L->out_proj.wsum, L->out_proj.rs, L->out_proj.sv, Q4_H, Q4_GDN_Z, tid, x_out_u8, sx_out, Q4_H, e->sc_out);
-          else if (B == 3) q4_vnni_unified_b128_m3(e, out_slab, L->out_proj.wsum, L->out_proj.rs, L->out_proj.sv, Q4_H, Q4_GDN_Z, tid, x_out_u8, sx_out, Q4_H, e->sc_out);
-          else if (B == 4) q4_vnni_unified_b128_m4(e, out_slab, L->out_proj.wsum, L->out_proj.rs, L->out_proj.sv, Q4_H, Q4_GDN_Z, tid, x_out_u8, sx_out, Q4_H, e->sc_out);
-          else             q4_l2_fused_b128(e, out_slab, Q4_H, Q4_GDN_Z, L->out_proj.wsum, L->out_proj.rs, L->out_proj.sv, tid, x_out_u8, sx_out, B, Q4_H, e->sc_out, w_loc, y_loc);
+          Q4_MB_OUT_PROJ(out_slab, L->out_proj, Q4_GDN_Z);
         }
         #pragma omp barrier
         if (tid == 0) {
@@ -20801,7 +20894,7 @@ static int q4_decode_batch_fused(
             }
           }
         }
-        // Phase 5+6: Wave 40C + 66B: 50/50 NPU||CPU QSA out_proj on B=2..8!
+        // Phase 5+6: Wave 70A Hybrid NPU||CPU QSA out_proj on B=2..8!
         if (tid == 0) tm2 = q4_now_s();
         {
           float sx_ol[Q4_MAX_SLOTS];
@@ -20811,21 +20904,7 @@ static int q4_decode_batch_fused(
             if (tid == 0) sx_out[b] = sx_ol[b];
           }
           const int qsa_k = Q4_QSA_NQ * Q4_QSA_D;
-          #pragma omp for schedule(static)
-          for (int bt = 0; bt < B * (qsa_k / 64); ++bt) {
-            int b = bt >> 6, io = bt & 63;
-            __m512 vinv = _mm512_set1_ps(1.0f / sx_ol[b]);
-            const float* src = x_out_rot + (size_t)b * qsa_k + e->kt_map_4096[io] * 64;
-            uint8_t* dst = x_out_u8 + (size_t)b * qsa_k + io * 64;
-            for (int j = 0; j < 64; j += 16) {
-              __m512 xf = _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(_mm512_load_ps(src + j), vinv), vlo), vhi);
-              _mm_storeu_si128((__m128i*)(dst + j), _mm_add_epi8(_mm512_cvtepi32_epi8(_mm512_cvtps_epi32(xf)), v128));
-            }
-          }
-          if (B == 2)      q4_vnni_unified_b128_m2(e, out_slab, L->out_proj.wsum, L->out_proj.rs, L->out_proj.sv, Q4_H, qsa_k, tid, x_out_u8, sx_out, Q4_H, e->sc_out);
-          else if (B == 3) q4_vnni_unified_b128_m3(e, out_slab, L->out_proj.wsum, L->out_proj.rs, L->out_proj.sv, Q4_H, qsa_k, tid, x_out_u8, sx_out, Q4_H, e->sc_out);
-          else if (B == 4) q4_vnni_unified_b128_m4(e, out_slab, L->out_proj.wsum, L->out_proj.rs, L->out_proj.sv, Q4_H, qsa_k, tid, x_out_u8, sx_out, Q4_H, e->sc_out);
-          else             q4_l2_fused_b128(e, out_slab, Q4_H, qsa_k, L->out_proj.wsum, L->out_proj.rs, L->out_proj.sv, tid, x_out_u8, sx_out, B, Q4_H, e->sc_out, w_loc, y_loc);
+          Q4_MB_OUT_PROJ(out_slab, L->out_proj, qsa_k);
         }
         #pragma omp barrier
         if (tid == 0) {
@@ -26277,6 +26356,11 @@ void q4_engine_set_moe_lo_opts(q4_engine_t* e, int opts, int sub_tgt) {
 void q4_engine_set_ple_macro_pipe(q4_engine_t* e, int enabled) {
   if (!e) return;
   e->ple_macro_pipe = enabled ? 1 : 0;
+}
+
+void q4_engine_set_res_b_out_np(q4_engine_t* e, int np) {
+  if (!e) return;
+  if (np >= -1 && np <= 3) e->res_b_out_np = np;
 }
 
 void q4_engine_get_stats(const q4_engine_t* e, uint64_t out_ple18[18], uint64_t out_eng4[4], double* out_ple_s) {
