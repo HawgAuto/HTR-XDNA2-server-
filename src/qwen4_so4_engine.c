@@ -7108,14 +7108,23 @@ static void q4_dense_linear(
     int np_npu = 0;
     if (mat->K == 2048 && mat->N == 12288) {
       if (e->res_spf_gdn_np < 0) np_npu = 0;
-      else np_npu = (e->res_spf_gdn_np > 0) ? e->res_spf_gdn_np
-                    : ((n_sl <= 2) ? 7 : ((n_sl <= 12) ? 4 : 2));
+      else if (e->res_spf_gdn_np > 0) np_npu = e->res_spf_gdn_np;
+      else if (e->dense_bpw == 5)
+        np_npu = (n_sl <= 1) ? 7 : ((n_sl == 2) ? 4 : ((n_sl <= 4) ? 3 : ((n_sl <= 6) ? 2 : ((n_sl <= 12) ? 1 : 0))));
+      else
+        np_npu = (n_sl <= 2) ? 7 : ((n_sl <= 12) ? 4 : 2);
     } else if (mat->K == 2048 && mat->N == 9216) {
       if (e->res_spf_qsa_np < 0) np_npu = 0;
-      else np_npu = (e->res_spf_qsa_np > 0) ? e->res_spf_qsa_np
-                    : ((n_sl <= 2) ? 5 : ((n_sl <= 4) ? 3 : 2));
+      else if (e->res_spf_qsa_np > 0) np_npu = e->res_spf_qsa_np;
+      else if (e->dense_bpw == 5)
+        np_npu = (n_sl <= 1) ? 5 : ((n_sl == 2) ? 3 : ((n_sl <= 6) ? 2 : ((n_sl <= 12) ? 1 : 0)));
+      else
+        np_npu = (n_sl <= 2) ? 5 : ((n_sl <= 4) ? 3 : 2);
     } else if (mat->K == 2048 && mat->N == 8192) {
-      np_npu = (n_sl <= 2) ? 5 : ((n_sl <= 4) ? 3 : 2);
+      if (e->dense_bpw == 5)
+        np_npu = (n_sl <= 1) ? 5 : ((n_sl == 2) ? 3 : ((n_sl <= 6) ? 2 : ((n_sl <= 12) ? 1 : 0)));
+      else
+        np_npu = (n_sl <= 2) ? 5 : ((n_sl <= 4) ? 3 : 2);
     } else if (mat->K == 4096 && mat->N == 2048) {
       np_npu = (e->res_spf_out_np > 0) ? e->res_spf_out_np : 0;
     } else if (mat->K == 2048 && mat->N == 2048) {
@@ -15088,8 +15097,7 @@ int q4_engine_enable_k5_dense(
   e->res_gdn_in_np = 6;
   e->res_qsa_in_np = 4;
   e->res_moe_w13_n = 1;
-  // Wave 68: K5bb MTP shortlist 40 NPU / 120 CPU passes -> exact 480/16 = 30 b128/core (-0.20..-0.76ms M1K3/M2K3/M4K1!)
-  if (e->mtp_lm_np == 0) e->mtp_lm_np = 40;
+  // Wave 71C: Keep mtp_lm_np=0 (auto) so K5bb uses 40 on B=1 (M1K3) & 44 on B>=4 (M4K1)!
   return 0;
 }
 
@@ -21034,11 +21042,12 @@ static int q4_decode_batch_fused(
               cpu13 += 7.8f + 0.65f * (float)ex_cnt[ei];
               cpu2  += 3.8f + 0.65f * (float)ex_cnt[ei];
             }
+            // Wave 71B: All routed experts are 3.0 BPW K3 (only sh_w13/sh_w2 is K5) -> 23.0/21.0 cuts -0.60..-0.91ms on K5bb B=4/M1K3/M4K1!
             float auto_w13_c = (e->dense_bpw == 5)
-                ? ((B >= 6) ? 28.0f : 34.0f)
+                ? 23.0f
                 : ((is_spec == 1) ? 26.0f : ((B >= 4) ? 24.0f : 20.0f));
             float auto_w2_c  = (e->dense_bpw == 5)
-                ? ((B >= 6) ? 26.0f : 30.0f)
+                ? 21.0f
                 : ((is_spec == 1) ? 22.0f : ((B >= 4) ? 22.0f : 19.0f));
             float w13_c = (e->res_b_w13_cost > 0.0f) ? e->res_b_w13_cost : auto_w13_c;
             float w2_c  = (e->res_b_w2_cost  > 0.0f) ? e->res_b_w2_cost  : auto_w2_c;
@@ -24280,7 +24289,7 @@ static void q4_mtp_step_m1_fused(
       int n_passes_npu = 0;
       if (use_res_lm) {
         if (use_short) {
-          int auto_np = (144 * n_passes_use + n_passes_all) / (2 * n_passes_all);
+          int auto_np = (e->dense_bpw == 5) ? 40 : ((144 * n_passes_use + n_passes_all) / (2 * n_passes_all));
           n_passes_npu = (e->mtp_lm_np > 0) ? e->mtp_lm_np : auto_np;
         } else {
           n_passes_npu = e->res_lm_np;
@@ -25230,7 +25239,7 @@ static void q4_mtp_step_batch_fused(
       if (use_res_lm) {
         if (use_short) {
           const int short_base = (B >= 4) ? 164 : 152;
-          int auto_np = (short_base * n_passes_use + n_passes_all) / (2 * n_passes_all);
+          int auto_np = (e->dense_bpw == 5) ? ((B >= 4) ? 44 : 40) : ((short_base * n_passes_use + n_passes_all) / (2 * n_passes_all));
           n_passes_npu = (e->mtp_lm_np > 0) ? e->mtp_lm_np : auto_np;
         } else {
           n_passes_npu = (e->res_b_lm_np > 0) ? e->res_b_lm_np : base_lm_np;
