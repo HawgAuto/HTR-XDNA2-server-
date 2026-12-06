@@ -64,8 +64,8 @@ Run fast local text, vision, video, speech (in/out), tool calling, and zero-toke
 ### 2. Clone, Install, and Build `libxdna_hal.so`
 
 ```bash
-git clone https://github.com/HawgAuto/HTR-NPU-Engine-.git
-cd HTR-NPU-Engine-
+git clone https://github.com/HawgAuto/HTR-xdna-server.git
+cd HTR-xdna-server
 
 python3 -m venv .venv
 source .venv/bin/activate
@@ -117,8 +117,16 @@ python3 openai_server.py \
 # Or instant 1 ms resident pool (~5.4 GiB RSS, keeps all 3 prefix caches hot):
 # python3 openai_server.py --model LFM3-Omni-2B --kv-dtype int8 --max-resident 3 --preload-all
 
-# Qwen4-35B-A3B Wave 74 (40L GDN+QSA 256xTop-8 MoE, SO4-K5bb-K3moe, Native MTP + NVMe PLE):
+# Qwen4-35B-A3B Wave 74 (default lightweight co-resident subagent, ~16–21 GiB RAM, zero GPU):
 MODEL_DIR="$PWD/models/Qwen4-35B-A3B-HTR-SO4" bash scripts/serve-qwen4-8102.sh
+
+# Optional: Ultra-lean sidecar (~15–17 GiB) alongside a 90+ GiB GPU model:
+# MAX_SEQ=16384 MAX_BATCH=2 PLE_CACHE_MB=1024 PREFIX_CACHE_MB=1024 \
+#   MODEL_DIR="$PWD/models/Qwen4-35B-A3B-HTR-SO4" bash scripts/serve-qwen4-8102.sh --default-thinking --reasoning-effort high
+
+# Optional: Heavy 128K long-context / Shared-RAG profile (~28–32 GiB):
+# MAX_SEQ=131072 MAX_BATCH=4 PLE_CACHE_MB=2048 PREFIX_CACHE_MB=8192 \
+#   MODEL_DIR="$PWD/models/Qwen4-35B-A3B-HTR-SO4" bash scripts/serve-qwen4-8102.sh --default-thinking --reasoning-effort high
 
 # Inkling-2-Mini Wave 6 (48L looped 128xTop-8 MoE, INT8 KV, batched multi-slot prefill):
 ROCR_VISIBLE_DEVICES="" HIP_VISIBLE_DEVICES="" CUDA_VISIBLE_DEVICES="" \
@@ -137,7 +145,25 @@ Check health:
 
 ```bash
 curl -s http://localhost:8098/health | jq .
+curl -s http://localhost:8102/health | jq .
 ```
+
+### 5. Qwen4-35B-A3B Serving Profiles & Memory Levers
+
+`Qwen4-35B-A3B-HTR-SO4` is built to sit as a **lightweight zero-GPU NPU subagent alongside a primary GPU model** on unified-memory AMD Strix Halo hosts. `scripts/serve-qwen4-8102.sh` ships with a compact default profile (`~16.25 GiB` loaded, `~19–21 GiB` warm, leaving **~100+ GiB** free for a GPU model on 128 GB Strix Halo), and scales smoothly with env vars:
+
+| Profile | Launch Env / Flags | Live Host RAM (`PSS`) | Best For |
+|---|---|---:|---|
+| **Ultra-Lean Subagent** | `MAX_SEQ=16384 MAX_BATCH=2 PLE_CACHE_MB=1024 PREFIX_CACHE_MB=1024` | **`~15–17 GiB`** | Co-serving alongside a heavy 90–100 GiB GPU model (e.g., Q8_0 / large MoE) |
+| **Balanced Default (`serve-qwen4-8102.sh`)** | `MAX_SEQ=8192 MAX_BATCH=8 PLE_CACHE_MB=2048 PREFIX_CACHE_MB=3072` | **`~16–21 GiB`** | Fast daily-driver subagent + concurrent tool/coding workers with 100+ GiB left for GPU |
+| **32K Agent / Multi-Slot** | `MAX_SEQ=32768 MAX_BATCH=8 PLE_CACHE_MB=2048 PREFIX_CACHE_MB=4096` | **`~20–24 GiB`** | Parallel multi-turn tool-use / coding agents (`B=8` continuous batching) |
+| **Heavy 128K Long-Context / RAG** | `MAX_SEQ=131072 MAX_BATCH=4 PLE_CACHE_MB=2048 PREFIX_CACHE_MB=8192` | **`~28–32 GiB`** | 100K+ document RAG & Shared-RAG burst coalescing (`4×128K` active slots) |
+
+- **`MAX_SEQ` (`--max-seq`) / `MAX_BATCH` (`--max-batch`):** Control per-slot context length and max concurrent slots (KV/GDN slot memory scales with both).
+- **`PREFIX_CACHE_MB` (`--prefix-cache-mb`):** Zero-copy multi-turn / Shared-RAG KV prefix cache RAM cap (`3072` MiB default; `1024` MiB for lean sidecar, `8192` MiB for 100K RAG).
+- **`PLE_CACHE_MB` (`--ple-cache-mb`):** Hot-row RAM LRU cache fronting the `40.96 GB` NVMe-streamed BF16 PLE table (`2048` MiB default; `512`–`1024` MiB keeps footprint tight).
+- **`--default-thinking --reasoning-effort high`:** Optional extra args for Qwen4 Thinking Mode (`<think>`) by default (`temperature=1.0`, `top_p=0.95`, `top_k=20`).
+- **`OMP_NUM_THREADS` / `GOMP_SPINCOUNT`:** Tune CPU helper threads (`16` default) and OpenMP spin-wait (`300000` default; lower to `0` or pair with `boost=0` for cooler, quieter co-serving alongside an active GPU model).
 
 ---
 
