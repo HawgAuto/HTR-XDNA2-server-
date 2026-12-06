@@ -2269,7 +2269,7 @@ static inline float q4_quant_f32_to_u8(const float* src, uint8_t* dst_u8, int K)
   return sx;
 }
 
-// Wave 35D-3: Contiguous 128 KiB 1-stream 4-block (64-row) HC down_i8 kernel for M=1 (exact int32 out, 16 tasks = 1.00/core!)
+// Wave 35D-3 + 69B: Contiguous 128 KiB 1-stream 4-block (64-row) HC down_i8 kernel for M=1 (8-acc unroll-2 + NTA 8K prefetch, bit-exact!)
 static inline void q4_i8_hc_down4_m1_c(
     const uint32_t* xc_u32,
     const int8_t* down_i8, const int32_t* down_ws,
@@ -2280,18 +2280,33 @@ static inline void q4_i8_hc_down4_m1_c(
   const int8_t* wp = down_i8 + ((size_t)nb4 * Q4_HC + (size_t)c) * (size_t)k4_per_c * 256;
   __m512i a0 = _mm512_setzero_si512(), a1 = _mm512_setzero_si512();
   __m512i a2 = _mm512_setzero_si512(), a3 = _mm512_setzero_si512();
-  for (int k4 = 0; k4 < k4_per_c; ++k4) {
+  __m512i b0 = _mm512_setzero_si512(), b1 = _mm512_setzero_si512();
+  __m512i b2 = _mm512_setzero_si512(), b3 = _mm512_setzero_si512();
+  for (int k4 = 0; k4 < k4_per_c; k4 += 2) {
     const int8_t* wk = wp + (size_t)k4 * 256;
-    _mm_prefetch((const char*)(wk + 2048), _MM_HINT_T0);
-    _mm_prefetch((const char*)(wk + 2112), _MM_HINT_T0);
-    _mm_prefetch((const char*)(wk + 2176), _MM_HINT_T0);
-    _mm_prefetch((const char*)(wk + 2240), _MM_HINT_T0);
-    __m512i xv = _mm512_set1_epi32((int)xc_u32[k4]);
-    a0 = _mm512_dpbusd_epi32(a0, xv, _mm512_load_si512((const void*)(wk +   0)));
-    a1 = _mm512_dpbusd_epi32(a1, xv, _mm512_load_si512((const void*)(wk +  64)));
-    a2 = _mm512_dpbusd_epi32(a2, xv, _mm512_load_si512((const void*)(wk + 128)));
-    a3 = _mm512_dpbusd_epi32(a3, xv, _mm512_load_si512((const void*)(wk + 192)));
+    _mm_prefetch((const char*)(wk + 8192), _MM_HINT_NTA);
+    _mm_prefetch((const char*)(wk + 8256), _MM_HINT_NTA);
+    _mm_prefetch((const char*)(wk + 8320), _MM_HINT_NTA);
+    _mm_prefetch((const char*)(wk + 8384), _MM_HINT_NTA);
+    _mm_prefetch((const char*)(wk + 8448), _MM_HINT_NTA);
+    _mm_prefetch((const char*)(wk + 8512), _MM_HINT_NTA);
+    _mm_prefetch((const char*)(wk + 8576), _MM_HINT_NTA);
+    _mm_prefetch((const char*)(wk + 8640), _MM_HINT_NTA);
+    __m512i xv0 = _mm512_set1_epi32((int)xc_u32[k4]);
+    __m512i xv1 = _mm512_set1_epi32((int)xc_u32[k4 + 1]);
+    a0 = _mm512_dpbusd_epi32(a0, xv0, _mm512_load_si512((const void*)(wk +   0)));
+    a1 = _mm512_dpbusd_epi32(a1, xv0, _mm512_load_si512((const void*)(wk +  64)));
+    a2 = _mm512_dpbusd_epi32(a2, xv0, _mm512_load_si512((const void*)(wk + 128)));
+    a3 = _mm512_dpbusd_epi32(a3, xv0, _mm512_load_si512((const void*)(wk + 192)));
+    b0 = _mm512_dpbusd_epi32(b0, xv1, _mm512_load_si512((const void*)(wk + 256)));
+    b1 = _mm512_dpbusd_epi32(b1, xv1, _mm512_load_si512((const void*)(wk + 320)));
+    b2 = _mm512_dpbusd_epi32(b2, xv1, _mm512_load_si512((const void*)(wk + 384)));
+    b3 = _mm512_dpbusd_epi32(b3, xv1, _mm512_load_si512((const void*)(wk + 448)));
   }
+  a0 = _mm512_add_epi32(a0, b0);
+  a1 = _mm512_add_epi32(a1, b1);
+  a2 = _mm512_add_epi32(a2, b2);
+  a3 = _mm512_add_epi32(a3, b3);
   const int32_t* ws = down_ws + c * Q4_HC_LR + n0;
   _mm512_store_si512(out64 +  0, _mm512_sub_epi32(a0, _mm512_slli_epi32(_mm512_loadu_si512((const void*)(ws +  0)), 7)));
   _mm512_store_si512(out64 + 16, _mm512_sub_epi32(a1, _mm512_slli_epi32(_mm512_loadu_si512((const void*)(ws + 16)), 7)));
@@ -2331,8 +2346,8 @@ static inline void q4_i8_hc_down4_mc_c(
         __m512i a10=_mm512_setzero_si512(), a11=_mm512_setzero_si512(), a12=_mm512_setzero_si512(), a13=_mm512_setzero_si512();
         for (int k4 = 0; k4 < 512; ++k4) {
           const int8_t* wk = wp + (size_t)k4 * 256;
-          _mm_prefetch((const char*)(wk + 2048), _MM_HINT_T0); _mm_prefetch((const char*)(wk + 2112), _MM_HINT_T0);
-          _mm_prefetch((const char*)(wk + 2176), _MM_HINT_T0); _mm_prefetch((const char*)(wk + 2240), _MM_HINT_T0);
+          _mm_prefetch((const char*)(wk + 8192), _MM_HINT_NTA); _mm_prefetch((const char*)(wk + 8256), _MM_HINT_NTA);
+          _mm_prefetch((const char*)(wk + 8320), _MM_HINT_NTA); _mm_prefetch((const char*)(wk + 8384), _MM_HINT_NTA);
           __m512i w0 = _mm512_load_si512((const void*)(wk +   0)), w1 = _mm512_load_si512((const void*)(wk +  64));
           __m512i w2 = _mm512_load_si512((const void*)(wk + 128)), w3 = _mm512_load_si512((const void*)(wk + 192));
           __m512i xv0 = _mm512_set1_epi32((int)x0[k4]), xv1 = _mm512_set1_epi32((int)x1[k4]);
@@ -2354,8 +2369,8 @@ static inline void q4_i8_hc_down4_mc_c(
         __m512i a20=_mm512_setzero_si512(), a21=_mm512_setzero_si512(), a22=_mm512_setzero_si512(), a23=_mm512_setzero_si512();
         for (int k4 = 0; k4 < 512; ++k4) {
           const int8_t* wk = wp + (size_t)k4 * 256;
-          _mm_prefetch((const char*)(wk + 2048), _MM_HINT_T0); _mm_prefetch((const char*)(wk + 2112), _MM_HINT_T0);
-          _mm_prefetch((const char*)(wk + 2176), _MM_HINT_T0); _mm_prefetch((const char*)(wk + 2240), _MM_HINT_T0);
+          _mm_prefetch((const char*)(wk + 8192), _MM_HINT_NTA); _mm_prefetch((const char*)(wk + 8256), _MM_HINT_NTA);
+          _mm_prefetch((const char*)(wk + 8320), _MM_HINT_NTA); _mm_prefetch((const char*)(wk + 8384), _MM_HINT_NTA);
           __m512i w0 = _mm512_load_si512((const void*)(wk +   0)), w1 = _mm512_load_si512((const void*)(wk +  64));
           __m512i w2 = _mm512_load_si512((const void*)(wk + 128)), w3 = _mm512_load_si512((const void*)(wk + 192));
           __m512i xv0 = _mm512_set1_epi32((int)x0[k4]), xv1 = _mm512_set1_epi32((int)x1[k4]), xv2 = _mm512_set1_epi32((int)x2[k4]);
@@ -2377,8 +2392,8 @@ static inline void q4_i8_hc_down4_mc_c(
         __m512i a00=_mm512_setzero_si512(), a01=_mm512_setzero_si512(), a02=_mm512_setzero_si512(), a03=_mm512_setzero_si512();
         for (int k4 = 0; k4 < 512; ++k4) {
           const int8_t* wk = wp + (size_t)k4 * 256;
-          _mm_prefetch((const char*)(wk + 2048), _MM_HINT_T0); _mm_prefetch((const char*)(wk + 2112), _MM_HINT_T0);
-          _mm_prefetch((const char*)(wk + 2176), _MM_HINT_T0); _mm_prefetch((const char*)(wk + 2240), _MM_HINT_T0);
+          _mm_prefetch((const char*)(wk + 8192), _MM_HINT_NTA); _mm_prefetch((const char*)(wk + 8256), _MM_HINT_NTA);
+          _mm_prefetch((const char*)(wk + 8320), _MM_HINT_NTA); _mm_prefetch((const char*)(wk + 8384), _MM_HINT_NTA);
           __m512i xv0 = _mm512_set1_epi32((int)x0[k4]);
           a00 = _mm512_dpbusd_epi32(a00, xv0, _mm512_load_si512((const void*)(wk +   0)));
           a01 = _mm512_dpbusd_epi32(a01, xv0, _mm512_load_si512((const void*)(wk +  64)));
@@ -2433,7 +2448,7 @@ static inline float q4_hc_down_reduce_silu_u8(
   return sx;
 }
 
-// Wave 35D-3: Contiguous 1-stream k4-interleaved HC up_i8 + sigmoid + Hn mix (ZERO 4K L1D aliasing!)
+// Wave 35D-3 + 69B: Contiguous 1-stream k4-interleaved HC up_i8 + sigmoid + Hn mix (8-acc unroll-2 + NTA 8K prefetch!)
 static inline __m512 q4_i8_hc_up4_mix_m1_blk(
     const uint32_t* d_u32, float sxd,
     const int8_t* up_i8, const float* up_sc, const int32_t* up_ws,
@@ -2444,18 +2459,33 @@ static inline __m512 q4_i8_hc_up4_mix_m1_blk(
   const int8_t* wp = up_i8 + (size_t)nb * (size_t)k4_cnt * 256;
   __m512i a0 = _mm512_setzero_si512(), a1 = _mm512_setzero_si512();
   __m512i a2 = _mm512_setzero_si512(), a3 = _mm512_setzero_si512();
-  for (int k4 = 0; k4 < k4_cnt; ++k4) {
+  __m512i b0v = _mm512_setzero_si512(), b1v = _mm512_setzero_si512();
+  __m512i b2v = _mm512_setzero_si512(), b3v = _mm512_setzero_si512();
+  for (int k4 = 0; k4 < k4_cnt; k4 += 2) {
     const int8_t* wk = wp + (size_t)k4 * 256;
-    _mm_prefetch((const char*)(wk + 2048), _MM_HINT_T0);
-    _mm_prefetch((const char*)(wk + 2112), _MM_HINT_T0);
-    _mm_prefetch((const char*)(wk + 2176), _MM_HINT_T0);
-    _mm_prefetch((const char*)(wk + 2240), _MM_HINT_T0);
-    __m512i xv = _mm512_set1_epi32((int)d_u32[k4]);
-    a0 = _mm512_dpbusd_epi32(a0, xv, _mm512_load_si512((const void*)(wk +   0)));
-    a1 = _mm512_dpbusd_epi32(a1, xv, _mm512_load_si512((const void*)(wk +  64)));
-    a2 = _mm512_dpbusd_epi32(a2, xv, _mm512_load_si512((const void*)(wk + 128)));
-    a3 = _mm512_dpbusd_epi32(a3, xv, _mm512_load_si512((const void*)(wk + 192)));
+    _mm_prefetch((const char*)(wk + 8192), _MM_HINT_NTA);
+    _mm_prefetch((const char*)(wk + 8256), _MM_HINT_NTA);
+    _mm_prefetch((const char*)(wk + 8320), _MM_HINT_NTA);
+    _mm_prefetch((const char*)(wk + 8384), _MM_HINT_NTA);
+    _mm_prefetch((const char*)(wk + 8448), _MM_HINT_NTA);
+    _mm_prefetch((const char*)(wk + 8512), _MM_HINT_NTA);
+    _mm_prefetch((const char*)(wk + 8576), _MM_HINT_NTA);
+    _mm_prefetch((const char*)(wk + 8640), _MM_HINT_NTA);
+    __m512i xv0 = _mm512_set1_epi32((int)d_u32[k4]);
+    __m512i xv1 = _mm512_set1_epi32((int)d_u32[k4 + 1]);
+    a0 = _mm512_dpbusd_epi32(a0, xv0, _mm512_load_si512((const void*)(wk +   0)));
+    a1 = _mm512_dpbusd_epi32(a1, xv0, _mm512_load_si512((const void*)(wk +  64)));
+    a2 = _mm512_dpbusd_epi32(a2, xv0, _mm512_load_si512((const void*)(wk + 128)));
+    a3 = _mm512_dpbusd_epi32(a3, xv0, _mm512_load_si512((const void*)(wk + 192)));
+    b0v = _mm512_dpbusd_epi32(b0v, xv1, _mm512_load_si512((const void*)(wk + 256)));
+    b1v = _mm512_dpbusd_epi32(b1v, xv1, _mm512_load_si512((const void*)(wk + 320)));
+    b2v = _mm512_dpbusd_epi32(b2v, xv1, _mm512_load_si512((const void*)(wk + 384)));
+    b3v = _mm512_dpbusd_epi32(b3v, xv1, _mm512_load_si512((const void*)(wk + 448)));
   }
+  a0 = _mm512_add_epi32(a0, b0v);
+  a1 = _mm512_add_epi32(a1, b1v);
+  a2 = _mm512_add_epi32(a2, b2v);
+  a3 = _mm512_add_epi32(a3, b3v);
   const __m512 vsx = _mm512_set1_ps(sxd);
   const int i0 = nb * 16;
   __m512 g0 = q4_fast_sigmoid_avx512(_mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(a0, _mm512_slli_epi32(_mm512_loadu_si512((const void*)(up_ws + (b0+0)*16)), 7))), _mm512_mul_ps(_mm512_loadu_ps(up_sc + (b0+0)*16), vsx)));
@@ -2842,6 +2872,8 @@ typedef struct q4_engine {
   int pf_ref_m;              // Wave 40B: reference chunk M for consistent M-adaptive pf_splits across a layer
   int pf_predeq_min_m;       // Wave 35D-1: min tail chunk M reusing already-predeq w_pf_buf/w_pf_buf_b (default 64)
   int pf_fuse_gdn;           // Wave 35D-1: bitmask (1=fused unpack+conv1d, 2=fused GDN_s out_proj.su+FWHT+hamax; default 3)
+  int ple_key_predeq;        // Wave 69A: 1 when ple_key_proj is already dequanted into w_pf_buf behind Layer 0 out_proj
+  int ple_macro_pipe;        // Wave 69A: async pipelined macro PLE + 1x key/val dequant reuse + L1.in_proj overlap (default 1)
   int moe_lo_opts;           // Wave 35D-2: bit0=anti-alias strides (x13/x2/gu/yo), bit1=direct-FMA W2 scatter (default 3)
   int moe_lo_sub_tgt;        // Wave 35D-2: override hot-expert sub-chunk target (0=auto)
   int vnni_kt_chunk;         // Wave 39A: L1D K-tile chunk size for q4_l2_fused_b128 (0=auto 8, tunable 4..32)
@@ -7511,7 +7543,11 @@ static inline void q4_hc_up_mix_blk_ex(
     for (int t = 0; t < 4; ++t) {
       if (pf_this) {
         const char* pfn = (const char*)(w_next + (size_t)t * 4096);
-        for (int off = 0; off < 4096; off += 64) _mm_prefetch(pfn + off, _MM_HINT_T0);
+        if (cnt <= 8) {
+          for (int off = 0; off < 4096; off += 64) _mm_prefetch(pfn + off, _MM_HINT_NTA);
+        } else {
+          for (int off = 0; off < 4096; off += 64) _mm_prefetch(pfn + off, _MM_HINT_T0);
+        }
       }
       int mi = m0 + t;
       __m512 vsx = _mm512_set1_ps(sx_d[mi]);
@@ -9032,7 +9068,16 @@ static inline void q4_pick_pf_out_split(
 
 static inline void q4_predeq_next_in_proj(q4_engine_t* e, const q4_layer_t* L, const uint8_t* dense_src) {
   int l_idx = (int)(L - e->layers);
-  if (l_idx >= 0 && l_idx + 1 < Q4_N_LAYERS && !((l_idx + 1) == Q4_PLE_LAYER && e->ple_ssd)) {
+  if (l_idx >= 0 && l_idx + 1 < Q4_N_LAYERS) {
+    if ((l_idx + 1) == Q4_PLE_LAYER && e->ple_ssd) {
+      // Wave 69A: Pre-dequant ple_key_proj (16 MiB) into free w_pf_buf behind Layer 0 out_proj NPU!
+      if (e->ple_macro_pipe && !e->use_so4_pf && e->ple_key_proj.pf_exec) {
+        q4_dequant_slab_k128(e, dense_src + e->ple_key_proj.w_off, Q4_HC_H, Q4_PLE_DIM,
+                             (int8_t*)xdna_buf_ptr(e->w_pf_buf));
+        e->ple_key_predeq = 1;
+      }
+      return;
+    }
     const q4_layer_t* NL = &e->layers[l_idx + 1];
     if (NL->in_proj.pf_exec) {
       int n_sub = NL->in_proj.N;
@@ -9042,6 +9087,182 @@ static inline void q4_predeq_next_in_proj(q4_engine_t* e, const q4_layer_t* L, c
                                (int8_t*)xdna_buf_ptr(e->w_pf_buf));
       e->in_proj_predeq = 1;
     }
+  }
+}
+
+// Wave 69A+69A-2: Async Pipelined PLE + 1x Key/Value Dequant Reuse + Overlapped RMSNorm/Dot Behind Val NPU + L1D-Resident 256-Float Strip Conv1D + L1.in_proj Overlap!
+static void q4_run_ple_macro(
+    q4_engine_t* e, q4_slot_t* sl, const int64_t* toks, int M, float* H, int pre_gathered_c0
+) {
+  const float inv_sqrt_h = 1.0f / sqrtf((float)Q4_H);
+  float* st = sl->ple_conv_state;
+  const float* w0 = e->ple_conv1d + 0 * Q4_HC_H;
+  const float* w1 = e->ple_conv1d + 1 * Q4_HC_H;
+  const float* w2 = e->ple_conv1d + 2 * Q4_HC_H;
+  const float* w3 = e->ple_conv1d + 3 * Q4_HC_H;
+  const uint8_t* dense_src = e->dense_cpu ? e->dense_cpu : (const uint8_t*)xdna_buf_ptr(e->bo_dense);
+  const int can_reuse_pf = (!e->use_so4_pf && e->ple_key_proj.pf_exec != NULL && e->ple_value_proj.pf_exec != NULL);
+  int key_deq_ready = e->ple_key_predeq;
+  e->ple_key_predeq = 0;
+  int val_deq_ready = 0;
+  int async_in_flight = pre_gathered_c0;
+  float sx_k[512], sx_v[512];
+  float ple_g[512][Q4_HC] __attribute__((aligned(64)));
+
+  for (int c0 = 0; c0 < M; c0 += Q4_MAX_CHUNK) {
+    int mc = M - c0; if (mc > Q4_MAX_CHUNK) mc = Q4_MAX_CHUNK;
+    double tg0 = q4_now_s();
+    if (async_in_flight) {
+      q4_ple_async_wait(e);
+      async_in_flight = 0;
+    } else {
+      int rc = qwen4_ple_lookup_tokens_bf16(
+          e->ple_ssd, toks + c0, mc, sl->ple_prev2, Q4_EOS_ID,
+          e->ple_mults, e->ple_sizes, e->ple_offsets, e->sc_ple_bf16);
+      if (rc != 0) { fprintf(stderr, "FATAL: qwen4_ple_lookup_tokens_bf16 rc=%d\n", rc); abort(); }
+      if (mc >= 2) { sl->ple_prev2[0] = toks[c0 + mc - 2]; sl->ple_prev2[1] = toks[c0 + mc - 1]; }
+      else if (mc == 1) { sl->ple_prev2[0] = sl->ple_prev2[1]; sl->ple_prev2[1] = toks[c0]; }
+    }
+    #pragma omp parallel for schedule(static) if(mc >= 32)
+    for (int m = 0; m < mc; ++m)
+      bf16_to_f32_vec(e->sc_ple_bf16 + (size_t)m * Q4_PLE_DIM, e->sc_ple_emb + (size_t)m * Q4_PLE_DIM, Q4_PLE_DIM);
+    e->ple_time_s += q4_now_s() - tg0;
+
+    int nc0 = c0 + mc;
+    if (nc0 < M && e->ple_thr_alive) {
+      int nmc = M - nc0; if (nmc > Q4_MAX_CHUNK) nmc = Q4_MAX_CHUNK;
+      qwen4_ple_compute_ngram_ids(toks + nc0, nmc, sl->ple_prev2, Q4_EOS_ID,
+                                  e->ple_mults, e->ple_sizes, e->ple_offsets, e->ple_async_ids);
+      if (nmc >= 2) { sl->ple_prev2[0] = toks[nc0 + nmc - 2]; sl->ple_prev2[1] = toks[nc0 + nmc - 1]; }
+      else if (nmc == 1) { sl->ple_prev2[0] = sl->ple_prev2[1]; sl->ple_prev2[1] = toks[nc0]; }
+      q4_ple_async_start(e, (int64_t)nmc * 16, e->sc_ple_bf16);
+      async_in_flight = 1;
+    }
+
+    float* Hc = H + (size_t)c0 * Q4_HC_H;
+    int g_ready = 0;
+    if (can_reuse_pf && mc >= e->npu_pf_min_m) {
+      if (!key_deq_ready) {
+        e->in_proj_predeq = 0;
+        q4_dequant_slab_k128(e, dense_src + e->ple_key_proj.w_off, Q4_HC_H, Q4_PLE_DIM,
+                             (int8_t*)xdna_buf_ptr(e->w_pf_buf));
+        key_deq_ready = 1;
+      }
+      uint64_t sig_k = q4_so4_pf_submit_predeq_async(
+          e, e->w_pf_buf, e->ple_key_proj.pf_exec, e->ple_key_proj.su,
+          Q4_HC_H, Q4_PLE_DIM, e->sc_ple_emb, mc, sx_k);
+      if (!val_deq_ready) {
+        q4_dequant_slab_k128(e, dense_src + e->ple_value_proj.w_off, Q4_H, Q4_PLE_DIM,
+                             (int8_t*)xdna_buf_ptr(e->w_pf_buf_b));
+        val_deq_ready = 1;
+      }
+      q4_so4_pf_wait_unpack(e, sig_k, e->ple_key_proj.rs, e->ple_key_proj.sv, sx_k, mc, Q4_HC_H, Q4_HC_H, e->sc_ple_k);
+
+      uint64_t sig_v = q4_so4_pf_submit_predeq_async(
+          e, e->w_pf_buf_b, e->ple_value_proj.pf_exec, e->ple_value_proj.su,
+          Q4_H, Q4_PLE_DIM, e->sc_ple_emb, mc, sx_v);
+      // Wave 69A-2: Overlap key/query RMSNorm + dot + gate behind ple_value_proj NPU across all 16 cores!
+      #pragma omp parallel for schedule(static) if(mc >= 2)
+      for (int m_c = 0; m_c < mc * Q4_HC; ++m_c) {
+        int m = m_c >> 2, c = m_c & 3;
+        float* hm_c = Hc + (size_t)m * Q4_HC_H + c * Q4_H;
+        float* km_c = e->sc_ple_k + (size_t)m * Q4_HC_H + c * Q4_H;
+        float kn[Q4_H] __attribute__((aligned(64)));
+        float qn[Q4_H] __attribute__((aligned(64)));
+        q4_gemma_rmsnorm(km_c, e->ple_norm_key + c * Q4_H, kn, Q4_H, Q4_RMS_EPS);
+        q4_gemma_rmsnorm(hm_c, e->ple_norm_query + c * Q4_H, qn, Q4_H, Q4_RMS_EPS);
+        float d = vec_dot_f32(kn, qn, Q4_H) * inv_sqrt_h;
+        float s = copysignf(sqrtf(fmaxf(fabsf(d), 1.0e-6f)), d);
+        ple_g[m][c] = 1.0f / (1.0f + expf(-s));
+      }
+      g_ready = 1;
+      if (nc0 >= M) {
+        const q4_layer_t* L1 = &e->layers[Q4_PLE_LAYER];
+        if (L1->in_proj.pf_exec != NULL) {
+          int n1_sub = L1->in_proj.N;
+          void* pf1 = NULL;
+          q4_pick_pf_in_split(e, L1, &n1_sub, &pf1);
+          q4_dequant_slab_k128_sub(e, dense_src + L1->in_proj.w_off, L1->in_proj.N, n1_sub, L1->in_proj.K,
+                                   (int8_t*)xdna_buf_ptr(e->w_pf_buf));
+          e->in_proj_predeq = 1;
+        }
+      }
+      q4_so4_pf_wait_unpack(e, sig_v, e->ple_value_proj.rs, e->ple_value_proj.sv, sx_v, mc, Q4_H, Q4_H, e->sc_ple_v);
+    } else {
+      e->in_proj_predeq = 0;
+      key_deq_ready = 0;
+      val_deq_ready = 0;
+      q4_dense_linear(e, &e->ple_key_proj, e->sc_ple_emb, mc, e->sc_ple_k, Q4_HC_H);
+      q4_dense_linear(e, &e->ple_value_proj, e->sc_ple_emb, mc, e->sc_ple_v, Q4_H);
+    }
+
+    #pragma omp parallel if(mc >= 2)
+    {
+      #pragma omp for schedule(static)
+      for (int m_c = 0; m_c < mc * Q4_HC; ++m_c) {
+        int m = m_c >> 2, c = m_c & 3;
+        float* km_c  = e->sc_ple_k + (size_t)m * Q4_HC_H + c * Q4_H;
+        const float* vm = e->sc_ple_v + (size_t)m * Q4_H;
+        float* gvc   = e->sc_ple_gv + (size_t)m * Q4_HC_H + c * Q4_H;
+        float g;
+        if (g_ready) {
+          g = ple_g[m][c];
+        } else {
+          float* hm_c = Hc + (size_t)m * Q4_HC_H + c * Q4_H;
+          float kn[Q4_H] __attribute__((aligned(64)));
+          float qn[Q4_H] __attribute__((aligned(64)));
+          q4_gemma_rmsnorm(km_c, e->ple_norm_key + c * Q4_H, kn, Q4_H, Q4_RMS_EPS);
+          q4_gemma_rmsnorm(hm_c, e->ple_norm_query + c * Q4_H, qn, Q4_H, Q4_RMS_EPS);
+          float d = vec_dot_f32(kn, qn, Q4_H) * inv_sqrt_h;
+          float s = copysignf(sqrtf(fmaxf(fabsf(d), 1.0e-6f)), d);
+          g = 1.0f / (1.0f + expf(-s));
+        }
+        __m512 vg = _mm512_set1_ps(g);
+        for (int i = 0; i < Q4_H; i += 16)
+          _mm512_storeu_ps(gvc + i, _mm512_mul_ps(vg, _mm512_loadu_ps(vm + i)));
+        q4_gemma_rmsnorm(gvc, e->ple_norm_conv + c * Q4_H, km_c, Q4_H, Q4_RMS_EPS);
+      }
+
+      // Wave 69A-2: L1D-resident 256-float (1 KiB) m-outer strip conv1d (eliminates 32 KiB L1D set-0 thrashing + 16x fewer DTLB misses!)
+      #pragma omp for schedule(static)
+      for (int ch0 = 0; ch0 < Q4_HC_H; ch0 += 256) {
+        float s_loc[Q4_PLE_STATE_LEN][256] __attribute__((aligned(64)));
+        float wl0[256] __attribute__((aligned(64)));
+        float wl1[256] __attribute__((aligned(64)));
+        float wl2[256] __attribute__((aligned(64)));
+        float wl3[256] __attribute__((aligned(64)));
+        for (int p = 0; p < Q4_PLE_STATE_LEN; ++p)
+          memcpy(s_loc[p], st + (size_t)p * Q4_HC_H + ch0, 256 * sizeof(float));
+        memcpy(wl0, w0 + ch0, 256 * sizeof(float));
+        memcpy(wl1, w1 + ch0, 256 * sizeof(float));
+        memcpy(wl2, w2 + ch0, 256 * sizeof(float));
+        memcpy(wl3, w3 + ch0, 256 * sizeof(float));
+        int pos = sl->ple_conv_pos;
+        for (int m = 0; m < mc; ++m) {
+          int p3 = pos + 3; if (p3 >= Q4_PLE_STATE_LEN) p3 -= Q4_PLE_STATE_LEN;
+          int p6 = pos + 6; if (p6 >= Q4_PLE_STATE_LEN) p6 -= Q4_PLE_STATE_LEN;
+          float* s0 = s_loc[pos];
+          const float* s3 = s_loc[p3];
+          const float* s6 = s_loc[p6];
+          const float* nk  = e->sc_ple_k + (size_t)m * Q4_HC_H + ch0;
+          const float* gvm = e->sc_ple_gv + (size_t)m * Q4_HC_H + ch0;
+          float* hm        = Hc + (size_t)m * Q4_HC_H + ch0;
+          for (int i = 0; i < 256; i += 16) {
+            __m512 nrm = _mm512_loadu_ps(nk + i);
+            __m512 y = _mm512_fmadd_ps(_mm512_load_ps(wl3 + i), nrm,
+                         _mm512_fmadd_ps(_mm512_load_ps(wl2 + i), _mm512_load_ps(s6 + i),
+                           _mm512_fmadd_ps(_mm512_load_ps(wl1 + i), _mm512_load_ps(s3 + i),
+                             _mm512_mul_ps(_mm512_load_ps(wl0 + i), _mm512_load_ps(s0 + i)))));
+            _mm512_storeu_ps(hm + i, _mm512_add_ps(_mm512_loadu_ps(hm + i), _mm512_add_ps(_mm512_loadu_ps(gvm + i), q4_fast_silu_avx512(y))));
+            _mm512_store_ps(s0 + i, nrm);
+          }
+          pos = (pos + 1 == Q4_PLE_STATE_LEN) ? 0 : (pos + 1);
+        }
+        for (int p = 0; p < Q4_PLE_STATE_LEN; ++p)
+          memcpy(st + (size_t)p * Q4_HC_H + ch0, s_loc[p], 256 * sizeof(float));
+      }
+    }
+    sl->ple_conv_pos = (sl->ple_conv_pos + mc) % Q4_PLE_STATE_LEN;
   }
 }
 
@@ -14617,6 +14838,8 @@ q4_engine_t* q4_engine_create(
   e->pf_ref_m              = 512;
   e->pf_predeq_min_m       = 64;   // Wave 35D-1: reuse already-predeq w_pf_buf/w_pf_buf_b on Layer-Outer tail chunks >= 64
   e->pf_fuse_gdn           = 3;    // Wave 35D-1: bit0=fused unpack+conv1d, bit1=fused GDN_s out_proj.su+FWHT+hamax
+  e->ple_key_predeq        = 0;
+  e->ple_macro_pipe        = 1;    // Wave 69A: async pipelined macro PLE + 1x key/val dequant reuse + L1.in_proj overlap
   e->moe_lo_opts           = 3;    // Wave 35D-2: bit0=anti-alias strides, bit1=direct-FMA W2 (beat bit2 on PF512 paired A/B)
   e->moe_lo_sub_tgt        = 256;  // Wave 35D-2b: silicon-optimal L2-fit sub_tgt=256 (-26..-36 ms on PF1683/PF2048!)
 
@@ -15881,7 +16104,10 @@ static int q4_forward_m1_fused(
   uint32_t w13_g0 = 0;
   struct { int x_ready; int blk_next; int blk_done; int pad[13]; } w13_q[8] __attribute__((aligned(64)));
   struct { int seq; int pad[15]; } hc_c_ready[Q4_HC] __attribute__((aligned(64)));
+  struct { int v; int pad[15]; } hc_bar_cnt __attribute__((aligned(64)));
+  struct { int v; int pad[15]; } hc_bar_gen __attribute__((aligned(64)));
   memset(hc_c_ready, 0, sizeof(hc_c_ready));
+  hc_bar_cnt.v = 0; hc_bar_gen.v = 0;
   int sh_drain_done = 0, ex0_drain_done = 0, sh2_rung = 0, npu_w13_claimed = 0;
   struct { int v; int pad[15]; } npu_w13_done_s __attribute__((aligned(64)));
   struct { int v; int pad[15]; } sh2_done_s __attribute__((aligned(64)));
@@ -15937,6 +16163,7 @@ static int q4_forward_m1_fused(
   #pragma omp parallel num_threads(16)
   {
     const int tid = omp_get_thread_num();
+    const int nthr = omp_get_num_threads();
     const __m512 vq   = _mm512_set1_ps(0.25f);
     const __m512 vone = _mm512_set1_ps(1.0f);
     const __m512 absm  = _mm512_castsi512_ps(_mm512_set1_epi32(0x7FFFFFFF));
@@ -15944,7 +16171,17 @@ static int q4_forward_m1_fused(
     const __m512 vlo   = _mm512_set1_ps(-127.0f), vhi = _mm512_set1_ps(127.0f);
     const __m128i v128 = _mm_set1_epi8((char)128);
     double tm0 = 0.0, tm1 = 0.0, tm2 = 0.0;
-    int hc_seq = 0, gdn_seq = 0, gdn_ab_tgt = 0, qsa_seq = 0, out_seq = 0;
+    int hc_seq = 0, hc_my_gen = 0, gdn_seq = 0, gdn_ab_tgt = 0, qsa_seq = 0, out_seq = 0;
+
+    #define Q4_M1_HC_BARRIER() do { \
+      int _g = ++hc_my_gen; \
+      if (__atomic_add_fetch(&hc_bar_cnt.v, 1, __ATOMIC_ACQ_REL) == nthr) { \
+        hc_bar_cnt.v = 0; \
+        __atomic_store_n(&hc_bar_gen.v, _g, __ATOMIC_RELEASE); \
+      } else { \
+        while (__atomic_load_n(&hc_bar_gen.v, __ATOMIC_ACQUIRE) < _g) _mm_pause(); \
+      } \
+    } while (0)
 
     // Helper macro: HC mix-only (no combine) into sc_Hn, sc_in, x_in_bf16 + register-fused NEXT_SU*FWHT-128!
     #define Q4_M1_HC_MIX_ONLY(HC_PTR, NEXT_SU) do { \
@@ -15960,13 +16197,15 @@ static int q4_forward_m1_fused(
         int _nb4 = tid >> 2, _c = tid & 3; \
         if (tid >= Q4_HC) { \
           const int8_t* _wp = _hc->down_i8 + ((size_t)_nb4 * Q4_HC + (size_t)_c) * (size_t)(Q4_H / 4) * 256; \
-          for (int _pf = 0; _pf < 2048; _pf += 64) _mm_prefetch((const char*)(_wp + _pf), _MM_HINT_T0); \
+          for (int _pf = 0; _pf < 16384; _pf += 64) _mm_prefetch((const char*)(_wp + _pf), _MM_HINT_NTA); \
           while (__atomic_load_n(&hc_c_ready[_c].seq, __ATOMIC_ACQUIRE) < hc_seq) _mm_pause(); \
         } \
         const uint32_t* _xu32 = (const uint32_t*)e->sc_hc_xu8; \
         q4_i8_hc_down4_m1_c(_xu32 + (size_t)_c * (Q4_H / 4), _hc->down_i8, _hc->down_ws, _nb4, _c, hc_down_part[_c] + _nb4 * 64); \
+        const int8_t* _up0 = _hc->up_i8 + (size_t)(tid * 8) * (size_t)(Q4_HC_LR / 4) * 256; \
+        for (int _pf = 0; _pf < 8192; _pf += 64) _mm_prefetch((const char*)(_up0 + _pf), _MM_HINT_NTA); \
       } \
-      _Pragma("omp barrier") \
+      Q4_M1_HC_BARRIER(); \
       { \
         uint8_t _dloc[Q4_HC_LR] __attribute__((aligned(64))); \
         float _sxd = q4_hc_down_reduce_silu_u8(hc_down_part[0], hc_down_part[1], hc_down_part[2], hc_down_part[3], hc_sxc, _hc->down_sc, _dloc); \
@@ -15993,7 +16232,7 @@ static int q4_forward_m1_fused(
           in_amax[tid] = _mm512_reduce_max_ps(_vm); \
         } \
       } \
-      _Pragma("omp barrier") \
+      Q4_M1_HC_BARRIER(); \
     } while (0)
 
     // Helper macro: HC combine (precomputed pre_inj[0..3]!) + mix + register-fused NEXT_SU*FWHT-128!
@@ -16035,18 +16274,16 @@ static int q4_forward_m1_fused(
         int _nb4 = tid >> 2, _c = tid & 3; \
         if (tid >= Q4_HC) { \
           const int8_t* _wp = _nhc->down_i8 + ((size_t)_nb4 * Q4_HC + (size_t)_c) * (size_t)(Q4_H / 4) * 256; \
-          for (int _pf = 0; _pf < 2048; _pf += 64) _mm_prefetch((const char*)(_wp + _pf), _MM_HINT_T0); \
+          for (int _pf = 0; _pf < 16384; _pf += 64) _mm_prefetch((const char*)(_wp + _pf), _MM_HINT_NTA); \
           while (__atomic_load_n(&hc_c_ready[_c].seq, __ATOMIC_ACQUIRE) < hc_seq) _mm_pause(); \
         } \
         const uint32_t* _xu32 = (const uint32_t*)e->sc_hc_xu8; \
         q4_i8_hc_down4_m1_c(_xu32 + (size_t)_c * (Q4_H / 4), _nhc->down_i8, _nhc->down_ws, _nb4, _c, hc_down_part[_c] + _nb4 * 64); \
+        const int8_t* _up0 = _nhc->up_i8 + (size_t)(tid * 8) * (size_t)(Q4_HC_LR / 4) * 256; \
+        for (int _pf = 0; _pf < 8192; _pf += 64) _mm_prefetch((const char*)(_up0 + _pf), _MM_HINT_NTA); \
       } \
-      _Pragma("omp barrier") \
+      Q4_M1_HC_BARRIER(); \
       { \
-        { \
-          const int8_t* _up0 = _nhc->up_i8 + (size_t)(tid * 8) * (size_t)(Q4_HC_LR / 4) * 256; \
-          for (int _pf = 0; _pf < 4096; _pf += 64) _mm_prefetch((const char*)(_up0 + _pf), _MM_HINT_T0); \
-        } \
         uint8_t _dloc[Q4_HC_LR] __attribute__((aligned(64))); \
         float _sxd = q4_hc_down_reduce_silu_u8(hc_down_part[0], hc_down_part[1], hc_down_part[2], hc_down_part[3], hc_sxc, _nhc->down_sc, _dloc); \
         const uint32_t* _du32 = (const uint32_t*)_dloc; \
@@ -16072,7 +16309,7 @@ static int q4_forward_m1_fused(
           in_amax[tid] = _mm512_reduce_max_ps(_vm); \
         } \
       } \
-      _Pragma("omp barrier") \
+      Q4_M1_HC_BARRIER(); \
     } while (0)
 
     // Layer 0 attn_hc initial mix
@@ -17471,6 +17708,7 @@ int q4_engine_forward(
 
       e->has_pre_inj = 0;
       e->in_proj_predeq = 0;
+      e->ple_key_predeq = 0;
       e->sh_w13_predeq = 0;
       e->out_proj_predeq = 0;
       e->skip_predeq_next = 0;
@@ -17480,13 +17718,28 @@ int q4_engine_forward(
       e->lo_mhc_in_mc = 0; e->lo_mhc_out_mc = 0; e->lo_mhc_done_m = M;
       e->lo_mhc_prev = NULL; e->lo_mhc_next = NULL;
 
+      int ple_lo_async = 0;
+      if (e->ple_ssd && e->ple_macro_pipe && e->ple_thr_alive) {
+        int mc0 = (M > Q4_MAX_CHUNK) ? Q4_MAX_CHUNK : M;
+        qwen4_ple_compute_ngram_ids(toks, mc0, sl->ple_prev2, Q4_EOS_ID,
+                                    e->ple_mults, e->ple_sizes, e->ple_offsets, e->ple_async_ids);
+        if (mc0 >= 2) { sl->ple_prev2[0] = toks[mc0 - 2]; sl->ple_prev2[1] = toks[mc0 - 1]; }
+        else if (mc0 == 1) { sl->ple_prev2[0] = sl->ple_prev2[1]; sl->ple_prev2[1] = toks[0]; }
+        q4_ple_async_start(e, (int64_t)mc0 * 16, e->sc_ple_bf16);
+        ple_lo_async = 1;
+      }
+
       for (int l = 0; l < Q4_N_LAYERS; ++l) {
         const q4_layer_t* L = &e->layers[l];
         if (l == Q4_PLE_LAYER && e->ple_ssd) {
           double tp0 = q4_now_s();
-          for (int c0 = 0; c0 < M; c0 += Q4_MAX_CHUNK) {
-            int mc = M - c0; if (mc > Q4_MAX_CHUNK) mc = Q4_MAX_CHUNK;
-            q4_run_ple(e, sl, toks + c0, mc, e->sc_H + (size_t)c0 * Q4_HC_H);
+          if (e->ple_macro_pipe) {
+            q4_run_ple_macro(e, sl, toks, M, e->sc_H, ple_lo_async);
+          } else {
+            for (int c0 = 0; c0 < M; c0 += Q4_MAX_CHUNK) {
+              int mc = M - c0; if (mc > Q4_MAX_CHUNK) mc = Q4_MAX_CHUNK;
+              q4_run_ple(e, sl, toks + c0, mc, e->sc_H + (size_t)c0 * Q4_HC_H);
+            }
           }
           e->prof[0] += q4_now_s() - tp0;
         }
@@ -17676,6 +17929,7 @@ int q4_engine_forward(
 
     e->has_pre_inj = 0;
     e->in_proj_predeq = 0;
+    e->ple_key_predeq = 0;
     e->sh_w13_predeq = 0;
     e->pf_ref_m = M;
     // Wave 35B: Open ONE 32-core resident NPU epoch across ALL 40 layers + LM head for M = 2..npu_pf_min_m-1!
@@ -17700,7 +17954,11 @@ int q4_engine_forward(
       const q4_layer_t* L = &e->layers[l];
       if (l == Q4_PLE_LAYER && e->ple_ssd) {
         double tp0 = q4_now_s();
-        q4_run_ple_core(e, sl, toks, M, e->sc_H, ple_pre_async);
+        if (e->ple_macro_pipe && M >= e->npu_pf_min_m && !e->spec_recording) {
+          q4_run_ple_macro(e, sl, toks, M, e->sc_H, ple_pre_async);
+        } else {
+          q4_run_ple_core(e, sl, toks, M, e->sc_H, ple_pre_async);
+        }
         e->prof[0] += q4_now_s() - tp0;
       }
 
@@ -19098,10 +19356,13 @@ static int q4_decode_batch_fused(
   struct { volatile int v; char pad[60]; } mb_cpu_q_done_s __attribute__((aligned(64)));
   struct { volatile int v; char pad[60]; } mb_w13_it_s     __attribute__((aligned(64)));
   struct { volatile int v; char pad[60]; } mb_w13_rung_s   __attribute__((aligned(64)));
+  struct { int v; int pad[15]; } mb_hc_bar_cnt __attribute__((aligned(64)));
+  struct { int v; int pad[15]; } mb_hc_bar_gen __attribute__((aligned(64)));
   int mb_ex_done[66] __attribute__((aligned(64)));
   mb_w13_claim_s.v = 0; mb_w13_done_s.v = 0;
   mb_w2_claim_s.v  = 0; mb_w2_done_s.v  = 0;
   mb_cpu_q_done_s.v = 0; mb_w13_it_s.v = 0; mb_w13_rung_s.v = 0;
+  mb_hc_bar_cnt.v = 0; mb_hc_bar_gen.v = 0;
   float    mb_lm_bv[16][Q4_MAX_SLOTS] __attribute__((aligned(64)));
   int      mb_lm_bi[16][Q4_MAX_SLOTS] __attribute__((aligned(64)));
   float    pair_w[72];
@@ -19129,6 +19390,7 @@ static int q4_decode_batch_fused(
   #pragma omp parallel num_threads(16)
   {
     const int tid = omp_get_thread_num();
+    const int nthr = omp_get_num_threads();
     int8_t*  w_loc = e->sc_thr_wloc + (size_t)tid * 64 * 4096;
     int32_t* y_loc = e->sc_thr_yloc + (size_t)tid * Q4_MAX_CHUNK * 128;
     const __m512 vone = _mm512_set1_ps(1.0f);
@@ -19137,7 +19399,17 @@ static int q4_decode_batch_fused(
     const __m512 vlo   = _mm512_set1_ps(-127.0f), vhi = _mm512_set1_ps(127.0f);
     const __m128i v128 = _mm_set1_epi8((char)128);
     double tm0 = 0.0, tm1 = 0.0, tm2 = 0.0;
-    int mb_hc_tgt = 0, mb_gdn_seq = 0, mb_ab_tgt = 0;
+    int mb_hc_tgt = 0, mb_hc_my_gen = 0, mb_gdn_seq = 0, mb_ab_tgt = 0;
+
+    #define Q4_MB_HC_BARRIER() do { \
+      int _g = ++mb_hc_my_gen; \
+      if (__atomic_add_fetch(&mb_hc_bar_cnt.v, 1, __ATOMIC_ACQ_REL) == nthr) { \
+        mb_hc_bar_cnt.v = 0; \
+        __atomic_store_n(&mb_hc_bar_gen.v, _g, __ATOMIC_RELEASE); \
+      } else { \
+        while (__atomic_load_n(&mb_hc_bar_gen.v, __ATOMIC_ACQUIRE) < _g) _mm_pause(); \
+      } \
+    } while (0)
 
     #define Q4_MB_HC_MIX_ONLY(HC_PTR, BF16_PTR, NEXT_SU) do { \
       const q4_hc_t* _hc = (HC_PTR); \
@@ -19151,7 +19423,7 @@ static int q4_decode_batch_fused(
           __atomic_fetch_add(&mb_hc_done[_c].cnt, 1, __ATOMIC_RELEASE); \
         } else { \
           const int8_t* _wp = _hc->down_i8 + ((size_t)_nb4 * Q4_HC + (size_t)_c) * 512 * 256; \
-          for (int _pf = 0; _pf < 2048; _pf += 64) _mm_prefetch((const char*)(_wp + _pf), _MM_HINT_T0); \
+          for (int _pf = 0; _pf < 16384; _pf += 64) _mm_prefetch((const char*)(_wp + _pf), _MM_HINT_NTA); \
         } \
         while (__atomic_load_n(&mb_hc_done[_c].cnt, __ATOMIC_ACQUIRE) < mb_hc_tgt) _mm_pause(); \
         q4_i8_hc_down4_mc_c(_hc->down_i8, _hc->down_ws, e->sc_hc_xu8 + (size_t)_c * (size_t)B * Q4_HC_XU8_S, B, _nb4, _c, hc_down_part[_c]); \
@@ -19168,7 +19440,11 @@ static int q4_decode_batch_fused(
           q4_i8_hc_down4_mc_c(_hc->down_i8, _hc->down_ws, e->sc_hc_xu8 + (size_t)_c * (size_t)B * Q4_HC_XU8_S, B, _nb4, _c, hc_down_part[_c]); \
         } \
       } \
-      _Pragma("omp barrier") \
+      { \
+        const int8_t* _up0 = _hc->up_i8 + (size_t)(tid * 8) * (size_t)(Q4_HC_LR / 4) * 256; \
+        for (int _pf = 0; _pf < 8192; _pf += 64) _mm_prefetch((const char*)(_up0 + _pf), _MM_HINT_NTA); \
+      } \
+      Q4_MB_HC_BARRIER(); \
       { \
         uint8_t _dloc[Q4_MAX_SLOTS * Q4_HC_LR] __attribute__((aligned(64))); \
         float _sxd[Q4_MAX_SLOTS]; \
@@ -19196,7 +19472,7 @@ static int q4_decode_batch_fused(
           } \
         } \
       } \
-      _Pragma("omp barrier") \
+      Q4_MB_HC_BARRIER(); \
     } while (0)
 
     #define Q4_MB_HC_COMBINE_MIX(NEXT_HC_PTR, BF16_PTR, NEXT_SU) do { \
@@ -19235,7 +19511,7 @@ static int q4_decode_batch_fused(
           __atomic_fetch_add(&mb_hc_done[_c].cnt, 1, __ATOMIC_RELEASE); \
         } else { \
           const int8_t* _wp = _nhc->down_i8 + ((size_t)_nb4 * Q4_HC + (size_t)_c) * 512 * 256; \
-          for (int _pf = 0; _pf < 2048; _pf += 64) _mm_prefetch((const char*)(_wp + _pf), _MM_HINT_T0); \
+          for (int _pf = 0; _pf < 16384; _pf += 64) _mm_prefetch((const char*)(_wp + _pf), _MM_HINT_NTA); \
         } \
         while (__atomic_load_n(&mb_hc_done[_c].cnt, __ATOMIC_ACQUIRE) < mb_hc_tgt) _mm_pause(); \
         q4_i8_hc_down4_mc_c(_nhc->down_i8, _nhc->down_ws, e->sc_hc_xu8 + (size_t)_c * (size_t)B * Q4_HC_XU8_S, B, _nb4, _c, hc_down_part[_c]); \
@@ -19276,7 +19552,11 @@ static int q4_decode_batch_fused(
           q4_i8_hc_down4_mc_c(_nhc->down_i8, _nhc->down_ws, e->sc_hc_xu8 + (size_t)_c * (size_t)B * Q4_HC_XU8_S, B, _nb4, _c, hc_down_part[_c]); \
         } \
       } \
-      _Pragma("omp barrier") \
+      { \
+        const int8_t* _up0 = _nhc->up_i8 + (size_t)(tid * 8) * (size_t)(Q4_HC_LR / 4) * 256; \
+        for (int _pf = 0; _pf < 8192; _pf += 64) _mm_prefetch((const char*)(_up0 + _pf), _MM_HINT_NTA); \
+      } \
+      Q4_MB_HC_BARRIER(); \
       { \
         uint8_t _dloc[Q4_MAX_SLOTS * Q4_HC_LR] __attribute__((aligned(64))); \
         float _sxd[Q4_MAX_SLOTS]; \
@@ -19304,7 +19584,7 @@ static int q4_decode_batch_fused(
           } \
         } \
       } \
-      _Pragma("omp barrier") \
+      Q4_MB_HC_BARRIER(); \
     } while (0)
 
     // Layer 0 attn_hc initial mix (+ fused BF16 + NEXT_SU*FWHT-128!)
@@ -25992,6 +26272,11 @@ void q4_engine_set_moe_lo_opts(q4_engine_t* e, int opts, int sub_tgt) {
   if (!e) return;
   if (opts >= 0 && opts <= 7) e->moe_lo_opts = opts;
   if (sub_tgt >= 0 && sub_tgt <= 512) e->moe_lo_sub_tgt = sub_tgt;
+}
+
+void q4_engine_set_ple_macro_pipe(q4_engine_t* e, int enabled) {
+  if (!e) return;
+  e->ple_macro_pipe = enabled ? 1 : 0;
 }
 
 void q4_engine_get_stats(const q4_engine_t* e, uint64_t out_ple18[18], uint64_t out_eng4[4], double* out_ple_s) {
