@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/futex.h>
+#include <linux/io_uring.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -268,6 +269,109 @@ static void dispatch_pool(int k) {
   }
 }
 
+// Wave 72C: Persistent 1-thread io_uring (QD=256) for cold PLE batches (nc >= 32)!
+// Zero extra worker threads -> zero CPU contention with 16 OMP cores during Wave 69A async PLE!
+#define PLE_URING_QD 256
+typedef struct {
+  int init;
+  int fd;
+  void *sq_ptr, *cq_ptr;
+  size_t sring_sz, cring_sz;
+  struct io_uring_sqe *sqes;
+  size_t sqes_sz;
+  unsigned *sq_head, *sq_tail, *sq_mask, *sq_arr;
+  unsigned *cq_head, *cq_tail, *cq_mask;
+  struct io_uring_cqe *cqes;
+} ple_uring_t;
+static ple_uring_t g_uring = {0, -1, NULL, NULL, 0, 0, NULL, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
+
+static int ple_uring_ensure(void) {
+  if (g_uring.init) return (g_uring.fd >= 0) ? 0 : -1;
+  g_uring.init = 1;
+  struct io_uring_params p;
+  memset(&p, 0, sizeof(p));
+  int fd = (int)syscall(__NR_io_uring_setup, (unsigned)(PLE_URING_QD * 2), &p);
+  if (fd < 0) return -1;
+  size_t sring_sz = p.sq_off.array + p.sq_entries * sizeof(unsigned);
+  size_t cring_sz = p.cq_off.cqes + p.cq_entries * sizeof(struct io_uring_cqe);
+  if (p.features & IORING_FEAT_SINGLE_MMAP) {
+    if (cring_sz > sring_sz) sring_sz = cring_sz;
+    cring_sz = sring_sz;
+  }
+  void *sq_ptr = mmap(0, sring_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQ_RING);
+  if (sq_ptr == MAP_FAILED) { close(fd); return -1; }
+  void *cq_ptr = (p.features & IORING_FEAT_SINGLE_MMAP) ? sq_ptr
+                 : mmap(0, cring_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_CQ_RING);
+  if (cq_ptr == MAP_FAILED) { munmap(sq_ptr, sring_sz); close(fd); return -1; }
+  size_t sqes_sz = p.sq_entries * sizeof(struct io_uring_sqe);
+  struct io_uring_sqe *sqes = (struct io_uring_sqe *)mmap(0, sqes_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQES);
+  if (sqes == MAP_FAILED) { if (cq_ptr != sq_ptr) munmap(cq_ptr, cring_sz); munmap(sq_ptr, sring_sz); close(fd); return -1; }
+  g_uring.fd = fd; g_uring.sq_ptr = sq_ptr; g_uring.cq_ptr = cq_ptr;
+  g_uring.sring_sz = sring_sz; g_uring.cring_sz = cring_sz;
+  g_uring.sqes = sqes; g_uring.sqes_sz = sqes_sz;
+  g_uring.sq_head = (unsigned *)((char *)sq_ptr + p.sq_off.head);
+  g_uring.sq_tail = (unsigned *)((char *)sq_ptr + p.sq_off.tail);
+  g_uring.sq_mask = (unsigned *)((char *)sq_ptr + p.sq_off.ring_mask);
+  g_uring.sq_arr  = (unsigned *)((char *)sq_ptr + p.sq_off.array);
+  g_uring.cq_head = (unsigned *)((char *)cq_ptr + p.cq_off.head);
+  g_uring.cq_tail = (unsigned *)((char *)cq_ptr + p.cq_off.tail);
+  g_uring.cq_mask = (unsigned *)((char *)cq_ptr + p.cq_off.ring_mask);
+  g_uring.cqes    = (struct io_uring_cqe *)((char *)cq_ptr + p.cq_off.cqes);
+  return 0;
+}
+
+static int ple_uring_read_cold(
+    const int32_t *fds, const int64_t *offs, const int64_t *lens, const int64_t *outs,
+    char *out, const int32_t *items, const int64_t *done0, int64_t nc
+) {
+  if (ple_uring_ensure() != 0) return -1;
+  int64_t next_sub = 0, done = 0;
+  int inflight = 0, err = 0;
+  unsigned tail = *g_uring.sq_tail, mask = *g_uring.sq_mask;
+  unsigned cmask = *g_uring.cq_mask;
+  while (done < nc) {
+    unsigned sub_this = 0;
+    while (next_sub < nc && inflight < PLE_URING_QD) {
+      int32_t i = items[next_sub];
+      int64_t d0 = done0[next_sub];
+      unsigned idx = tail & mask;
+      struct io_uring_sqe *sqe = &g_uring.sqes[idx];
+      memset(sqe, 0, sizeof(*sqe));
+      sqe->opcode = IORING_OP_READ;
+      sqe->fd = fds[i];
+      sqe->off = (uint64_t)(offs[i] + d0);
+      sqe->addr = (uint64_t)(uintptr_t)(out + outs[i] + d0);
+      sqe->len = (uint32_t)(lens[i] - d0);
+      sqe->user_data = (uint64_t)next_sub;
+      g_uring.sq_arr[idx] = idx;
+      tail++; next_sub++; inflight++; sub_this++;
+    }
+    if (sub_this > 0) __atomic_store_n(g_uring.sq_tail, tail, __ATOMIC_RELEASE);
+    unsigned min_c = (next_sub < nc) ? 16u : (unsigned)inflight;
+    if ((int)min_c > inflight) min_c = (unsigned)inflight;
+    int r = (int)syscall(__NR_io_uring_enter, g_uring.fd, sub_this, min_c, IORING_ENTER_GETEVENTS, NULL, 0);
+    if (r < 0 && errno != EINTR) { err = errno; break; }
+    unsigned ch = *g_uring.cq_head;
+    unsigned ct = __atomic_load_n(g_uring.cq_tail, __ATOMIC_ACQUIRE);
+    while (ch != ct) {
+      struct io_uring_cqe *cqe = &g_uring.cqes[ch & cmask];
+      int64_t k = (int64_t)cqe->user_data;
+      int32_t i = items[k];
+      int64_t d0 = done0[k];
+      int64_t want = lens[i] - d0;
+      if (cqe->res < 0) {
+        if (!err) err = -cqe->res;
+      } else if (cqe->res < want) {
+        int rr = read_rest(fds[i], out + outs[i], lens[i], offs[i], d0 + cqe->res);
+        if (rr && !err) err = rr;
+      }
+      inflight--; done++; ch++;
+    }
+    __atomic_store_n(g_uring.cq_head, ch, __ATOMIC_RELEASE);
+  }
+  return err;
+}
+
 static int ple_gather_locked(const int32_t *fds, const int64_t *offs, const int64_t *lens,
                              const int64_t *outs, char *out, int64_t n, int nthreads) {
   int cap = get_max_threads_cap();
@@ -306,7 +410,12 @@ static int ple_gather_locked(const int32_t *fds, const int64_t *offs, const int6
       const char *e = getenv("PLE_GATHER_V2_MODE");
       mode = (e && *e) ? atoi(e) : -2;
     }
-    if (mode == -2) mode = big ? 3 : 1;
+    if (mode == -2) mode = (nc >= 32) ? 4 : (big ? 3 : 1);
+    if (mode == 4) {
+      int ur = ple_uring_read_cold(fds, offs, lens, outs, out, items, done0, nc);
+      if (ur >= 0) return ur;
+      mode = big ? 3 : 1; // clean fallback if io_uring unavailable
+    }
     if (mode == 1 || mode == 2) {
       for (int64_t c = 0; c < nc; c++) {
         const int32_t i = items[c];

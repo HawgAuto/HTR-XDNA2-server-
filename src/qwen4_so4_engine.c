@@ -13844,48 +13844,63 @@ static void q4_run_moe_lo(q4_engine_t* e, const q4_layer_t* L, const float* x_in
   {
     int tid = omp_get_thread_num(), nth = omp_get_num_threads();
     int m_start = (M * tid) / nth, m_end = (M * (tid + 1)) / nth;
-    uint16_t xb6[6 * Q4_H] __attribute__((aligned(64)));
-    float lg6[6 * Q4_N_EXPERTS] __attribute__((aligned(64)));
-    int m = m_start;
-    for (; m + 6 <= m_end; m += 6) {
-      for (int dm = 0; dm < 6; ++dm) {
-        const float* xm = x_in + (size_t)(m + dm) * Q4_H;
-        f32_to_bf16_vec(xm, xb6 + (size_t)dm * Q4_H, Q4_H);
-        if (use_fp16_xin) fp32_to_fp16_vec(xm, e->sc_xbf16 + (size_t)(m + dm) * Q4_H, Q4_H);
-        sh_gate_arr[m + dm] = 1.0f / (1.0f + expf(-vec_dot_f32(xm, L->sh_gate_w, Q4_H)));
+    // Wave 72A: L2-tiled 48-token Router (8x fewer 1 MiB router_w_nb16 L3 reloads!) + 1-pass fused x_in load + NT sc_xbf16!
+    uint16_t xb48[48 * Q4_H] __attribute__((aligned(64)));
+    float    lg48[48 * Q4_N_EXPERTS] __attribute__((aligned(64)));
+    const float* sh_gw = L->sh_gate_w;
+    const int use_nt_fp16 = (use_fp16_xin && (((uintptr_t)e->sc_xbf16 & 31u) == 0));
+    const int use_nt_y = (can_npu_sh && M > 2048 && (((uintptr_t)y_out & 63u) == 0));
+    for (int m0 = m_start; m0 < m_end; m0 += 48) {
+      int mt = m_end - m0; if (mt > 48) mt = 48;
+      int mt_pad = ((mt + 5) / 6) * 6;
+      for (int dm = 0; dm < mt; ++dm) {
+        const float* xm = x_in + (size_t)(m0 + dm) * Q4_H;
+        uint16_t* xbd = xb48 + (size_t)dm * Q4_H;
+        uint16_t* xfd = use_fp16_xin ? (e->sc_xbf16 + (size_t)(m0 + dm) * Q4_H) : NULL;
+        __m512 acc = _mm512_setzero_ps();
+        for (int i = 0; i < Q4_H; i += 32) {
+          __m512 v0 = _mm512_loadu_ps(xm + i);
+          __m512 v1 = _mm512_loadu_ps(xm + i + 16);
+          _mm512_store_si512((void*)(xbd + i), (__m512i)_mm512_cvtne2ps_pbh(v1, v0));
+          acc = _mm512_fmadd_ps(v0, _mm512_loadu_ps(sh_gw + i),      acc);
+          acc = _mm512_fmadd_ps(v1, _mm512_loadu_ps(sh_gw + i + 16), acc);
+          if (xfd) {
+            __m256i h0 = _mm512_cvtps_ph(v0, _MM_FROUND_TO_NEAREST_INT);
+            __m256i h1 = _mm512_cvtps_ph(v1, _MM_FROUND_TO_NEAREST_INT);
+            if (use_nt_fp16) {
+              _mm256_stream_si256((__m256i*)(xfd + i),      h0);
+              _mm256_stream_si256((__m256i*)(xfd + i + 16), h1);
+            } else {
+              _mm256_storeu_si256((__m256i*)(xfd + i),      h0);
+              _mm256_storeu_si256((__m256i*)(xfd + i + 16), h1);
+            }
+          }
+        }
+        sh_gate_arr[m0 + dm] = 1.0f / (1.0f + expf(-_mm512_reduce_add_ps(acc)));
       }
-      for (int nb0 = 0; nb0 < Q4_N_EXPERTS / 16; nb0 += 4)
-        q4_bf16_nb16_4blk_6tok(L->router_w_nb16, xb6, Q4_H, lg6, Q4_N_EXPERTS, nb0, Q4_H);
-      for (int dm = 0; dm < 6; ++dm)
-        q4_router_top8_avx512(lg6 + (size_t)dm * Q4_N_EXPERTS, top_idx[m + dm], top_w[m + dm]);
-    }
-    int rem = m_end - m;
-    if (rem > 0) {
-      for (int dm = 0; dm < rem; ++dm) {
-        const float* xm = x_in + (size_t)(m + dm) * Q4_H;
-        f32_to_bf16_vec(xm, xb6 + (size_t)dm * Q4_H, Q4_H);
-        if (use_fp16_xin) fp32_to_fp16_vec(xm, e->sc_xbf16 + (size_t)(m + dm) * Q4_H, Q4_H);
-        sh_gate_arr[m + dm] = 1.0f / (1.0f + expf(-vec_dot_f32(xm, L->sh_gate_w, Q4_H)));
+      for (int dm = mt; dm < mt_pad; ++dm) memset(xb48 + (size_t)dm * Q4_H, 0, Q4_H * sizeof(uint16_t));
+      for (int nb0 = 0; nb0 < Q4_N_EXPERTS / 16; nb0 += 4) {
+        for (int dm = 0; dm < mt_pad; dm += 6)
+          q4_bf16_nb16_4blk_6tok(L->router_w_nb16, xb48 + (size_t)dm * Q4_H, Q4_H,
+                                 lg48 + (size_t)dm * Q4_N_EXPERTS, Q4_N_EXPERTS, nb0, Q4_H);
       }
-      for (int dm = rem; dm < 6; ++dm) memset(xb6 + (size_t)dm * Q4_H, 0, Q4_H * sizeof(uint16_t));
-      for (int nb0 = 0; nb0 < Q4_N_EXPERTS / 16; nb0 += 4)
-        q4_bf16_nb16_4blk_6tok(L->router_w_nb16, xb6, Q4_H, lg6, Q4_N_EXPERTS, nb0, Q4_H);
-      for (int dm = 0; dm < rem; ++dm)
-        q4_router_top8_avx512(lg6 + (size_t)dm * Q4_N_EXPERTS, top_idx[m + dm], top_w[m + dm]);
+      for (int dm = 0; dm < mt; ++dm)
+        q4_router_top8_avx512(lg48 + (size_t)dm * Q4_N_EXPERTS, top_idx[m0 + dm], top_w[m0 + dm]);
     }
     // Wave 52: Fuse y_out zeroing directly into Router OMP (-120 OMP barriers/prefill!)
     if (can_npu_sh) {
-      for (int zm = m_start; zm < m_end; ++zm) {
-        float* ym = y_out + (size_t)zm * Q4_H;
-        if (M > 2048 && (((uintptr_t)ym & 63u) == 0)) {
-          __m512 vz = _mm512_setzero_ps();
+      if (use_nt_y) {
+        __m512 vz = _mm512_setzero_ps();
+        for (int zm = m_start; zm < m_end; ++zm) {
+          float* ym = y_out + (size_t)zm * Q4_H;
           for (int i = 0; i < Q4_H; i += 16) _mm512_stream_ps(ym + i, vz);
-        } else {
-          memset(ym, 0, Q4_H * sizeof(float));
         }
+      } else {
+        for (int zm = m_start; zm < m_end; ++zm)
+          memset(y_out + (size_t)zm * Q4_H, 0, Q4_H * sizeof(float));
       }
-      if (M > 2048 && (((uintptr_t)y_out & 63u) == 0)) _mm_sfence();
     }
+    if (use_nt_fp16 || use_nt_y) _mm_sfence();
   }
   e->prof[7] += q4_now_s() - t_rt0;
 
@@ -19954,16 +19969,17 @@ static int q4_decode_batch_fused(
             _mm_sfence();
             #pragma omp barrier
             if (tid == 0) q4_res_ring(e, 1u, &L->in_proj, 0u, (uint32_t)gdn_np_l, 0u, 1u, 0u);
-            if ((is_spec != 0 || B <= 2) && gdn_np_l >= 4 && gdn_np_l <= 8) {
-              // Wave 47A: Head-owned zero-barrier CPU in_proj + first-finisher atomic NPU wait (-29..58 barriers/step!)
+            if (gdn_np_l >= 4 && gdn_np_l <= 8) {
+              // Wave 47A + 72B: Head-owned zero-barrier CPU in_proj + first-finisher atomic NPU wait for ALL B=2..8!
               ++mb_gdn_seq;
               mb_ab_tgt += 4;
               if (tid < 4) {
                 q4_bf16_nb16_tile_blk(L->gdn_in_ab_nb16, e->sc_xbf16, Q4_H, ab_buf, 2 * Q4_GDN_NV, B, tid, Q4_H);
                 __atomic_fetch_add(&mb_gdn_ab_s.v, 1, __ATOMIC_RELEASE);
-              } else if (tid < 4 + B) {
+              } else if (tid < 8) {
                 int m = tid - 4;
-                q4_hc_inj_dot_1(&L->attn_hc, e->sc_Hn + (size_t)m * Q4_HC_H, pre_inj[m]);
+                if (m < B) q4_hc_inj_dot_1(&L->attn_hc, e->sc_Hn + (size_t)m * Q4_HC_H, pre_inj[m]);
+                if (m + 4 < B) q4_hc_inj_dot_1(&L->attn_hc, e->sc_Hn + (size_t)(m + 4) * Q4_HC_H, pre_inj[m + 4]);
               }
               const int nb_npu = gdn_np_l * 4;
               int my_b[5], n_my = 0;
@@ -20048,8 +20064,8 @@ static int q4_decode_batch_fused(
           }
         }
         if (tid == 0) tm1 = q4_now_s();
-        if (is_spec != 0 || B <= 2) {
-          // Wave 44A: Head-owned Conv1d+SiLU -> GDN SSM (-30 barriers/step on B=2, B=1 MTP K=3, B=2 K=2, B=4 K=1!)
+        if (1) {
+          // Wave 44A + 72B: Head-owned Conv1d+SiLU -> GDN SSM for ALL B=2..8 (-59 OMP barriers/step on B=4 & B=8!)
           const float* cw0 = L->gdn_conv1d + 0 * Q4_GDN_QKV;
           const float* cw1 = L->gdn_conv1d + 1 * Q4_GDN_QKV;
           const float* cw2 = L->gdn_conv1d + 2 * Q4_GDN_QKV;
