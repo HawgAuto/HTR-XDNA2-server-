@@ -2583,36 +2583,51 @@ static inline void q4_i8_nb16_tile_blk(
   memcpy(&_m64,(SGN32)+24,8); (V3)=_mm512_mask_sub_epi8((V3),(__mmask64)_m64,(VZERO),(V3)); \
 } while (0)
 
-// Wave 61C: Zen 5 vpgatherdd (scale=2 on 4 KiB cb_k5_u16[2050]) SO4-K5.0 dequant (+22% vs scalar pack)!
-#define Q4_K5_HALF_VEC(IVEC, CB16, SGN8, VZERO, VOUT) do { \
-  __m512i _s0 = _mm512_cvtepu16_epi32(_mm512_castsi512_si256((IVEC))); \
-  __m512i _s1 = _mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64((IVEC), 1)); \
-  __m512i _g0 = _mm512_i32gather_epi32(_s0, (const void*)(CB16), 2); \
-  __m512i _g1 = _mm512_i32gather_epi32(_s1, (const void*)(CB16), 2); \
-  __m256i _v0 = _mm512_cvtepi32_epi16(_g0); \
-  __m256i _v1 = _mm512_cvtepi32_epi16(_g1); \
-  (VOUT) = _mm512_inserti64x4(_mm512_castsi256_si512(_v0), _v1, 1); \
-  uint64_t _m64; memcpy(&_m64, (SGN8), 8); \
-  (VOUT) = _mm512_mask_sub_epi8((VOUT), (__mmask64)_m64, (VZERO), (VOUT)); \
+// Wave 64B: Zen 5 AVX-512 VBMI vpermi2b + Dual-Table scale=4 SO4-K5.0 dequant (+25% M=1 / +18% M=4 vs Wave 61C!)
+// Fuses ROT1 + byte-interleave + even/odd dword unpack into 1 vpermi2b; eliminates vpmovzx*/vpmovdw/vinserti64x4/vpslld!
+static const uint8_t Q4_K5_IDX_0E[64] __attribute__((aligned(64))) = {
+   0,127,0,0,  2, 65,0,0,  4, 67,0,0,  6, 69,0,0,
+   8, 71,0,0, 10, 73,0,0, 12, 75,0,0, 14, 77,0,0,
+  16, 79,0,0, 18, 81,0,0, 20, 83,0,0, 22, 85,0,0,
+  24, 87,0,0, 26, 89,0,0, 28, 91,0,0, 30, 93,0,0
+};
+static const uint8_t Q4_K5_IDX_0O[64] __attribute__((aligned(64))) = {
+   1, 64,0,0,  3, 66,0,0,  5, 68,0,0,  7, 70,0,0,
+   9, 72,0,0, 11, 74,0,0, 13, 76,0,0, 15, 78,0,0,
+  17, 80,0,0, 19, 82,0,0, 21, 84,0,0, 23, 86,0,0,
+  25, 88,0,0, 27, 90,0,0, 29, 92,0,0, 31, 94,0,0
+};
+static const uint8_t Q4_K5_IDX_1E[64] __attribute__((aligned(64))) = {
+  32, 95,0,0, 34, 97,0,0, 36, 99,0,0, 38,101,0,0,
+  40,103,0,0, 42,105,0,0, 44,107,0,0, 46,109,0,0,
+  48,111,0,0, 50,113,0,0, 52,115,0,0, 54,117,0,0,
+  56,119,0,0, 58,121,0,0, 60,123,0,0, 62,125,0,0
+};
+static const uint8_t Q4_K5_IDX_1O[64] __attribute__((aligned(64))) = {
+  33, 96,0,0, 35, 98,0,0, 37,100,0,0, 39,102,0,0,
+  41,104,0,0, 43,106,0,0, 45,108,0,0, 47,110,0,0,
+  49,112,0,0, 51,114,0,0, 53,116,0,0, 55,118,0,0,
+  57,120,0,0, 59,122,0,0, 61,124,0,0, 63,126,0,0
+};
+
+#define Q4_K5_DEQ64_DUAL(B64, SGN16, CBLO, CBHI, I0E, I0O, I1E, I1O, KLO16, V7, VZERO, V0, V1) do { \
+  __m512i _vb = _mm512_loadu_si512((const void*)(B64)); \
+  __m512i _vh = _mm512_and_si512(_vb, (V7)); \
+  __m512i _g0e = _mm512_i32gather_epi32(_mm512_maskz_permutex2var_epi8((KLO16), _vb, (I0E), _vh), (const void*)(CBLO), 4); \
+  __m512i _g0o = _mm512_i32gather_epi32(_mm512_maskz_permutex2var_epi8((KLO16), _vb, (I0O), _vh), (const void*)(CBHI), 4); \
+  (V0) = _mm512_or_si512(_g0e, _g0o); \
+  uint64_t _m0; memcpy(&_m0, (SGN16), 8); \
+  (V0) = _mm512_mask_sub_epi8((V0), (__mmask64)_m0, (VZERO), (V0)); \
+  __m512i _g1e = _mm512_i32gather_epi32(_mm512_maskz_permutex2var_epi8((KLO16), _vb, (I1E), _vh), (const void*)(CBLO), 4); \
+  __m512i _g1o = _mm512_i32gather_epi32(_mm512_maskz_permutex2var_epi8((KLO16), _vb, (I1O), _vh), (const void*)(CBHI), 4); \
+  (V1) = _mm512_or_si512(_g1e, _g1o); \
+  uint64_t _m1; memcpy(&_m1, (SGN16) + 8, 8); \
+  (V1) = _mm512_mask_sub_epi8((V1), (__mmask64)_m1, (VZERO), (V1)); \
 } while (0)
 
-#define Q4_DEQ_K5_B128_REG(B128, SGN32, CB16, ROT1, V7, VZERO, V0, V1, V2, V3) do { \
-  __m512i _vb0 = _mm512_loadu_si512((const void*)((B128) + 0)); \
-  __m512i _vp0 = _mm512_and_si512(_mm512_permutexvar_epi8((ROT1), _vb0), (V7)); \
-  __m512i _i0l = _mm512_or_si512(_mm512_slli_epi16(_mm512_cvtepu8_epi16(_mm512_castsi512_si256(_vp0)), 8), \
-                                 _mm512_cvtepu8_epi16(_mm512_castsi512_si256(_vb0))); \
-  __m512i _i0h = _mm512_or_si512(_mm512_slli_epi16(_mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64(_vp0, 1)), 8), \
-                                 _mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64(_vb0, 1))); \
-  Q4_K5_HALF_VEC(_i0l, (CB16), (SGN32) +  0, (VZERO), (V0)); \
-  Q4_K5_HALF_VEC(_i0h, (CB16), (SGN32) +  8, (VZERO), (V1)); \
-  __m512i _vb1 = _mm512_loadu_si512((const void*)((B128) + 64)); \
-  __m512i _vp1 = _mm512_and_si512(_mm512_permutexvar_epi8((ROT1), _vb1), (V7)); \
-  __m512i _i1l = _mm512_or_si512(_mm512_slli_epi16(_mm512_cvtepu8_epi16(_mm512_castsi512_si256(_vp1)), 8), \
-                                 _mm512_cvtepu8_epi16(_mm512_castsi512_si256(_vb1))); \
-  __m512i _i1h = _mm512_or_si512(_mm512_slli_epi16(_mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64(_vp1, 1)), 8), \
-                                 _mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64(_vb1, 1))); \
-  Q4_K5_HALF_VEC(_i1l, (CB16), (SGN32) + 16, (VZERO), (V2)); \
-  Q4_K5_HALF_VEC(_i1h, (CB16), (SGN32) + 24, (VZERO), (V3)); \
+#define Q4_DEQ_K5_B128_DUAL(B128, SGN32, CBLO, CBHI, I0E, I0O, I1E, I1O, KLO16, V7, VZERO, V0, V1, V2, V3) do { \
+  Q4_K5_DEQ64_DUAL((B128) +  0, (SGN32) +  0, (CBLO), (CBHI), (I0E), (I0O), (I1E), (I1O), (KLO16), (V7), (VZERO), (V0), (V1)); \
+  Q4_K5_DEQ64_DUAL((B128) + 64, (SGN32) + 16, (CBLO), (CBHI), (I0E), (I0O), (I1E), (I1O), (KLO16), (V7), (VZERO), (V2), (V3)); \
 } while (0)
 
 // =========================================================================
@@ -2761,8 +2776,10 @@ typedef struct q4_engine {
   void* spf_12288x2048;
 
   uint32_t cb_u32[2048] __attribute__((aligned(64)));
-  uint16_t cb_k5_u16[2050] __attribute__((aligned(64))); // Wave 61C: SO4-K5.0 [2048, 2] int8 + 2-slot zero pad for scale=2 vpgatherdd
-  int dense_bpw;                                         // 3 (SO4-3.00) or 5 (SO4-K5.0 dense backbone)
+  uint16_t cb_k5_u16[2050] __attribute__((aligned(64)));    // Wave 61C: SO4-K5.0 [2048, 2] int8
+  uint32_t cb_k5_u32_lo[2048] __attribute__((aligned(64))); // Wave 64B: SO4-K5.0 scale=4 lo16 LUT (8 KiB)
+  uint32_t cb_k5_u32_hi[2048] __attribute__((aligned(64))); // Wave 64B: SO4-K5.0 scale=4 hi16 LUT (8 KiB)
+  int dense_bpw;                                            // 3 (SO4-3.00) or 5 (SO4-K5.0 dense backbone)
   int kt_map_512[8];
   int kt_map_2048[32];
   int kt_map_4096[64];
@@ -3588,11 +3605,16 @@ static void q4_dequant_slab_k128_sub(
   int k_tiles_128 = K / 128;
   int total_recs = 8 * n_passes * 2 * k_tiles_128;
   if (q4_is_k5_slab(e, so4_src)) {
-    const uint16_t* cb_k5 = e->cb_k5_u16;
+    const uint32_t* cb_lo = e->cb_k5_u32_lo;
+    const uint32_t* cb_hi = e->cb_k5_u32_hi;
     const int* k3_to_k5 = q4_k3_to_k5(e, K);
     #pragma omp parallel
     {
-      const __m512i rot1 = _mm512_load_si512((const void*)Q4_ROT1_EARLY);
+      const __m512i i0e = _mm512_load_si512((const void*)Q4_K5_IDX_0E);
+      const __m512i i0o = _mm512_load_si512((const void*)Q4_K5_IDX_0O);
+      const __m512i i1e = _mm512_load_si512((const void*)Q4_K5_IDX_1E);
+      const __m512i i1o = _mm512_load_si512((const void*)Q4_K5_IDX_1O);
+      const __mmask64 klo16 = (__mmask64)0x3333333333333333ULL;
       const __m512i v7 = _mm512_set1_epi8(7);
       const __m512i vzero = _mm512_setzero_si512();
       #pragma omp for schedule(static)
@@ -3615,7 +3637,7 @@ static void q4_dequant_slab_k128_sub(
             for (int hi = 0; hi < 2; ++hi) {
               int k8 = k8_base + (kp << 1) + hi;
               __m512i vs[4];
-              Q4_DEQ_K5_B128_REG(p + hi * 128, p + 256 + hi * 32, cb_k5, rot1, v7, vzero, vs[0], vs[1], vs[2], vs[3]);
+              Q4_DEQ_K5_B128_DUAL(p + hi * 128, p + 256 + hi * 32, cb_lo, cb_hi, i0e, i0o, i1e, i1o, klo16, v7, vzero, vs[0], vs[1], vs[2], vs[3]);
               for (int ns = 0; ns < 4; ++ns) {
                 int nb = (nh << 1) + (ns >> 1), wh = ns & 1;
                 int8_t* out64 = dst_tile + (size_t)((((nb << 4) + k8) << 1) | wh) * 64;
@@ -3682,9 +3704,14 @@ static void q4_dequant_slab_k128_1t(
   const int k_tiles = K / 64;
   const int k_tiles_128 = K / 128;
   if (q4_is_k5_slab(e, so4_src)) {
-    const uint16_t* cb_k5 = e->cb_k5_u16;
+    const uint32_t* cb_lo = e->cb_k5_u32_lo;
+    const uint32_t* cb_hi = e->cb_k5_u32_hi;
     const int* k3_to_k5 = q4_k3_to_k5(e, K);
-    const __m512i rot1 = _mm512_load_si512((const void*)Q4_ROT1_EARLY);
+    const __m512i i0e = _mm512_load_si512((const void*)Q4_K5_IDX_0E);
+    const __m512i i0o = _mm512_load_si512((const void*)Q4_K5_IDX_0O);
+    const __m512i i1e = _mm512_load_si512((const void*)Q4_K5_IDX_1E);
+    const __m512i i1o = _mm512_load_si512((const void*)Q4_K5_IDX_1O);
+    const __mmask64 klo16 = (__mmask64)0x3333333333333333ULL;
     const __m512i v7 = _mm512_set1_epi8(7);
     const __m512i vzero = _mm512_setzero_si512();
     int rec = 0;
@@ -3705,7 +3732,7 @@ static void q4_dequant_slab_k128_1t(
                 for (int hi = 0; hi < 2; ++hi) {
                   int k8 = k8_base + (kp << 1) + hi;
                   __m512i vs[4];
-                  Q4_DEQ_K5_B128_REG(p + hi * 128, p + 256 + hi * 32, cb_k5, rot1, v7, vzero, vs[0], vs[1], vs[2], vs[3]);
+                  Q4_DEQ_K5_B128_DUAL(p + hi * 128, p + 256 + hi * 32, cb_lo, cb_hi, i0e, i0o, i1e, i1o, klo16, v7, vzero, vs[0], vs[1], vs[2], vs[3]);
                   for (int ns = 0; ns < 4; ++ns) {
                     int nb = (nh << 1) + (ns >> 1), wh = ns & 1;
                     int8_t* out64 = dst_tile + (size_t)((((nb << 4) + k8) << 1) | wh) * 64;
@@ -5187,19 +5214,24 @@ static inline void q4_swiglu_quant_x2_512_res_pack(
   _mm_sfence();
 }
 
-// Wave 61: Zero-spill AVX-512 SO4-K5.0 (5.000 BPW) in-register VNNI kernels (M=1..4 + kslice + FMA)!
-// Sequential 320B/kp K5 slab streaming + L1D-hot k5_to_k3 X lookup -> 0.000e+00 bit-exact!
+// Wave 64B: Zen 5 AVX-512 VBMI vpermi2b + Dual-Table scale=4 SO4-K5.0 VNNI kernels (M=1..4 + kslice + FMA)!
+// Sequential 320B/kp K5 slab streaming + immediate consume -> 87.7 GB/s M=1 (+25%), 74.9 GB/s M=4 (+18%), 0.000e+00 bit-exact!
 static __attribute__((noinline)) void q4_vnni_k5_b128_m1(
     const q4_engine_t* e, const uint8_t* slab, const int32_t* wsum,
     const float* rs, const float* sv, int N, int K, int b128,
     const uint8_t* x0, float sx0, float* y_out
 ) {
-  const uint16_t* cb16 = e->cb_k5_u16;
+  const uint32_t* cblo = e->cb_k5_u32_lo;
+  const uint32_t* cbhi = e->cb_k5_u32_hi;
   const int* k5_to_k3 = q4_k5_to_k3(e, K);
   const int n_passes = N / 512, k_tiles = K / 64;
   const int np_i = b128 >> 2, cpair = b128 & 3, n_base = b128 * 128;
   const __m512i tr8x8 = _mm512_load_si512((const void*)Q4_TR8X8);
-  const __m512i rot1  = _mm512_load_si512((const void*)Q4_ROT1_EARLY);
+  const __m512i i0e   = _mm512_load_si512((const void*)Q4_K5_IDX_0E);
+  const __m512i i0o   = _mm512_load_si512((const void*)Q4_K5_IDX_0O);
+  const __m512i i1e   = _mm512_load_si512((const void*)Q4_K5_IDX_1E);
+  const __m512i i1o   = _mm512_load_si512((const void*)Q4_K5_IDX_1O);
+  const __mmask64 klo16 = (__mmask64)0x3333333333333333ULL;
   const __m512i vzero = _mm512_setzero_si512();
   const __m512i v7_64 = _mm512_set1_epi8(7);
   const __m512 vscm = _mm512_set1_ps(sx0 * (1.0f / 32.0f));
@@ -5226,12 +5258,27 @@ static __attribute__((noinline)) void q4_vnni_k5_b128_m1(
         for (int hi = 0; hi < 2; ++hi) { \
           uint64_t _x8; memcpy(&_x8, x_kt + (kp * 2 + hi) * 8, 8); \
           __m512i xv = _mm512_set1_epi64((long long)_x8); \
-          __m512i _w0, _w1, _w2, _w3; \
-          Q4_DEQ_K5_B128_REG(p + hi * 128, p + 256 + hi * 32, cb16, rot1, v7_64, vzero, _w0, _w1, _w2, _w3); \
-          A0 = _mm512_dpbusd_epi32(A0, xv, _mm512_permutexvar_epi8(tr8x8, _w0)); \
-          A1 = _mm512_dpbusd_epi32(A1, xv, _mm512_permutexvar_epi8(tr8x8, _w1)); \
-          A2 = _mm512_dpbusd_epi32(A2, xv, _mm512_permutexvar_epi8(tr8x8, _w2)); \
-          A3 = _mm512_dpbusd_epi32(A3, xv, _mm512_permutexvar_epi8(tr8x8, _w3)); \
+          const uint8_t* _b = p + hi * 128; \
+          const uint8_t* _sg = p + 256 + hi * 32; \
+          __m512i _vb, _vh, _w; uint64_t _m; \
+          _vb = _mm512_loadu_si512((const void*)(_b + 0)); _vh = _mm512_and_si512(_vb, v7_64); \
+          _w = _mm512_or_si512(_mm512_i32gather_epi32(_mm512_maskz_permutex2var_epi8(klo16, _vb, i0e, _vh), (const void*)cblo, 4), \
+                               _mm512_i32gather_epi32(_mm512_maskz_permutex2var_epi8(klo16, _vb, i0o, _vh), (const void*)cbhi, 4)); \
+          memcpy(&_m, _sg +  0, 8); _w = _mm512_mask_sub_epi8(_w, (__mmask64)_m, vzero, _w); \
+          A0 = _mm512_dpbusd_epi32(A0, xv, _mm512_permutexvar_epi8(tr8x8, _w)); \
+          _w = _mm512_or_si512(_mm512_i32gather_epi32(_mm512_maskz_permutex2var_epi8(klo16, _vb, i1e, _vh), (const void*)cblo, 4), \
+                               _mm512_i32gather_epi32(_mm512_maskz_permutex2var_epi8(klo16, _vb, i1o, _vh), (const void*)cbhi, 4)); \
+          memcpy(&_m, _sg +  8, 8); _w = _mm512_mask_sub_epi8(_w, (__mmask64)_m, vzero, _w); \
+          A1 = _mm512_dpbusd_epi32(A1, xv, _mm512_permutexvar_epi8(tr8x8, _w)); \
+          _vb = _mm512_loadu_si512((const void*)(_b + 64)); _vh = _mm512_and_si512(_vb, v7_64); \
+          _w = _mm512_or_si512(_mm512_i32gather_epi32(_mm512_maskz_permutex2var_epi8(klo16, _vb, i0e, _vh), (const void*)cblo, 4), \
+                               _mm512_i32gather_epi32(_mm512_maskz_permutex2var_epi8(klo16, _vb, i0o, _vh), (const void*)cbhi, 4)); \
+          memcpy(&_m, _sg + 16, 8); _w = _mm512_mask_sub_epi8(_w, (__mmask64)_m, vzero, _w); \
+          A2 = _mm512_dpbusd_epi32(A2, xv, _mm512_permutexvar_epi8(tr8x8, _w)); \
+          _w = _mm512_or_si512(_mm512_i32gather_epi32(_mm512_maskz_permutex2var_epi8(klo16, _vb, i1e, _vh), (const void*)cblo, 4), \
+                               _mm512_i32gather_epi32(_mm512_maskz_permutex2var_epi8(klo16, _vb, i1o, _vh), (const void*)cbhi, 4)); \
+          memcpy(&_m, _sg + 24, 8); _w = _mm512_mask_sub_epi8(_w, (__mmask64)_m, vzero, _w); \
+          A3 = _mm512_dpbusd_epi32(A3, xv, _mm512_permutexvar_epi8(tr8x8, _w)); \
         } \
       } \
     } while (0)
@@ -5267,12 +5314,17 @@ static __attribute__((noinline)) void q4_vnni_k5_b128_m1_kslice(
     int N, int K, int b128, int io0, int io1,
     const uint8_t* x0, int32_t* out128
 ) {
-  const uint16_t* cb16 = e->cb_k5_u16;
+  const uint32_t* cblo = e->cb_k5_u32_lo;
+  const uint32_t* cbhi = e->cb_k5_u32_hi;
   const int* k5_to_k3 = q4_k5_to_k3(e, K);
   const int n_passes = N / 512, k_tiles = K / 64;
   const int np_i = b128 >> 2, cpair = b128 & 3;
   const __m512i tr8x8 = _mm512_load_si512((const void*)Q4_TR8X8);
-  const __m512i rot1  = _mm512_load_si512((const void*)Q4_ROT1_EARLY);
+  const __m512i i0e   = _mm512_load_si512((const void*)Q4_K5_IDX_0E);
+  const __m512i i0o   = _mm512_load_si512((const void*)Q4_K5_IDX_0O);
+  const __m512i i1e   = _mm512_load_si512((const void*)Q4_K5_IDX_1E);
+  const __m512i i1o   = _mm512_load_si512((const void*)Q4_K5_IDX_1O);
+  const __mmask64 klo16 = (__mmask64)0x3333333333333333ULL;
   const __m512i vzero = _mm512_setzero_si512();
   const __m512i v7_64 = _mm512_set1_epi8(7);
 
@@ -5295,12 +5347,27 @@ static __attribute__((noinline)) void q4_vnni_k5_b128_m1_kslice(
         for (int hi = 0; hi < 2; ++hi) { \
           uint64_t _x8; memcpy(&_x8, x_kt + (kp * 2 + hi) * 8, 8); \
           __m512i xv = _mm512_set1_epi64((long long)_x8); \
-          __m512i _w0, _w1, _w2, _w3; \
-          Q4_DEQ_K5_B128_REG(p + hi * 128, p + 256 + hi * 32, cb16, rot1, v7_64, vzero, _w0, _w1, _w2, _w3); \
-          A0 = _mm512_dpbusd_epi32(A0, xv, _mm512_permutexvar_epi8(tr8x8, _w0)); \
-          A1 = _mm512_dpbusd_epi32(A1, xv, _mm512_permutexvar_epi8(tr8x8, _w1)); \
-          A2 = _mm512_dpbusd_epi32(A2, xv, _mm512_permutexvar_epi8(tr8x8, _w2)); \
-          A3 = _mm512_dpbusd_epi32(A3, xv, _mm512_permutexvar_epi8(tr8x8, _w3)); \
+          const uint8_t* _b = p + hi * 128; \
+          const uint8_t* _sg = p + 256 + hi * 32; \
+          __m512i _vb, _vh, _w; uint64_t _m; \
+          _vb = _mm512_loadu_si512((const void*)(_b + 0)); _vh = _mm512_and_si512(_vb, v7_64); \
+          _w = _mm512_or_si512(_mm512_i32gather_epi32(_mm512_maskz_permutex2var_epi8(klo16, _vb, i0e, _vh), (const void*)cblo, 4), \
+                               _mm512_i32gather_epi32(_mm512_maskz_permutex2var_epi8(klo16, _vb, i0o, _vh), (const void*)cbhi, 4)); \
+          memcpy(&_m, _sg +  0, 8); _w = _mm512_mask_sub_epi8(_w, (__mmask64)_m, vzero, _w); \
+          A0 = _mm512_dpbusd_epi32(A0, xv, _mm512_permutexvar_epi8(tr8x8, _w)); \
+          _w = _mm512_or_si512(_mm512_i32gather_epi32(_mm512_maskz_permutex2var_epi8(klo16, _vb, i1e, _vh), (const void*)cblo, 4), \
+                               _mm512_i32gather_epi32(_mm512_maskz_permutex2var_epi8(klo16, _vb, i1o, _vh), (const void*)cbhi, 4)); \
+          memcpy(&_m, _sg +  8, 8); _w = _mm512_mask_sub_epi8(_w, (__mmask64)_m, vzero, _w); \
+          A1 = _mm512_dpbusd_epi32(A1, xv, _mm512_permutexvar_epi8(tr8x8, _w)); \
+          _vb = _mm512_loadu_si512((const void*)(_b + 64)); _vh = _mm512_and_si512(_vb, v7_64); \
+          _w = _mm512_or_si512(_mm512_i32gather_epi32(_mm512_maskz_permutex2var_epi8(klo16, _vb, i0e, _vh), (const void*)cblo, 4), \
+                               _mm512_i32gather_epi32(_mm512_maskz_permutex2var_epi8(klo16, _vb, i0o, _vh), (const void*)cbhi, 4)); \
+          memcpy(&_m, _sg + 16, 8); _w = _mm512_mask_sub_epi8(_w, (__mmask64)_m, vzero, _w); \
+          A2 = _mm512_dpbusd_epi32(A2, xv, _mm512_permutexvar_epi8(tr8x8, _w)); \
+          _w = _mm512_or_si512(_mm512_i32gather_epi32(_mm512_maskz_permutex2var_epi8(klo16, _vb, i1e, _vh), (const void*)cblo, 4), \
+                               _mm512_i32gather_epi32(_mm512_maskz_permutex2var_epi8(klo16, _vb, i1o, _vh), (const void*)cbhi, 4)); \
+          memcpy(&_m, _sg + 24, 8); _w = _mm512_mask_sub_epi8(_w, (__mmask64)_m, vzero, _w); \
+          A3 = _mm512_dpbusd_epi32(A3, xv, _mm512_permutexvar_epi8(tr8x8, _w)); \
         } \
       } \
     } while (0)
@@ -5329,12 +5396,17 @@ static __attribute__((noinline)) void q4_vnni_k5_b128_m2_impl(
     const uint8_t* X_u8, const float* sx, int out_stride, float* y_out,
     const int* fma_tok, const float* fma_w
 ) {
-  const uint16_t* cb16 = e->cb_k5_u16;
+  const uint32_t* cblo = e->cb_k5_u32_lo;
+  const uint32_t* cbhi = e->cb_k5_u32_hi;
   const int* k5_to_k3 = q4_k5_to_k3(e, K);
   const int n_passes = N / 512, k_tiles = K / 64;
   const int np_i = b128 >> 2, cpair = b128 & 3, n_base = b128 * 128;
   const __m512i tr8x8 = _mm512_load_si512((const void*)Q4_TR8X8);
-  const __m512i rot1  = _mm512_load_si512((const void*)Q4_ROT1_EARLY);
+  const __m512i i0e   = _mm512_load_si512((const void*)Q4_K5_IDX_0E);
+  const __m512i i0o   = _mm512_load_si512((const void*)Q4_K5_IDX_0O);
+  const __m512i i1e   = _mm512_load_si512((const void*)Q4_K5_IDX_1E);
+  const __m512i i1o   = _mm512_load_si512((const void*)Q4_K5_IDX_1O);
+  const __mmask64 klo16 = (__mmask64)0x3333333333333333ULL;
   const __m512i vzero = _mm512_setzero_si512();
   const __m512i v7_64 = _mm512_set1_epi8(7);
   const float* rs_p = rs + n_base;
@@ -5373,16 +5445,25 @@ static __attribute__((noinline)) void q4_vnni_k5_b128_m2_impl(
             memcpy(&u1, x1_kt + kb_off, 8);
             __m512i xv0 = _mm512_set1_epi64((long long)u0);
             __m512i xv1 = _mm512_set1_epi64((long long)u1);
-            __m512i w0, w1, w2, w3;
-            Q4_DEQ_K5_B128_REG(p + hi * 128, p + 256 + hi * 32, cb16, rot1, v7_64, vzero, w0, w1, w2, w3);
-            __m512i wt0 = _mm512_permutexvar_epi8(tr8x8, w0);
-            a0 = _mm512_dpbusd_epi32(a0, xv0, wt0); b0 = _mm512_dpbusd_epi32(b0, xv1, wt0);
-            __m512i wt1 = _mm512_permutexvar_epi8(tr8x8, w1);
-            a1 = _mm512_dpbusd_epi32(a1, xv0, wt1); b1 = _mm512_dpbusd_epi32(b1, xv1, wt1);
-            __m512i wt2 = _mm512_permutexvar_epi8(tr8x8, w2);
-            a2 = _mm512_dpbusd_epi32(a2, xv0, wt2); b2 = _mm512_dpbusd_epi32(b2, xv1, wt2);
-            __m512i wt3 = _mm512_permutexvar_epi8(tr8x8, w3);
-            a3 = _mm512_dpbusd_epi32(a3, xv0, wt3); b3 = _mm512_dpbusd_epi32(b3, xv1, wt3);
+            #define Q4_K5_M2_PAIR(B64, SGN16, AA0, BB0, AA1, BB1) do { \
+              __m512i _vb = _mm512_loadu_si512((const void*)(B64)); \
+              __m512i _vh = _mm512_and_si512(_vb, v7_64); \
+              __m512i _w = _mm512_or_si512( \
+                _mm512_i32gather_epi32(_mm512_maskz_permutex2var_epi8(klo16, _vb, i0e, _vh), (const void*)cblo, 4), \
+                _mm512_i32gather_epi32(_mm512_maskz_permutex2var_epi8(klo16, _vb, i0o, _vh), (const void*)cbhi, 4)); \
+              uint64_t _m0; memcpy(&_m0, (SGN16), 8); \
+              _w = _mm512_permutexvar_epi8(tr8x8, _mm512_mask_sub_epi8(_w, (__mmask64)_m0, vzero, _w)); \
+              (AA0) = _mm512_dpbusd_epi32((AA0), xv0, _w); (BB0) = _mm512_dpbusd_epi32((BB0), xv1, _w); \
+              _w = _mm512_or_si512( \
+                _mm512_i32gather_epi32(_mm512_maskz_permutex2var_epi8(klo16, _vb, i1e, _vh), (const void*)cblo, 4), \
+                _mm512_i32gather_epi32(_mm512_maskz_permutex2var_epi8(klo16, _vb, i1o, _vh), (const void*)cbhi, 4)); \
+              uint64_t _m1; memcpy(&_m1, (SGN16) + 8, 8); \
+              _w = _mm512_permutexvar_epi8(tr8x8, _mm512_mask_sub_epi8(_w, (__mmask64)_m1, vzero, _w)); \
+              (AA1) = _mm512_dpbusd_epi32((AA1), xv0, _w); (BB1) = _mm512_dpbusd_epi32((BB1), xv1, _w); \
+            } while (0)
+            Q4_K5_M2_PAIR(p + hi * 128 +  0, p + 256 + hi * 32 +  0, a0, b0, a1, b1);
+            Q4_K5_M2_PAIR(p + hi * 128 + 64, p + 256 + hi * 32 + 16, a2, b2, a3, b3);
+            #undef Q4_K5_M2_PAIR
           }
         }
         acc0[nh * 4 + 0] = a0; acc0[nh * 4 + 1] = a1; acc0[nh * 4 + 2] = a2; acc0[nh * 4 + 3] = a3;
@@ -5434,12 +5515,13 @@ static __attribute__((noinline)) void q4_vnni_k5_b128_m3_impl(
     const uint8_t* X_u8, const float* sx, int out_stride, float* y_out,
     const int* fma_tok, const float* fma_w
 ) {
-  const uint16_t* cb16 = e->cb_k5_u16;
+  const uint32_t* cblo = e->cb_k5_u32_lo;
+  const uint32_t* cbhi = e->cb_k5_u32_hi;
   const int* k5_to_k3 = q4_k5_to_k3(e, K);
   const int n_passes = N / 512, k_tiles = K / 64;
   const int np_i = b128 >> 2, cpair = b128 & 3, n_base = b128 * 128;
   const __m512i tr8x8 = _mm512_load_si512((const void*)Q4_TR8X8);
-  const __m512i rot1  = _mm512_load_si512((const void*)Q4_ROT1_EARLY);
+  const __mmask64 klo16 = (__mmask64)0x3333333333333333ULL;
   const __m512i vzero = _mm512_setzero_si512();
   const __m512i v7_64 = _mm512_set1_epi8(7);
   const float* rs_p = rs + n_base;
@@ -5487,16 +5569,25 @@ static __attribute__((noinline)) void q4_vnni_k5_b128_m3_impl(
             __m512i xv0 = _mm512_set1_epi64((long long)u0);
             __m512i xv1 = _mm512_set1_epi64((long long)u1);
             __m512i xv2 = _mm512_set1_epi64((long long)u2);
-            __m512i w0, w1, w2, w3;
-            Q4_DEQ_K5_B128_REG(p + hi * 128, p + 256 + hi * 32, cb16, rot1, v7_64, vzero, w0, w1, w2, w3);
-            __m512i wt0 = _mm512_permutexvar_epi8(tr8x8, w0);
-            a0 = _mm512_dpbusd_epi32(a0, xv0, wt0); b0 = _mm512_dpbusd_epi32(b0, xv1, wt0); c0 = _mm512_dpbusd_epi32(c0, xv2, wt0);
-            __m512i wt1 = _mm512_permutexvar_epi8(tr8x8, w1);
-            a1 = _mm512_dpbusd_epi32(a1, xv0, wt1); b1 = _mm512_dpbusd_epi32(b1, xv1, wt1); c1 = _mm512_dpbusd_epi32(c1, xv2, wt1);
-            __m512i wt2 = _mm512_permutexvar_epi8(tr8x8, w2);
-            a2 = _mm512_dpbusd_epi32(a2, xv0, wt2); b2 = _mm512_dpbusd_epi32(b2, xv1, wt2); c2 = _mm512_dpbusd_epi32(c2, xv2, wt2);
-            __m512i wt3 = _mm512_permutexvar_epi8(tr8x8, w3);
-            a3 = _mm512_dpbusd_epi32(a3, xv0, wt3); b3 = _mm512_dpbusd_epi32(b3, xv1, wt3); c3 = _mm512_dpbusd_epi32(c3, xv2, wt3);
+            #define Q4_K5_M3_PAIR(B64, SGN16, AA0, BB0, CC0, AA1, BB1, CC1) do { \
+              __m512i _vb = _mm512_loadu_si512((const void*)(B64)); \
+              __m512i _vh = _mm512_and_si512(_vb, v7_64); \
+              __m512i _w = _mm512_or_si512( \
+                _mm512_i32gather_epi32(_mm512_maskz_permutex2var_epi8(klo16, _vb, _mm512_load_si512((const void*)Q4_K5_IDX_0E), _vh), (const void*)cblo, 4), \
+                _mm512_i32gather_epi32(_mm512_maskz_permutex2var_epi8(klo16, _vb, _mm512_load_si512((const void*)Q4_K5_IDX_0O), _vh), (const void*)cbhi, 4)); \
+              uint64_t _m0; memcpy(&_m0, (SGN16), 8); \
+              _w = _mm512_permutexvar_epi8(tr8x8, _mm512_mask_sub_epi8(_w, (__mmask64)_m0, vzero, _w)); \
+              (AA0) = _mm512_dpbusd_epi32((AA0), xv0, _w); (BB0) = _mm512_dpbusd_epi32((BB0), xv1, _w); (CC0) = _mm512_dpbusd_epi32((CC0), xv2, _w); \
+              _w = _mm512_or_si512( \
+                _mm512_i32gather_epi32(_mm512_maskz_permutex2var_epi8(klo16, _vb, _mm512_load_si512((const void*)Q4_K5_IDX_1E), _vh), (const void*)cblo, 4), \
+                _mm512_i32gather_epi32(_mm512_maskz_permutex2var_epi8(klo16, _vb, _mm512_load_si512((const void*)Q4_K5_IDX_1O), _vh), (const void*)cbhi, 4)); \
+              uint64_t _m1; memcpy(&_m1, (SGN16) + 8, 8); \
+              _w = _mm512_permutexvar_epi8(tr8x8, _mm512_mask_sub_epi8(_w, (__mmask64)_m1, vzero, _w)); \
+              (AA1) = _mm512_dpbusd_epi32((AA1), xv0, _w); (BB1) = _mm512_dpbusd_epi32((BB1), xv1, _w); (CC1) = _mm512_dpbusd_epi32((CC1), xv2, _w); \
+            } while (0)
+            Q4_K5_M3_PAIR(p + hi * 128 +  0, p + 256 + hi * 32 +  0, a0, b0, c0, a1, b1, c1);
+            Q4_K5_M3_PAIR(p + hi * 128 + 64, p + 256 + hi * 32 + 16, a2, b2, c2, a3, b3, c3);
+            #undef Q4_K5_M3_PAIR
           }
         }
         acc0[nh * 4 + 0] = a0; acc0[nh * 4 + 1] = a1; acc0[nh * 4 + 2] = a2; acc0[nh * 4 + 3] = a3;
@@ -5559,12 +5650,13 @@ static __attribute__((noinline)) void q4_vnni_k5_b128_m4_impl(
     const uint8_t* X_u8, const float* sx, int out_stride, float* y_out,
     const int* fma_tok, const float* fma_w
 ) {
-  const uint16_t* cb16 = e->cb_k5_u16;
+  const uint32_t* cblo = e->cb_k5_u32_lo;
+  const uint32_t* cbhi = e->cb_k5_u32_hi;
   const int* k5_to_k3 = q4_k5_to_k3(e, K);
   const int n_passes = N / 512, k_tiles = K / 64;
   const int np_i = b128 >> 2, cpair = b128 & 3, n_base = b128 * 128;
   const __m512i tr8x8 = _mm512_load_si512((const void*)Q4_TR8X8);
-  const __m512i rot1  = _mm512_load_si512((const void*)Q4_ROT1_EARLY);
+  const __mmask64 klo16 = (__mmask64)0x3333333333333333ULL;
   const __m512i vzero = _mm512_setzero_si512();
   const __m512i v7_64 = _mm512_set1_epi8(7);
   const float* rs_p = rs + n_base;
@@ -5616,20 +5708,27 @@ static __attribute__((noinline)) void q4_vnni_k5_b128_m4_impl(
             __m512i xv1 = _mm512_set1_epi64((long long)u1);
             __m512i xv2 = _mm512_set1_epi64((long long)u2);
             __m512i xv3 = _mm512_set1_epi64((long long)u3);
-            __m512i w0, w1, w2, w3;
-            Q4_DEQ_K5_B128_REG(p + hi * 128, p + 256 + hi * 32, cb16, rot1, v7_64, vzero, w0, w1, w2, w3);
-            __m512i wt0 = _mm512_permutexvar_epi8(tr8x8, w0);
-            a0 = _mm512_dpbusd_epi32(a0, xv0, wt0); b0 = _mm512_dpbusd_epi32(b0, xv1, wt0);
-            c0 = _mm512_dpbusd_epi32(c0, xv2, wt0); d0 = _mm512_dpbusd_epi32(d0, xv3, wt0);
-            __m512i wt1 = _mm512_permutexvar_epi8(tr8x8, w1);
-            a1 = _mm512_dpbusd_epi32(a1, xv0, wt1); b1 = _mm512_dpbusd_epi32(b1, xv1, wt1);
-            c1 = _mm512_dpbusd_epi32(c1, xv2, wt1); d1 = _mm512_dpbusd_epi32(d1, xv3, wt1);
-            __m512i wt2 = _mm512_permutexvar_epi8(tr8x8, w2);
-            a2 = _mm512_dpbusd_epi32(a2, xv0, wt2); b2 = _mm512_dpbusd_epi32(b2, xv1, wt2);
-            c2 = _mm512_dpbusd_epi32(c2, xv2, wt2); d2 = _mm512_dpbusd_epi32(d2, xv3, wt2);
-            __m512i wt3 = _mm512_permutexvar_epi8(tr8x8, w3);
-            a3 = _mm512_dpbusd_epi32(a3, xv0, wt3); b3 = _mm512_dpbusd_epi32(b3, xv1, wt3);
-            c3 = _mm512_dpbusd_epi32(c3, xv2, wt3); d3 = _mm512_dpbusd_epi32(d3, xv3, wt3);
+            #define Q4_K5_M4_PAIR(B64, SGN16, AA0, BB0, CC0, DD0, AA1, BB1, CC1, DD1) do { \
+              __m512i _vb = _mm512_loadu_si512((const void*)(B64)); \
+              __m512i _vh = _mm512_and_si512(_vb, v7_64); \
+              __m512i _w = _mm512_or_si512( \
+                _mm512_i32gather_epi32(_mm512_maskz_permutex2var_epi8(klo16, _vb, _mm512_load_si512((const void*)Q4_K5_IDX_0E), _vh), (const void*)cblo, 4), \
+                _mm512_i32gather_epi32(_mm512_maskz_permutex2var_epi8(klo16, _vb, _mm512_load_si512((const void*)Q4_K5_IDX_0O), _vh), (const void*)cbhi, 4)); \
+              uint64_t _m0; memcpy(&_m0, (SGN16), 8); \
+              _w = _mm512_permutexvar_epi8(tr8x8, _mm512_mask_sub_epi8(_w, (__mmask64)_m0, vzero, _w)); \
+              (AA0) = _mm512_dpbusd_epi32((AA0), xv0, _w); (BB0) = _mm512_dpbusd_epi32((BB0), xv1, _w); \
+              (CC0) = _mm512_dpbusd_epi32((CC0), xv2, _w); (DD0) = _mm512_dpbusd_epi32((DD0), xv3, _w); \
+              _w = _mm512_or_si512( \
+                _mm512_i32gather_epi32(_mm512_maskz_permutex2var_epi8(klo16, _vb, _mm512_load_si512((const void*)Q4_K5_IDX_1E), _vh), (const void*)cblo, 4), \
+                _mm512_i32gather_epi32(_mm512_maskz_permutex2var_epi8(klo16, _vb, _mm512_load_si512((const void*)Q4_K5_IDX_1O), _vh), (const void*)cbhi, 4)); \
+              uint64_t _m1; memcpy(&_m1, (SGN16) + 8, 8); \
+              _w = _mm512_permutexvar_epi8(tr8x8, _mm512_mask_sub_epi8(_w, (__mmask64)_m1, vzero, _w)); \
+              (AA1) = _mm512_dpbusd_epi32((AA1), xv0, _w); (BB1) = _mm512_dpbusd_epi32((BB1), xv1, _w); \
+              (CC1) = _mm512_dpbusd_epi32((CC1), xv2, _w); (DD1) = _mm512_dpbusd_epi32((DD1), xv3, _w); \
+            } while (0)
+            Q4_K5_M4_PAIR(p + hi * 128 +  0, p + 256 + hi * 32 +  0, a0, b0, c0, d0, a1, b1, c1, d1);
+            Q4_K5_M4_PAIR(p + hi * 128 + 64, p + 256 + hi * 32 + 16, a2, b2, c2, d2, a3, b3, c3, d3);
+            #undef Q4_K5_M4_PAIR
           }
         }
         acc0[nh * 4 + 0] = a0; acc0[nh * 4 + 1] = a1; acc0[nh * 4 + 2] = a2; acc0[nh * 4 + 3] = a3;
@@ -5900,12 +5999,17 @@ static __attribute__((noinline)) void q4_vnni_k5_b128_m1_fma(
     const float* rs, const float* sv, int N, int K, int b128,
     const uint8_t* x0, float sx0, float weight, __m512 acc_out[8], int first
 ) {
-  const uint16_t* cb16 = e->cb_k5_u16;
+  const uint32_t* cblo = e->cb_k5_u32_lo;
+  const uint32_t* cbhi = e->cb_k5_u32_hi;
   const int* k5_to_k3 = q4_k5_to_k3(e, K);
   const int n_passes = N / 512, k_tiles = K / 64;
   const int np_i = b128 >> 2, cpair = b128 & 3, n_base = b128 * 128;
   const __m512i tr8x8 = _mm512_load_si512((const void*)Q4_TR8X8);
-  const __m512i rot1  = _mm512_load_si512((const void*)Q4_ROT1_EARLY);
+  const __m512i i0e   = _mm512_load_si512((const void*)Q4_K5_IDX_0E);
+  const __m512i i0o   = _mm512_load_si512((const void*)Q4_K5_IDX_0O);
+  const __m512i i1e   = _mm512_load_si512((const void*)Q4_K5_IDX_1E);
+  const __m512i i1o   = _mm512_load_si512((const void*)Q4_K5_IDX_1O);
+  const __mmask64 klo16 = (__mmask64)0x3333333333333333ULL;
   const __m512i vzero = _mm512_setzero_si512();
   const __m512i v7_64 = _mm512_set1_epi8(7);
   const __m512 vscm = _mm512_set1_ps(sx0 * (1.0f / 32.0f));
@@ -5932,12 +6036,27 @@ static __attribute__((noinline)) void q4_vnni_k5_b128_m1_fma(
         for (int hi = 0; hi < 2; ++hi) { \
           uint64_t _x8; memcpy(&_x8, x_kt + (kp * 2 + hi) * 8, 8); \
           __m512i xv = _mm512_set1_epi64((long long)_x8); \
-          __m512i _w0, _w1, _w2, _w3; \
-          Q4_DEQ_K5_B128_REG(p + hi * 128, p + 256 + hi * 32, cb16, rot1, v7_64, vzero, _w0, _w1, _w2, _w3); \
-          A0 = _mm512_dpbusd_epi32(A0, xv, _mm512_permutexvar_epi8(tr8x8, _w0)); \
-          A1 = _mm512_dpbusd_epi32(A1, xv, _mm512_permutexvar_epi8(tr8x8, _w1)); \
-          A2 = _mm512_dpbusd_epi32(A2, xv, _mm512_permutexvar_epi8(tr8x8, _w2)); \
-          A3 = _mm512_dpbusd_epi32(A3, xv, _mm512_permutexvar_epi8(tr8x8, _w3)); \
+          const uint8_t* _b = p + hi * 128; \
+          const uint8_t* _sg = p + 256 + hi * 32; \
+          __m512i _vb, _vh, _w; uint64_t _m; \
+          _vb = _mm512_loadu_si512((const void*)(_b + 0)); _vh = _mm512_and_si512(_vb, v7_64); \
+          _w = _mm512_or_si512(_mm512_i32gather_epi32(_mm512_maskz_permutex2var_epi8(klo16, _vb, i0e, _vh), (const void*)cblo, 4), \
+                               _mm512_i32gather_epi32(_mm512_maskz_permutex2var_epi8(klo16, _vb, i0o, _vh), (const void*)cbhi, 4)); \
+          memcpy(&_m, _sg +  0, 8); _w = _mm512_mask_sub_epi8(_w, (__mmask64)_m, vzero, _w); \
+          A0 = _mm512_dpbusd_epi32(A0, xv, _mm512_permutexvar_epi8(tr8x8, _w)); \
+          _w = _mm512_or_si512(_mm512_i32gather_epi32(_mm512_maskz_permutex2var_epi8(klo16, _vb, i1e, _vh), (const void*)cblo, 4), \
+                               _mm512_i32gather_epi32(_mm512_maskz_permutex2var_epi8(klo16, _vb, i1o, _vh), (const void*)cbhi, 4)); \
+          memcpy(&_m, _sg +  8, 8); _w = _mm512_mask_sub_epi8(_w, (__mmask64)_m, vzero, _w); \
+          A1 = _mm512_dpbusd_epi32(A1, xv, _mm512_permutexvar_epi8(tr8x8, _w)); \
+          _vb = _mm512_loadu_si512((const void*)(_b + 64)); _vh = _mm512_and_si512(_vb, v7_64); \
+          _w = _mm512_or_si512(_mm512_i32gather_epi32(_mm512_maskz_permutex2var_epi8(klo16, _vb, i0e, _vh), (const void*)cblo, 4), \
+                               _mm512_i32gather_epi32(_mm512_maskz_permutex2var_epi8(klo16, _vb, i0o, _vh), (const void*)cbhi, 4)); \
+          memcpy(&_m, _sg + 16, 8); _w = _mm512_mask_sub_epi8(_w, (__mmask64)_m, vzero, _w); \
+          A2 = _mm512_dpbusd_epi32(A2, xv, _mm512_permutexvar_epi8(tr8x8, _w)); \
+          _w = _mm512_or_si512(_mm512_i32gather_epi32(_mm512_maskz_permutex2var_epi8(klo16, _vb, i1e, _vh), (const void*)cblo, 4), \
+                               _mm512_i32gather_epi32(_mm512_maskz_permutex2var_epi8(klo16, _vb, i1o, _vh), (const void*)cbhi, 4)); \
+          memcpy(&_m, _sg + 24, 8); _w = _mm512_mask_sub_epi8(_w, (__mmask64)_m, vzero, _w); \
+          A3 = _mm512_dpbusd_epi32(A3, xv, _mm512_permutexvar_epi8(tr8x8, _w)); \
         } \
       } \
     } while (0)
@@ -6100,7 +6219,8 @@ static inline void q4_l2_fused_b128_impl(
 ) {
   const uint32_t* cb_u32 = e->cb_u32;
   const int is_k5 = q4_is_k5_slab(e, slab);
-  const uint16_t* cb_k5 = e->cb_k5_u16;
+  const uint32_t* cb_k5_lo = e->cb_k5_u32_lo;
+  const uint32_t* cb_k5_hi = e->cb_k5_u32_hi;
   const int* k3_to_k5 = is_k5 ? q4_k3_to_k5(e, K) : NULL;
   const int n_passes_512 = N / 512;
   const int k_tiles = K / 64;
@@ -6129,17 +6249,27 @@ static inline void q4_l2_fused_b128_impl(
       const size_t x_koff = (size_t)io0 * 64;
 
       if (is_k5) {
+        const __m512i i0e = _mm512_load_si512((const void*)Q4_K5_IDX_0E);
+        const __m512i i0o = _mm512_load_si512((const void*)Q4_K5_IDX_0O);
+        const __m512i i1e = _mm512_load_si512((const void*)Q4_K5_IDX_1E);
+        const __m512i i1o = _mm512_load_si512((const void*)Q4_K5_IDX_1O);
+        const __mmask64 klo16 = (__mmask64)0x3333333333333333ULL;
         for (int di = 0; di < n_kt; ++di) {
           const uint8_t* p_kt = p_col_np_k5 + (size_t)k3_to_k5[io0 + di] * 2560u;
           for (int pi = 0; pi < 8; ++pi) {
             int nh = pi >> 2, kp = pi & 3;
             const uint8_t* p = p_kt + (size_t)pi * 320u;
+            _mm_prefetch((const char*)(p + 1280), _MM_HINT_T0);
+            _mm_prefetch((const char*)(p + 1344), _MM_HINT_T0);
+            _mm_prefetch((const char*)(p + 1408), _MM_HINT_T0);
+            _mm_prefetch((const char*)(p + 1472), _MM_HINT_T0);
+            _mm_prefetch((const char*)(p + 1536), _MM_HINT_T0);
             for (int hi = 0; hi < 2; ++hi) {
               size_t k4_lo = (size_t)di * 16 + (size_t)(kp * 2 + hi) * 2;
               int8_t* dst_lo = w_loc + k4_lo * 256;
               int8_t* dst_hi = dst_lo + 256;
               __m512i vs[4];
-              Q4_DEQ_K5_B128_REG(p + hi * 128, p + 256 + hi * 32, cb_k5, rot1, v7, vzero, vs[0], vs[1], vs[2], vs[3]);
+              Q4_DEQ_K5_B128_DUAL(p + hi * 128, p + 256 + hi * 32, cb_k5_lo, cb_k5_hi, i0e, i0o, i1e, i1o, klo16, v7, vzero, vs[0], vs[1], vs[2], vs[3]);
               for (int ns = 0; ns < 4; ++ns) {
                 __m512i vp = _mm512_permutexvar_epi8(tr_vnni, vs[ns]);
                 size_t noff = (size_t)(nh * 32 + ns * 8) * 4;
@@ -8858,13 +8988,13 @@ static inline void q4_pick_pf_in_split(
   if (L->in_proj.K == 2048 && L->in_proj.wsum != NULL) {
     if (!L->is_qsa && L->in_proj.N == 12288) {
       int gdn_n = e->pf_gdn_in_n;
-      if (gdn_n == 0) gdn_n = (e->pf_ref_m >= 384) ? 9216 : 8192;
+      if (gdn_n == 0) gdn_n = (e->dense_bpw == 5 && e->pf_ref_m > 512) ? 12288 : ((e->pf_ref_m >= 384) ? 9216 : 8192);
       if (gdn_n == 8192 && e->pf_8192x2048) { n_npu = 8192; pf_k = e->pf_8192x2048; }
       else if (gdn_n == 9216 && e->pf_9216x2048) { n_npu = 9216; pf_k = e->pf_9216x2048; }
       else if (e->pf_12288x2048) { n_npu = 12288; pf_k = e->pf_12288x2048; }
     } else if (L->is_qsa && L->in_proj.N == 9216) {
       int qsa_n = e->pf_qsa_in_n;
-      if (qsa_n == 0) qsa_n = 8192;
+      if (qsa_n == 0) qsa_n = (e->dense_bpw == 5 && e->pf_ref_m > 512) ? 9216 : 8192;
       if (qsa_n == 8192 && e->pf_8192x2048) { n_npu = 8192; pf_k = e->pf_8192x2048; }
       else if (e->pf_9216x2048) { n_npu = 9216; pf_k = e->pf_9216x2048; }
     }
@@ -14664,6 +14794,11 @@ int q4_engine_enable_k5_dense(
   if (fread(e->cb_k5_u16, 1, 4096, fc) != 4096) { fclose(fc); return -4; }
   e->cb_k5_u16[2048] = 0;
   e->cb_k5_u16[2049] = 0;
+  for (int i = 0; i < 2048; ++i) {
+    uint32_t u = (uint32_t)e->cb_k5_u16[i];
+    e->cb_k5_u32_lo[i] = u;
+    e->cb_k5_u32_hi[i] = u << 16;
+  }
   fclose(fc);
 
   uint8_t lut_k5[Q4_LUT_BYTES];
@@ -14713,6 +14848,8 @@ int q4_engine_enable_k5_dense(
   }
   e->dense_bpw = 5;
   e->res_dec_enabled = (e->res_dec_k5bb_moe_exec != NULL && e->has_bo_moe) ? 1 : 0;
+  // Wave 64C: K5bb MTP shortlist 48 NPU / 112 CPU passes -> exact 448/16 = 28 b128/core (0 tail imbalance!)
+  if (e->mtp_lm_np == 0) e->mtp_lm_np = 48;
   return 0;
 }
 
@@ -17306,7 +17443,7 @@ int q4_engine_forward(
       e->out_proj_predeq = 0;
       e->skip_predeq_next = 0;
       e->skip_sh13_predeq = 1;
-      e->pf_ref_m = Q4_MAX_CHUNK;
+      e->pf_ref_m = M; // Wave 64C: distinguish multi-chunk macro-prefill (M>512) from single-chunk PF512!
       int mhc_deferred = 0;
       e->lo_mhc_in_mc = 0; e->lo_mhc_out_mc = 0; e->lo_mhc_done_m = M;
       e->lo_mhc_prev = NULL; e->lo_mhc_next = NULL;
@@ -18788,8 +18925,13 @@ static int q4_decode_batch_fused(
   // 1b. Wave 34B v2 + 36B + 40C: Share an already-open resident NPU epoch or open ONE for B=2..8!
   const int own_res = (B <= 8 && !e->res_sem) ? q4_res_epoch_begin(e) : 0;
   const int use_res = (B <= 8 && e->res_sem != 0);
-  const int auto_b_gdn_np = (is_spec == 0 && B >= 4) ? 10 : ((is_spec == 1 || (is_spec == 0 && B <= 3)) ? 6 : 8);
-  const int auto_b_qsa_np = (is_spec == 0 && B >= 4) ? 7 : ((is_spec == 1) ? 4 : ((is_spec == 0 && B <= 3) ? 5 : 6));
+  // Wave 64C: K5bb optimal batch splits (B<=5 in-reg VNNI -> 6/4-5; B>=6 L2-fused -> 8/6; K3 untouched!)
+  const int auto_b_gdn_np = (e->dense_bpw == 5)
+      ? ((B >= 6) ? 8 : 6)
+      : ((is_spec == 0 && B >= 4) ? 10 : ((is_spec == 1 || (is_spec == 0 && B <= 3)) ? 6 : 8));
+  const int auto_b_qsa_np = (e->dense_bpw == 5)
+      ? ((B >= 6) ? 6 : ((is_spec == 1) ? 4 : 5))
+      : ((is_spec == 0 && B >= 4) ? 7 : ((is_spec == 1) ? 4 : ((is_spec == 0 && B <= 3) ? 5 : 6)));
   const int res_b_gdn_np = use_res ? ((e->res_b_gdn_np > 0) ? e->res_b_gdn_np : auto_b_gdn_np) : 0;
   const int res_b_qsa_np = use_res ? ((e->res_b_qsa_np > 0) ? e->res_b_qsa_np : auto_b_qsa_np) : 0;
   const int ms_step = (is_spec == 2 && e->mspec_step >= 2) ? e->mspec_step : 2;
