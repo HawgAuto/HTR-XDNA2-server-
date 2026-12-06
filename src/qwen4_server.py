@@ -396,9 +396,11 @@ class Qwen4Scheduler:
         if not batch_reqs:
             return
 
-        # Idle single arrival: full smart select_and_prefill (Layer-Outer M=2048, 0 ms idle TTFT overhead!)
-        # Wave 39A: defer post-prefill snapshot until AFTER emitting first SSE token (-2.2 ms cold/multi-turn TTFT!)
-        if len(batch_reqs) == 1 and not self._active and not self._prefilling:
+        # Idle single short arrival (<320 toks): full smart select_and_prefill (0 ms idle TTFT overhead!)
+        # Wave 39A + 73C: defer post-prefill snapshot until AFTER emitting first SSE token;
+        # long arrivals (>=320 toks) use the unified split + post-split pending re-drain path so
+        # concurrent Shared-RAG peers arriving during prefix prefill coalesce into ONE prefill_batch wave!
+        if len(batch_reqs) == 1 and not self._active and not self._prefilling and len(batch_reqs[0].prompt_ids) < 320:
             req = batch_reqs[0]
             try:
                 t0 = time.perf_counter()
@@ -464,7 +466,11 @@ class Qwen4Scheduler:
             ready_pack.append((req_i, delta_i))
             pack_tokens += len(delta_i)
 
-        for bi, req in enumerate(batch_reqs):
+        ran_split_prefill = False
+        admit_queue: deque[tuple[int, _GenRequest]] = deque(enumerate(batch_reqs))
+        next_bi = len(batch_reqs)
+        while admit_queue:
+            bi, req = admit_queue.popleft()
             try:
                 slot, matched, exact_am, exact_lg = self.model.prepare_slot_prefix(
                     self._free_slots, req.prompt_ids, return_logits=req.need_logits
@@ -499,7 +505,7 @@ class Qwen4Scheduler:
                     self._prefilling.append(req)
                     continue
                 if splits:
-                    # Wave 16C + 45B: Multi-boundary & exact burst-LCP snapshots (zero LM-head overhead)!
+                    # Wave 16C + 45B + 73C: Multi-boundary & exact burst-LCP snapshots (zero LM-head overhead)!
                     t0 = time.perf_counter()
                     cur_m = matched
                     for split_at in splits:
@@ -507,6 +513,7 @@ class Qwen4Scheduler:
                             self.model.forward(req.prompt_ids[cur_m:split_at], slot_id=req.slot, return_logits=False, compute_lm=False)
                             self.model._put_prefix_snapshot(req.slot, -1, None)
                             cur_m = split_at
+                            ran_split_prefill = True
                     rem_delta = req.prompt_ids[cur_m:]
                     if len(rem_delta) <= 512:
                         _enqueue_pack(req, rem_delta)
@@ -529,6 +536,22 @@ class Qwen4Scheduler:
             except Exception as exc:
                 self._finish_req(req, error=str(exc))
 
+            # Wave 73C: After running a long prefix split+snapshot, re-drain any concurrent peers that
+            # arrived during the prefix forward so they hit the fresh snapshot and join the SAME prefill_batch wave!
+            if not admit_queue and ran_split_prefill and self._free_slots:
+                ran_split_prefill = False
+                with self._cv:
+                    while self._pending and len(admit_queue) < len(self._free_slots):
+                        cand = self._pending.popleft()
+                        if cand.cancelled:
+                            self._finish_req(cand, "cancelled")
+                            continue
+                        if len(cand.prompt_ids) >= self.max_seq - 1:
+                            self._finish_req(cand, error=f"Prompt length {len(cand.prompt_ids)} exceeds max_seq={self.max_seq}")
+                            continue
+                        admit_queue.append((next_bi, cand))
+                        next_bi += 1
+
         if ready_pack:
             ready_waves.append(ready_pack)
 
@@ -536,10 +559,15 @@ class Qwen4Scheduler:
         for wave in ready_waves:
             try:
                 t0 = time.perf_counter()
-                s_ids = [r.slot for r, _ in wave]
-                t_lists = [d for _, d in wave]
-                any_lg = any(r.need_logits for r, _ in wave)
-                ams, lgs = self.model.prefill_batch(s_ids, t_lists, return_logits=any_lg)
+                if len(wave) == 1:
+                    req, d_toks = wave[0]
+                    am, lg = self.model.forward(d_toks, slot_id=req.slot, return_logits=req.need_logits)
+                    ams, lgs = [am], ([lg] if req.need_logits else None)
+                else:
+                    s_ids = [r.slot for r, _ in wave]
+                    t_lists = [d for _, d in wave]
+                    any_lg = any(r.need_logits for r, _ in wave)
+                    ams, lgs = self.model.prefill_batch(s_ids, t_lists, return_logits=any_lg)
                 pf_ms = (time.perf_counter() - t0) * 1000.0
                 snap_todo: list[tuple[int, int, np.ndarray | None]] = []
                 for idx, (req, d_toks) in enumerate(wave):
