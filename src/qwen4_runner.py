@@ -749,11 +749,25 @@ class Qwen4NpuModel:
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
         ]
         L.q4_engine_mtp_spec_greedy.restype = ctypes.c_int
+        if hasattr(L, "q4_engine_mtp_spec_greedy_ex"):
+            L.q4_engine_mtp_spec_greedy_ex.argtypes = [
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_int64, ctypes.c_int, ctypes.c_float,
+                ctypes.c_void_p, ctypes.c_int,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ]
+            L.q4_engine_mtp_spec_greedy_ex.restype = ctypes.c_int
         L.q4_engine_mtp_spec_verify.argtypes = [
             ctypes.c_void_p, ctypes.c_int, ctypes.c_int64, ctypes.c_int, ctypes.c_float,
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
         ]
         L.q4_engine_mtp_spec_verify.restype = ctypes.c_int
+        if hasattr(L, "q4_engine_mtp_spec_verify_ex"):
+            L.q4_engine_mtp_spec_verify_ex.argtypes = [
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_int64, ctypes.c_int, ctypes.c_float,
+                ctypes.c_void_p, ctypes.c_int,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ]
+            L.q4_engine_mtp_spec_verify_ex.restype = ctypes.c_int
         L.q4_engine_reset_mtp_prof.argtypes = [ctypes.c_void_p]
         L.q4_engine_get_mtp_prof.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
 
@@ -1335,18 +1349,29 @@ class Qwen4NpuModel:
         last_tok: int,
         k: int = 3,
         min_margin: float = 1.2,
+        preset_draft: list[int] | None = None,
     ) -> tuple[list[int], int] | None:
-        """Wave 36B: Fused 1-epoch Native MTP draft + target spec_verify + overlapped-exit spec_commit!"""
+        """Wave 36B + 67A: Fused 1-epoch Stacked N-gram Preset + Native MTP draft + target spec_verify + overlapped-exit spec_commit!"""
         if not self.mtp_enabled or k <= 0:
             return None
         k_c = min(int(k), 7)
         emitted_arr = np.empty(k_c + 1, dtype=np.int64)
         n_dr = ctypes.c_int(0)
         n_ac = ctypes.c_int(0)
-        n_emit = int(self.lib.q4_engine_mtp_spec_greedy(
-            self.eng, int(slot_id), int(last_tok), k_c, ctypes.c_float(float(min_margin)),
-            emitted_arr.ctypes.data, ctypes.byref(n_dr), ctypes.byref(n_ac),
-        ))
+        np_len = 0
+        if preset_draft:
+            pre_arr = np.asarray(preset_draft[:k_c], dtype=np.int64)
+            np_len = int(pre_arr.size)
+            n_emit = int(self.lib.q4_engine_mtp_spec_greedy_ex(
+                self.eng, int(slot_id), int(last_tok), k_c, ctypes.c_float(float(min_margin)),
+                pre_arr.ctypes.data, np_len,
+                emitted_arr.ctypes.data, ctypes.byref(n_dr), ctypes.byref(n_ac),
+            ))
+        else:
+            n_emit = int(self.lib.q4_engine_mtp_spec_greedy(
+                self.eng, int(slot_id), int(last_tok), k_c, ctypes.c_float(float(min_margin)),
+                emitted_arr.ctypes.data, ctypes.byref(n_dr), ctypes.byref(n_ac),
+            ))
         if n_emit < 0:
             raise RuntimeError(f"q4_engine_mtp_spec_greedy failed rc={n_emit}")
         if n_emit == 0:
@@ -1363,9 +1388,20 @@ class Qwen4NpuModel:
         self.spec_attempts += 1
         self.spec_drafted += nd
         self.spec_accepted += acc
-        self.mtp_attempts += 1
-        self.mtp_drafted += nd
-        self.mtp_accepted += acc
+        if np_len > 0:
+            ng_dr = min(nd, np_len)
+            ng_ac = min(acc, ng_dr)
+            self.ngram_attempts += 1
+            self.ngram_drafted += ng_dr
+            self.ngram_accepted += ng_ac
+            if nd > ng_dr:
+                self.mtp_attempts += 1
+                self.mtp_drafted += nd - ng_dr
+                self.mtp_accepted += max(0, acc - ng_dr)
+        else:
+            self.mtp_attempts += 1
+            self.mtp_drafted += nd
+            self.mtp_accepted += acc
         return emitted, acc
 
     def mtp_spec_step_sampled(
@@ -1380,8 +1416,9 @@ class Qwen4NpuModel:
         repetition_penalty: float = 1.0,
         seen_tokens: list[int] | None = None,
         rng: np.random.Generator | None = None,
+        preset_draft: list[int] | None = None,
     ) -> tuple[list[int], int] | None:
-        """Wave 36B: Fused 1-epoch Native MTP draft + target spec_verify + Leviathan rejection sampling!"""
+        """Wave 36B + 67A: Fused 1-epoch Stacked N-gram Preset + Native MTP draft + target spec_verify + Leviathan rejection sampling!"""
         if not self.mtp_enabled or k <= 0:
             return None
         if rng is None:
@@ -1390,10 +1427,20 @@ class Qwen4NpuModel:
         draft_arr = np.empty(k_c, dtype=np.int64)
         logits_all = self._get_spec_logits_buf(k_c + 1)
         ams = np.empty(k_c + 1, dtype=np.int32)
-        nd = int(self.lib.q4_engine_mtp_spec_verify(
-            self.eng, int(slot_id), int(last_tok), k_c, ctypes.c_float(float(min_margin)),
-            draft_arr.ctypes.data, logits_all.ctypes.data, ams.ctypes.data,
-        ))
+        np_len = 0
+        if preset_draft:
+            pre_arr = np.asarray(preset_draft[:k_c], dtype=np.int64)
+            np_len = int(pre_arr.size)
+            nd = int(self.lib.q4_engine_mtp_spec_verify_ex(
+                self.eng, int(slot_id), int(last_tok), k_c, ctypes.c_float(float(min_margin)),
+                pre_arr.ctypes.data, np_len,
+                draft_arr.ctypes.data, logits_all.ctypes.data, ams.ctypes.data,
+            ))
+        else:
+            nd = int(self.lib.q4_engine_mtp_spec_verify(
+                self.eng, int(slot_id), int(last_tok), k_c, ctypes.c_float(float(min_margin)),
+                draft_arr.ctypes.data, logits_all.ctypes.data, ams.ctypes.data,
+            ))
         if nd < 0:
             raise RuntimeError(f"q4_engine_mtp_spec_verify failed rc={nd}")
         if nd == 0:
@@ -1443,9 +1490,20 @@ class Qwen4NpuModel:
         self.spec_attempts += 1
         self.spec_drafted += nd
         self.spec_accepted += acc
-        self.mtp_attempts += 1
-        self.mtp_drafted += nd
-        self.mtp_accepted += acc
+        if np_len > 0:
+            ng_dr = min(nd, np_len)
+            ng_ac = min(acc, ng_dr)
+            self.ngram_attempts += 1
+            self.ngram_drafted += ng_dr
+            self.ngram_accepted += ng_ac
+            if nd > ng_dr:
+                self.mtp_attempts += 1
+                self.mtp_drafted += nd - ng_dr
+                self.mtp_accepted += max(0, acc - ng_dr)
+        else:
+            self.mtp_attempts += 1
+            self.mtp_drafted += nd
+            self.mtp_accepted += acc
         return emitted, acc
 
     def spec_step_multi_batch(

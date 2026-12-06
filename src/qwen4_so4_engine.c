@@ -23775,6 +23775,20 @@ static void q4_mtp_step_m1_fused(
     }
 
     // ---- Phase 6: mlp_hc.combine (-> H_next_out!) + mtp_final_hc.mix + register-fused lm_head_0.su * FWHT-128 (Wave 43B barrier-free!) ----
+    // Wave 67A: When tok_out == NULL (preset N-gram advance), write H_next_out only and skip final_hc + LM head (-1.1..1.5 ms/step)!
+    if (!tok_out) {
+      if (H_next_out) {
+        #pragma omp for schedule(static)
+        for (int c = 0; c < Q4_HC; ++c) {
+          __m512 vinj = _mm512_set1_ps(pre_inj[c]);
+          const float* hd = H_mtp + c * Q4_H;
+          float* hnext = H_next_out + c * Q4_H;
+          for (int i = 0; i < Q4_H; i += 16)
+            _mm512_storeu_ps(hnext + i, _mm512_fmadd_ps(_mm512_loadu_ps(e->sc_out + i), vinj, _mm512_load_ps(hd + i)));
+        }
+      }
+      if (tid == 0) mm1_tm2 = q4_now_s();
+    } else {
     if (nt == 16) {
       if (tid < Q4_HC) {
         int c = tid;
@@ -24087,7 +24101,9 @@ static void q4_mtp_step_m1_fused(
       }
       lm_thr_bv[tid] = lbv; lm_thr_bv2[tid] = lbv2; lm_thr_bi[tid] = lbi;
     }
+    }
   }
+  if (tok_out) {
   for (int t = 0; t < n_thr; ++t) {
     float bv = lm_thr_bv[t], bv2 = lm_thr_bv2[t]; int bi = lm_thr_bi[t];
     if (bv > lm_best_v || (bv == lm_best_v && bi < lm_best_i)) {
@@ -24097,6 +24113,7 @@ static void q4_mtp_step_m1_fused(
     } else if (bv > lm_second_v) {
       lm_second_v = bv;
     }
+  }
   }
   {
     double te = q4_now_s();
@@ -24741,6 +24758,19 @@ static void q4_mtp_step_batch_fused(
     #pragma omp barrier
 
     // ---- Phase 6: mlp_hc.combine (-> H_next_out!) + mtp_final_hc.mix + fused lm_head_0.su * FWHT-128 (Wave 43B barrier-free!) ----
+    // Wave 67A: When tok_out == NULL (all active slots preset N-gram), write H_next_out only and skip final_hc + LM head!
+    if (!tok_out) {
+      if (H_next_out && tid < B * Q4_HC) {
+        int m = tid >> 2, c = tid & 3;
+        __m512 vinj = _mm512_set1_ps(pre_inj[m][c]);
+        const float* hd = H_mtp + (size_t)m * Q4_HC_H + c * Q4_H;
+        float* hnext = H_next_out + (size_t)m * Q4_HC_H + c * Q4_H;
+        const float* bm = e->sc_out + (size_t)m * Q4_H;
+        for (int i = 0; i < Q4_H; i += 16)
+          _mm512_storeu_ps(hnext + i, _mm512_fmadd_ps(_mm512_loadu_ps(bm + i), vinj, _mm512_load_ps(hd + i)));
+      }
+      if (tid == 0) mmb_tm2 = q4_now_s();
+    } else {
     {
       if (tid < B * Q4_HC) {
         int m = tid >> 2, c = tid & 3;
@@ -24986,7 +25016,9 @@ static void q4_mtp_step_batch_fused(
         mmb_thr_bv[tid][bm] = lbv[bm]; mmb_thr_bv2[tid][bm] = lbv2[bm]; mmb_thr_bi[tid][bm] = lbi[bm];
       }
     }
+    }
   }
+  if (tok_out) {
   for (int t = 0; t < 16; ++t) {
     for (int bm = 0; bm < B; ++bm) {
       float bv = mmb_thr_bv[t][bm], bv2 = mmb_thr_bv2[t][bm]; int bi = mmb_thr_bi[t][bm];
@@ -24998,6 +25030,7 @@ static void q4_mtp_step_batch_fused(
         lm_second_v[bm] = bv;
       }
     }
+  }
   }
   {
     double te = q4_now_s();
@@ -25182,7 +25215,8 @@ void q4_engine_set_res_batch_moe(q4_engine_t* e, float w13_cost, float w2_cost) 
 // committed!), commits position base_pos directly from k=0 (bit-exact to kv_only -> saves 1 full sync_kv token/step!).
 static int q4_engine_mtp_draft_ex(
     q4_engine_t* e, int slot_id, int64_t last_tok, int K,
-    int64_t* draft_out, float min_margin, int commit_k0
+    int64_t* draft_out, float min_margin, int commit_k0,
+    const int64_t* preset_draft, int n_preset
 ) {
   if (!e || !e->mtp_loaded || !e->mtp_enabled || !draft_out || K <= 0) return 0;
   if (slot_id < 0 || slot_id >= Q4_MAX_SLOTS) return 0;
@@ -25231,14 +25265,21 @@ static int q4_engine_mtp_draft_ex(
   int64_t tok_cur = last_tok;
   int n_out = 0;
 
+  int n_pre_used = 0;
   for (int k = 0; k < K; ++k) {
     float* h_nxt = (k + 1 < K) ? ((k & 1) ? h_buf0 : h_buf1) : NULL;
-    int32_t pred = 0;
-    float margin = 0.0f;
-    q4_mtp_step_m1_fused(e, sl, tok_cur, h_cur, base_pos + k, h_nxt, &pred, &margin, use_res);
+    int is_pre = (preset_draft && k < n_preset && preset_draft[k] >= 0);
+    int32_t pred = is_pre ? (int32_t)preset_draft[k] : 0;
+    float margin = 1e9f;
+    if (is_pre) {
+      q4_mtp_step_m1_fused(e, sl, tok_cur, h_cur, base_pos + k, h_nxt, NULL, NULL, use_res);
+      n_pre_used++;
+    } else {
+      q4_mtp_step_m1_fused(e, sl, tok_cur, h_cur, base_pos + k, h_nxt, &pred, &margin, use_res);
+    }
     draft_out[n_out++] = (int64_t)pred;
     if (k == 0 && commit_k0 && K > 1 && pred != 248046 && pred != 248044 &&
-        !(min_margin > 0.0f && margin < min_margin)) {
+        (is_pre || !(min_margin > 0.0f && margin < min_margin))) {
       b0 = (base_pos + 1) / Q4_IDX_COMP;
       int b1 = (base_pos + K - 1) / Q4_IDX_COMP;
       nb = b1 - b0 + 1; if (nb > 4) nb = 4;
@@ -25247,8 +25288,8 @@ static int q4_engine_mtp_draft_ex(
       bak_valid = 1;
     }
     if (pred == 248046 || pred == 248044) break;
-    // Wave 37C: Escalating per-step confidence threshold (k=0 -> 1.0*mm, k=1 -> 1.8*mm, k=2 -> 2.6*mm!)
-    if (min_margin > 0.0f && margin < min_margin * (1.0f + 0.8f * (float)k)) break;
+    // Wave 37C + 67A: Escalating per-step confidence threshold for MTP steps (preset N-gram steps bypass!)
+    if (!is_pre && min_margin > 0.0f && margin < min_margin * (1.0f + 0.8f * (float)(k - n_pre_used))) break;
     tok_cur = (int64_t)pred;
     h_cur = h_nxt;
   }
@@ -25272,14 +25313,13 @@ int q4_engine_mtp_draft(
     q4_engine_t* e, int slot_id, int64_t last_tok, int K,
     int64_t* draft_out, float min_margin
 ) {
-  return q4_engine_mtp_draft_ex(e, slot_id, last_tok, K, draft_out, min_margin, 0);
+  return q4_engine_mtp_draft_ex(e, slot_id, last_tok, K, draft_out, min_margin, 0, NULL, 0);
 }
 
-// Wave 36B: Fused 1-Epoch Native MTP Draft + Target spec_verify + Overlapped-Exit spec_commit (Greedy B=1)!
-// Shares ONE 32-core resident NPU epoch across BOTH MTP draft AND target verify, commits k=0 KV directly,
-// and hides NPU epoch teardown behind CPU spec_commit! Returns n_emitted (1..K+1), 0 if MTP unavailable, <0 on error.
-int q4_engine_mtp_spec_greedy(
+// Wave 36B + 67A: Fused 1-Epoch Stacked N-gram Preset + Native MTP Draft + Target spec_verify + Overlapped-Exit spec_commit!
+int q4_engine_mtp_spec_greedy_ex(
     q4_engine_t* e, int slot_id, int64_t last_tok, int K, float min_margin,
+    const int64_t* preset_draft, int n_preset,
     int64_t* emitted_out, int* n_drafted_out, int* n_acc_out
 ) {
   if (!e || !e->mtp_loaded || !e->mtp_enabled || !emitted_out || K <= 0) return 0;
@@ -25296,7 +25336,7 @@ int q4_engine_mtp_spec_greedy(
                       ? q4_res_epoch_begin(e) : 0;
 
   int64_t draft_toks[8];
-  int n_draft = q4_engine_mtp_draft_ex(e, slot_id, last_tok, K, draft_toks, min_margin, 1);
+  int n_draft = q4_engine_mtp_draft_ex(e, slot_id, last_tok, K, draft_toks, min_margin, 1, preset_draft, n_preset);
   if (n_draft <= 0) {
     if (own_res) q4_res_epoch_end(e);
     return 0;
@@ -25332,10 +25372,18 @@ int q4_engine_mtp_spec_greedy(
   return n_commit;
 }
 
-// Wave 36B: Fused 1-Epoch Native MTP Draft + Target spec_verify (for temperature > 0 Leviathan sampled mode)!
-// Returns n_draft (1..K) and fills draft_out[0..n_draft-1], logits_out[(1+n_draft)*Q4_VOCAB], argmax_out[1+n_draft].
-int q4_engine_mtp_spec_verify(
+int q4_engine_mtp_spec_greedy(
     q4_engine_t* e, int slot_id, int64_t last_tok, int K, float min_margin,
+    int64_t* emitted_out, int* n_drafted_out, int* n_acc_out
+) {
+  return q4_engine_mtp_spec_greedy_ex(e, slot_id, last_tok, K, min_margin, NULL, 0,
+                                      emitted_out, n_drafted_out, n_acc_out);
+}
+
+// Wave 36B + 67A: Fused 1-Epoch Stacked N-gram Preset + Native MTP Draft + Target spec_verify (for sampled mode)!
+int q4_engine_mtp_spec_verify_ex(
+    q4_engine_t* e, int slot_id, int64_t last_tok, int K, float min_margin,
+    const int64_t* preset_draft, int n_preset,
     int64_t* draft_out, float* logits_out, int32_t* argmax_out
 ) {
   if (!e || !e->mtp_loaded || !e->mtp_enabled || !draft_out || K <= 0) return 0;
@@ -25350,7 +25398,7 @@ int q4_engine_mtp_spec_verify(
   const int own_res = (e->res_dec_enabled && !e->res_sem && omp_get_max_threads() == 16)
                       ? q4_res_epoch_begin(e) : 0;
 
-  int n_draft = q4_engine_mtp_draft_ex(e, slot_id, last_tok, K, draft_out, min_margin, 1);
+  int n_draft = q4_engine_mtp_draft_ex(e, slot_id, last_tok, K, draft_out, min_margin, 1, preset_draft, n_preset);
   if (n_draft <= 0) {
     if (own_res) q4_res_epoch_end(e);
     return 0;
@@ -25363,6 +25411,14 @@ int q4_engine_mtp_spec_verify(
   if (own_res) q4_res_epoch_end(e);
   if (rc != 0) return rc;
   return n_draft;
+}
+
+int q4_engine_mtp_spec_verify(
+    q4_engine_t* e, int slot_id, int64_t last_tok, int K, float min_margin,
+    int64_t* draft_out, float* logits_out, int32_t* argmax_out
+) {
+  return q4_engine_mtp_spec_verify_ex(e, slot_id, last_tok, K, min_margin, NULL, 0,
+                                      draft_out, logits_out, argmax_out);
 }
 
 // Wave 40C: Fused 1-Epoch Multi-Slot Batched Native MTP Draft + Target spec_verify_multi_ex!
@@ -25505,9 +25561,12 @@ int q4_engine_mspec_draft_verify_k(
         }
       }
 
-      int need_next_any = 0;
-      for (int a = 0; a < n_act; ++a)
-        if (k + 1 < need_k[act_s[a]]) need_next_any = 1;
+      int need_next_any = 0, any_need_pred = 0;
+      for (int a = 0; a < n_act; ++a) {
+        int s = act_s[a];
+        if (k + 1 < need_k[s]) need_next_any = 1;
+        if (draft_io[s * K_per_slot + k] < 0) any_need_pred = 1;
+      }
 
       int32_t preds[Q4_MSPEC_MAX_SLOTS] = {0, 0, 0, 0};
       float   margins[Q4_MSPEC_MAX_SLOTS] = {0, 0, 0, 0};
@@ -25517,7 +25576,8 @@ int q4_engine_mspec_draft_verify_k(
         int s = act_s[0];
         q4_mtp_step_m1_fused(e, &e->slots[slot_ids[s]], tok_cur[s], h_cur[s], base_pos[s] + k,
                              need_next_any ? (h_nxt_pool + (size_t)s * Q4_HC_H) : NULL,
-                             &preds[0], &margins[0], use_res);
+                             any_need_pred ? &preds[0] : NULL,
+                             any_need_pred ? &margins[0] : NULL, use_res);
         if (need_next_any) h_cur[s] = h_nxt_pool + (size_t)s * Q4_HC_H;
       } else {
         q4_slot_t* b_sl[4];
@@ -25533,7 +25593,9 @@ int q4_engine_mspec_draft_verify_k(
           memcpy(b_hin + (size_t)a * Q4_HC_H, h_cur[s], Q4_HC_H * sizeof(float));
         }
         q4_mtp_step_batch_fused(e, b_sl, b_tk, b_hin, b_pos,
-                                need_next_any ? b_hout : NULL, preds, margins, n_act, use_res);
+                                need_next_any ? b_hout : NULL,
+                                any_need_pred ? preds : NULL,
+                                any_need_pred ? margins : NULL, n_act, use_res);
         if (need_next_any) {
           for (int a = 0; a < n_act; ++a) {
             int s = act_s[a];
