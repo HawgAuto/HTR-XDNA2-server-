@@ -22,10 +22,11 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 import argparse
 import asyncio
-from collections import deque
+from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 import json
+from pathlib import Path
 import sys
 import threading
 import time
@@ -44,6 +45,14 @@ from pydantic import BaseModel, ConfigDict
 import uvicorn
 
 from qwen4_runner import Q4_MAX_SLOTS, NgramIndex, Qwen4NpuModel, draft_ngram_tokens, sample_token
+from qwen4_vision import (
+    DEFAULT_MAX_PIXELS,
+    DEFAULT_MIN_PIXELS,
+    PreparedVisionPrompt,
+    Qwen4VisionEncoder,
+    build_vision_prompt,
+    extract_images_from_messages,
+)
 
 MODEL_ID = "Qwen4-35B-A3B"
 MODEL_ALIASES = ["Qwen4-35B-A3B", "Qwen/Qwen4-35B-A3B", "qwen4-35b-a3b", "qwen4"]
@@ -78,6 +87,8 @@ class _GenRequest:
     pf_pos: int = 0
     pf_splits: list[int] = field(default_factory=list)
     pf_t0: float = 0.0
+    cache_keys: list[int] | None = None
+    vision: PreparedVisionPrompt | None = None
 
     @property
     def need_logits(self) -> bool:
@@ -155,6 +166,8 @@ class Qwen4Scheduler:
         stop_seqs: list[str],
         seed: int | None,
         loop: asyncio.AbstractEventLoop,
+        cache_keys: list[int] | None = None,
+        vision: PreparedVisionPrompt | None = None,
     ) -> _GenRequest:
         rng = np.random.default_rng(seed) if seed is not None else np.random.default_rng()
         stops = [s for s in stop_seqs if s]
@@ -172,6 +185,8 @@ class Qwen4Scheduler:
             queue=asyncio.Queue(),
             seen_ids=list(prompt_ids),
             max_stop_len=max((len(s) for s in stops), default=0),
+            cache_keys=list(cache_keys) if cache_keys is not None else None,
+            vision=vision,
         )
         with self._cv:
             self._pending.append(req)
@@ -316,6 +331,7 @@ class Qwen4Scheduler:
                     req.pf_splits.pop(0)
 
                 # If no active decode streams need latency protection, finish in 1 Layer-Outer pass!
+                ck = req.cache_keys
                 if not self._active:
                     while req.pf_splits:
                         split_at = req.pf_splits.pop(0)
@@ -323,12 +339,16 @@ class Qwen4Scheduler:
                             self.model.forward(
                                 req.prompt_ids[req.pf_pos:split_at],
                                 slot_id=req.slot, return_logits=False, compute_lm=False,
+                                cache_keys=(ck[req.pf_pos:split_at] if ck is not None else None),
                             )
                             self.model._put_prefix_snapshot(req.slot, -1, None)
                             req.pf_pos = split_at
                     am, lg = self.model.forward(
-                        req.prompt_ids[req.pf_pos:], slot_id=req.slot, return_logits=req.need_logits
+                        req.prompt_ids[req.pf_pos:], slot_id=req.slot, return_logits=req.need_logits,
+                        cache_keys=(ck[req.pf_pos:] if ck is not None else None),
                     )
+                    if req.vision is not None:
+                        self.model.clear_slot_vision_embeds(req.slot)
                     req.pf_pos = n_tot
                     req.prefill_ms = (time.perf_counter() - req.pf_t0) * 1000.0
                     self._prefilling.popleft()
@@ -350,6 +370,7 @@ class Qwen4Scheduler:
                     self.model.forward(
                         req.prompt_ids[req.pf_pos:split_at],
                         slot_id=req.slot, return_logits=False, compute_lm=False,
+                        cache_keys=(ck[req.pf_pos:split_at] if ck is not None else None),
                     )
                     self.model._put_prefix_snapshot(req.slot, -1, None)
                     req.pf_pos = split_at
@@ -359,6 +380,7 @@ class Qwen4Scheduler:
                     self.model.forward(
                         req.prompt_ids[req.pf_pos:end],
                         slot_id=req.slot, return_logits=False, compute_lm=False,
+                        cache_keys=(ck[req.pf_pos:end] if ck is not None else None),
                     )
                     req.pf_pos = end
                     self.chunked_prefill_chunks += 1
@@ -366,8 +388,11 @@ class Qwen4Scheduler:
 
                 # Final chunk -> compute LM head, emit first SSE token, then deferred prefix snapshot!
                 am, lg = self.model.forward(
-                    req.prompt_ids[req.pf_pos:n_tot], slot_id=req.slot, return_logits=req.need_logits
+                    req.prompt_ids[req.pf_pos:n_tot], slot_id=req.slot, return_logits=req.need_logits,
+                    cache_keys=(ck[req.pf_pos:n_tot] if ck is not None else None),
                 )
+                if req.vision is not None:
+                    self.model.clear_slot_vision_embeds(req.slot)
                 req.pf_pos = n_tot
                 self.chunked_prefill_chunks += 1
                 req.prefill_ms = (time.perf_counter() - req.pf_t0) * 1000.0
@@ -406,7 +431,7 @@ class Qwen4Scheduler:
         # Wave 39A + 73C: defer post-prefill snapshot until AFTER emitting first SSE token;
         # long arrivals (>=320 toks) use the unified split + post-split pending re-drain path so
         # concurrent Shared-RAG peers arriving during prefix prefill coalesce into ONE prefill_batch wave!
-        if len(batch_reqs) == 1 and not self._active and not self._prefilling and len(batch_reqs[0].prompt_ids) < 320:
+        if len(batch_reqs) == 1 and not self._active and not self._prefilling and len(batch_reqs[0].prompt_ids) < 320 and batch_reqs[0].vision is None:
             req = batch_reqs[0]
             try:
                 t0 = time.perf_counter()
@@ -435,17 +460,18 @@ class Qwen4Scheduler:
         if len(batch_reqs) >= 2 and self.model.prefix_cache_max_bytes > 0:
             clusters: dict[tuple[int, ...], list[int]] = {}
             for bi, breq in enumerate(batch_reqs):
-                if len(breq.prompt_ids) >= 64:
-                    clusters.setdefault(tuple(breq.prompt_ids[:64]), []).append(bi)
+                ks = breq.cache_keys if breq.cache_keys is not None else breq.prompt_ids
+                if len(ks) >= 64:
+                    clusters.setdefault(tuple(ks[:64]), []).append(bi)
             for idxs in clusters.values():
                 if len(idxs) < 2:
                     continue
                 leader = idxs[0]
-                p0 = batch_reqs[leader].prompt_ids
+                p0 = batch_reqs[leader].cache_keys if batch_reqs[leader].cache_keys is not None else batch_reqs[leader].prompt_ids
                 n0 = len(p0)
                 lcps: set[int] = set()
                 for peer_i in idxs[1:]:
-                    pp = batch_reqs[peer_i].prompt_ids
+                    pp = batch_reqs[peer_i].cache_keys if batch_reqs[peer_i].cache_keys is not None else batch_reqs[peer_i].prompt_ids
                     lim = min(n0, len(pp))
                     # Fast 64-tok stride probe + exact mismatch scan
                     k = 64
@@ -458,18 +484,18 @@ class Qwen4Scheduler:
                 if lcps:
                     burst_lcp_splits[leader] = sorted(lcps)
 
-        ready_waves: list[list[tuple[_GenRequest, list[int]]]] = []
-        ready_pack: list[tuple[_GenRequest, list[int]]] = []
+        ready_waves: list[list[tuple[_GenRequest, list[int], list[int] | None]]] = []
+        ready_pack: list[tuple[_GenRequest, list[int], list[int] | None]] = []
         pack_tokens = 0
         long_reqs: list[tuple[_GenRequest, int, list[int]]] = []
 
-        def _enqueue_pack(req_i: _GenRequest, delta_i: list[int]) -> None:
+        def _enqueue_pack(req_i: _GenRequest, delta_i: list[int], dkeys_i: list[int] | None) -> None:
             nonlocal ready_pack, pack_tokens
             if ready_pack and pack_tokens + len(delta_i) > 512:
                 ready_waves.append(ready_pack)
                 ready_pack = []
                 pack_tokens = 0
-            ready_pack.append((req_i, delta_i))
+            ready_pack.append((req_i, delta_i, dkeys_i))
             pack_tokens += len(delta_i)
 
         ran_split_prefill = False
@@ -479,7 +505,7 @@ class Qwen4Scheduler:
             bi, req = admit_queue.popleft()
             try:
                 slot, matched, exact_am, exact_lg = self.model.prepare_slot_prefix(
-                    self._free_slots, req.prompt_ids, return_logits=req.need_logits
+                    self._free_slots, req.prompt_ids, return_logits=req.need_logits, cache_keys=req.cache_keys
                 )
                 self._free_slots.remove(slot)
                 req.slot = slot
@@ -492,7 +518,13 @@ class Qwen4Scheduler:
                     if self._accept_token(req, tok):
                         self._active.append(req)
                     continue
+                if req.vision is not None:
+                    self.model.set_slot_vision(
+                        slot, req.vision.pos3d, req.vision.rope_delta,
+                        req.vision.img_positions, req.vision.img_embeds,
+                    )
                 delta = req.prompt_ids[matched:]
+                dkeys = req.cache_keys[matched:] if req.cache_keys is not None else None
                 splits = self.model._find_boundary_splits(req.prompt_ids, matched)
                 extra_lcps = burst_lcp_splits.get(bi)
                 if extra_lcps:
@@ -514,17 +546,26 @@ class Qwen4Scheduler:
                     # Wave 16C + 45B + 73C: Multi-boundary & exact burst-LCP snapshots (zero LM-head overhead)!
                     t0 = time.perf_counter()
                     cur_m = matched
+                    ck = req.cache_keys
                     for split_at in splits:
                         if split_at > cur_m:
-                            self.model.forward(req.prompt_ids[cur_m:split_at], slot_id=req.slot, return_logits=False, compute_lm=False)
+                            self.model.forward(
+                                req.prompt_ids[cur_m:split_at], slot_id=req.slot, return_logits=False, compute_lm=False,
+                                cache_keys=(ck[cur_m:split_at] if ck is not None else None),
+                            )
                             self.model._put_prefix_snapshot(req.slot, -1, None)
                             cur_m = split_at
                             ran_split_prefill = True
                     rem_delta = req.prompt_ids[cur_m:]
+                    rem_keys = ck[cur_m:] if ck is not None else None
                     if len(rem_delta) <= 512:
-                        _enqueue_pack(req, rem_delta)
+                        _enqueue_pack(req, rem_delta, rem_keys)
                     else:
-                        am, lg = self.model.forward(rem_delta, slot_id=req.slot, return_logits=req.need_logits)
+                        am, lg = self.model.forward(
+                            rem_delta, slot_id=req.slot, return_logits=req.need_logits, cache_keys=rem_keys
+                        )
+                        if req.vision is not None:
+                            self.model.clear_slot_vision_embeds(req.slot)
                         req.prefill_ms = (time.perf_counter() - t0) * 1000.0
                         tok = (
                             sample_token(lg, req.temperature, req.top_p, req.top_k, req.repetition_penalty, req.seen_ids, req.rng)
@@ -536,7 +577,7 @@ class Qwen4Scheduler:
                         if len(req.prompt_ids) >= 32:
                             self.model._put_prefix_snapshot(sn_slot, am, lg if req.need_logits else None)
                 elif len(delta) <= 512:
-                    _enqueue_pack(req, delta)
+                    _enqueue_pack(req, delta, dkeys)
                 else:
                     long_reqs.append((req, matched, splits))
             except Exception as exc:
@@ -566,17 +607,23 @@ class Qwen4Scheduler:
             try:
                 t0 = time.perf_counter()
                 if len(wave) == 1:
-                    req, d_toks = wave[0]
-                    am, lg = self.model.forward(d_toks, slot_id=req.slot, return_logits=req.need_logits)
+                    req, d_toks, d_keys = wave[0]
+                    am, lg = self.model.forward(
+                        d_toks, slot_id=req.slot, return_logits=req.need_logits, cache_keys=d_keys
+                    )
                     ams, lgs = [am], ([lg] if req.need_logits else None)
                 else:
-                    s_ids = [r.slot for r, _ in wave]
-                    t_lists = [d for _, d in wave]
-                    any_lg = any(r.need_logits for r, _ in wave)
-                    ams, lgs = self.model.prefill_batch(s_ids, t_lists, return_logits=any_lg)
+                    s_ids = [r.slot for r, _, _ in wave]
+                    t_lists = [d for _, d, _ in wave]
+                    k_lists = [k if k is not None else d for _, d, k in wave]
+                    any_lg = any(r.need_logits for r, _, _ in wave)
+                    ams, lgs = self.model.prefill_batch(s_ids, t_lists, return_logits=any_lg, key_lists=k_lists)
+                for req, _, _ in wave:
+                    if req.vision is not None:
+                        self.model.clear_slot_vision_embeds(req.slot)
                 pf_ms = (time.perf_counter() - t0) * 1000.0
                 snap_todo: list[tuple[int, int, np.ndarray | None]] = []
-                for idx, (req, d_toks) in enumerate(wave):
+                for idx, (req, d_toks, _) in enumerate(wave):
                     req.prefill_ms = pf_ms
                     lg_i = lgs[idx] if (lgs is not None and req.need_logits) else None
                     tok = (
@@ -592,7 +639,7 @@ class Qwen4Scheduler:
                     if sn_slot >= 0 and len(self.model._slot_tokens[sn_slot]) >= 32:
                         self.model._put_prefix_snapshot(sn_slot, sn_am, sn_lg)
             except Exception as exc:
-                for req, _ in wave:
+                for req, _, _ in wave:
                     self._finish_req(req, error=str(exc))
 
         # Handle any overflow (>512 token) requests: first runs full Layer-Outer if idle, rest interleave!
@@ -607,7 +654,13 @@ class Qwen4Scheduler:
                     self._prefilling.append(req)
                     continue
                 t0 = time.perf_counter()
-                am, lg = self.model.forward(req.prompt_ids[already:], slot_id=req.slot, return_logits=req.need_logits)
+                ck = req.cache_keys
+                am, lg = self.model.forward(
+                    req.prompt_ids[already:], slot_id=req.slot, return_logits=req.need_logits,
+                    cache_keys=(ck[already:] if ck is not None else None),
+                )
+                if req.vision is not None:
+                    self.model.clear_slot_vision_embeds(req.slot)
                 req.prefill_ms = (time.perf_counter() - t0) * 1000.0
                 tok = (
                     sample_token(lg, req.temperature, req.top_p, req.top_k, req.repetition_penalty, req.seen_ids, req.rng)
@@ -895,6 +948,37 @@ def _norm_stop(stop: str | list[str] | None) -> list[str]:
 
 def create_app(args: argparse.Namespace) -> FastAPI:
     sched_box: dict[str, Qwen4Scheduler | None] = {"sched": None}
+    vis_path = Path(args.vision_weights) if getattr(args, "vision_weights", None) else Qwen4VisionEncoder.find_weights(Path(args.model_dir))
+    vision_enc: Qwen4VisionEncoder | None = (
+        Qwen4VisionEncoder(
+            vis_path,
+            min_pixels=int(getattr(args, "vision_min_pixels", DEFAULT_MIN_PIXELS)),
+            max_pixels=int(getattr(args, "vision_max_pixels", DEFAULT_MAX_PIXELS)),
+        )
+        if (vis_path is not None and vis_path.is_file() and not getattr(args, "no_vision", False))
+        else None
+    )
+    vis_lru: OrderedDict[str, tuple[np.ndarray, tuple[int, int, int]]] = OrderedDict()
+    vis_lru_lock = threading.Lock()
+
+    def _encode_images_cached(raw_imgs: list[tuple[Any, str]]) -> list[tuple[np.ndarray, tuple[int, int, int], str]]:
+        assert vision_enc is not None
+        encoded: list[tuple[np.ndarray, tuple[int, int, int], str]] = []
+        for img, sha in raw_imgs:
+            with vis_lru_lock:
+                hit = vis_lru.get(sha)
+                if hit is not None:
+                    vis_lru.move_to_end(sha)
+            if hit is not None:
+                emb, thw = hit
+            else:
+                emb, thw = vision_enc.encode_image(img)
+                with vis_lru_lock:
+                    vis_lru[sha] = (emb, thw)
+                    while len(vis_lru) > 32:
+                        vis_lru.popitem(last=False)
+            encoded.append((emb, thw, sha))
+        return encoded
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -915,6 +999,8 @@ def create_app(args: argparse.Namespace) -> FastAPI:
             chunk_prefill_size=args.chunk_prefill_size,
         )
         await asyncio.to_thread(sched.wait_ready)
+        if vision_enc is not None and getattr(args, "preload_vision", False):
+            await asyncio.to_thread(vision_enc.ensure_loaded)
         sched_box["sched"] = sched
         yield
         sched.stop()
@@ -932,10 +1018,13 @@ def create_app(args: argparse.Namespace) -> FastAPI:
             "ready": s is not None,
             "max_batch": args.max_batch,
             "continuous_batching": True,
+            "vision": vision_enc is not None,
+            "vision_loaded": bool(vision_enc and vision_enc._loaded),
         }
 
     @app.get("/v1/models")
     def list_models():
+        mods = ["text", "image"] if vision_enc is not None else ["text"]
         return {
             "object": "list",
             "data": [{
@@ -945,6 +1034,8 @@ def create_app(args: argparse.Namespace) -> FastAPI:
                 "max_model_len": args.max_seq,
                 "continuous_batching": True,
                 "max_batch": args.max_batch,
+                "vision": vision_enc is not None,
+                "architecture": {"input_modalities": mods, "output_modalities": ["text"]},
             } for m in MODEL_ALIASES],
         }
 
@@ -952,7 +1043,10 @@ def create_app(args: argparse.Namespace) -> FastAPI:
     def stats():
         s = sched_box["sched"]
         assert s is not None
-        return s.stats()
+        st = s.stats()
+        st["vision_available"] = vision_enc is not None
+        st["vision_loaded"] = bool(vision_enc and vision_enc._loaded)
+        return st
 
     @app.post("/v1/chat/completions")
     async def chat_completions(req: ChatRequest, raw_request: Request):
@@ -968,9 +1062,28 @@ def create_app(args: argparse.Namespace) -> FastAPI:
             et = (eff != "off")
         else:
             et = True if getattr(args, "default_thinking", False) else False
-        rendered, prompt_ids = s.model.protocol.render_prompt(
+        rendered, base_prompt_ids = s.model.protocol.render_prompt(
             req.messages, tools=req.tools, enable_thinking=et, reasoning_effort=eff
         )
+        raw_imgs = extract_images_from_messages(req.messages)
+        vision_prep: PreparedVisionPrompt | None = None
+        cache_keys: list[int] | None = None
+        prompt_ids = base_prompt_ids
+        if raw_imgs:
+            if vision_enc is None:
+                return JSONResponse(
+                    {
+                        "error": {
+                            "message": "Image input received, but vision_bf16.safetensors was not found in model_dir (or --no-vision was set).",
+                            "type": "invalid_request_error",
+                        }
+                    },
+                    status_code=400,
+                )
+            encoded_imgs = await asyncio.to_thread(_encode_images_cached, raw_imgs)
+            vision_prep = build_vision_prompt(base_prompt_ids, encoded_imgs)
+            prompt_ids = vision_prep.token_ids
+            cache_keys = vision_prep.cache_keys
         thinking_prefilled = rendered.endswith("<think>")
         req_max = req.max_completion_tokens if req.max_completion_tokens is not None else req.max_tokens
         if req_max is None or int(req_max) <= 0:
@@ -991,6 +1104,8 @@ def create_app(args: argparse.Namespace) -> FastAPI:
             stop_seqs=_norm_stop(req.stop),
             seed=req.seed,
             loop=loop,
+            cache_keys=cache_keys,
+            vision=vision_prep,
         )
 
         if not req.stream:
@@ -1180,6 +1295,11 @@ def main() -> None:
     ap.add_argument("--chunk-prefill-size", type=int, default=512, help="Max prefill tokens per chunk when active decode streams exist (0=disable)")
     ap.add_argument("--default-thinking", action="store_true", help="Enable Qwen4 thinking (<think>) by default when not specified in request")
     ap.add_argument("--reasoning-effort", default=None, choices=["xhigh", "high", "low", "off"], help="Default Qwen4 reasoning effort")
+    ap.add_argument("--vision-weights", default=None, help="Optional path to vision_bf16.safetensors (auto-detected in --model-dir)")
+    ap.add_argument("--vision-min-pixels", type=int, default=DEFAULT_MIN_PIXELS, help="Minimum image pixels for Qwen4 vision smart_resize")
+    ap.add_argument("--vision-max-pixels", type=int, default=DEFAULT_MAX_PIXELS, help="Maximum image pixels for Qwen4 vision smart_resize (default 1024x1024 = 1024 tokens)")
+    ap.add_argument("--preload-vision", action="store_true", help="Preload vision_bf16.safetensors at startup instead of lazy-loading on first image")
+    ap.add_argument("--no-vision", action="store_true", help="Disable vision encoder even if vision_bf16.safetensors is present")
     args = ap.parse_args()
     app = create_app(args)
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")

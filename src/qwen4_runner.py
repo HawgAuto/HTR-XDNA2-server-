@@ -803,6 +803,16 @@ class Qwen4NpuModel:
         ]
         L.q4_slot_reset.argtypes = [ctypes.c_void_p, ctypes.c_int]
         L.q4_slot_reset.restype = ctypes.c_int
+        if hasattr(L, "q4_engine_set_slot_vision"):
+            L.q4_engine_set_slot_vision.argtypes = [
+                ctypes.c_void_p, ctypes.c_int,
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+            ]
+            L.q4_engine_set_slot_vision.restype = ctypes.c_int
+        if hasattr(L, "q4_engine_clear_slot_vision_embeds"):
+            L.q4_engine_clear_slot_vision_embeds.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            L.q4_engine_clear_slot_vision_embeds.restype = ctypes.c_int
         L.q4_slot_get_seq_len.argtypes = [ctypes.c_void_p, ctypes.c_int]
         L.q4_slot_get_seq_len.restype = ctypes.c_int
         L.q4_slot_save_snapshot.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int32, ctypes.c_void_p]
@@ -965,6 +975,35 @@ class Qwen4NpuModel:
             self._slot_last_am[slot_id] = -1
             self._slot_last_lg[slot_id] = None
 
+    def set_slot_vision(
+        self,
+        slot_id: int,
+        pos3d: np.ndarray,
+        rope_delta: int,
+        img_positions: np.ndarray,
+        img_embeds: np.ndarray,
+    ) -> None:
+        if not hasattr(self.lib, "q4_engine_set_slot_vision"):
+            raise RuntimeError("libqwen4_so4.so does not export q4_engine_set_slot_vision; rebuild with scripts/build_qwen4.sh")
+        p3 = np.ascontiguousarray(pos3d, dtype=np.int32)
+        mrope_len = int(p3.shape[1]) if p3.ndim == 2 else 0
+        ipos = np.ascontiguousarray(img_positions, dtype=np.int32)
+        iemb = np.ascontiguousarray(img_embeds, dtype=np.float32)
+        n_img = int(ipos.size)
+        rc = self.lib.q4_engine_set_slot_vision(
+            self.eng, int(slot_id),
+            p3.ctypes.data if mrope_len > 0 else 0, mrope_len, int(rope_delta),
+            ipos.ctypes.data if n_img > 0 else 0,
+            iemb.ctypes.data if n_img > 0 else 0,
+            n_img,
+        )
+        if rc != 0:
+            raise RuntimeError(f"q4_engine_set_slot_vision failed rc={rc}")
+
+    def clear_slot_vision_embeds(self, slot_id: int) -> None:
+        if hasattr(self.lib, "q4_engine_clear_slot_vision_embeds"):
+            self.lib.q4_engine_clear_slot_vision_embeds(self.eng, int(slot_id))
+
     def forward(
         self,
         token_ids: list[int],
@@ -972,6 +1011,7 @@ class Qwen4NpuModel:
         return_logits: bool = True,
         compute_lm: bool = True,
         reuse_buf: bool = False,
+        cache_keys: list[int] | None = None,
     ) -> tuple[int, np.ndarray | None]:
         arr = np.ascontiguousarray(token_ids, dtype=np.int64)
         logits = (self._get_spec_logits_buf(1)[0] if reuse_buf else np.empty(Q4_VOCAB, dtype=np.float32)) if return_logits else None
@@ -986,7 +1026,8 @@ class Qwen4NpuModel:
             raise RuntimeError(f"q4_engine_forward failed rc={rc}")
         am = int(argmax.value) if need_lm else -1
         if 0 <= slot_id < Q4_MAX_SLOTS:
-            self._slot_tokens[slot_id].extend(int(t) for t in token_ids)
+            rec_keys = cache_keys if cache_keys is not None else token_ids
+            self._slot_tokens[slot_id].extend(int(t) for t in rec_keys)
             self._slot_last_am[slot_id] = am
             self._slot_last_lg[slot_id] = None if reuse_buf else (logits.copy() if logits is not None else None)
         return am, logits
@@ -1026,11 +1067,15 @@ class Qwen4NpuModel:
         slot_ids: list[int],
         token_lists: list[list[int]],
         return_logits: bool = False,
+        key_lists: list[list[int]] | None = None,
     ) -> tuple[list[int], np.ndarray | None]:
         """Packed variable-length multi-slot prefill (B = 1..8, sum(lens) <= 512)."""
         B = len(slot_ids)
         if B == 1:
-            am, lg = self.forward(token_lists[0], slot_id=slot_ids[0], return_logits=return_logits)
+            am, lg = self.forward(
+                token_lists[0], slot_id=slot_ids[0], return_logits=return_logits,
+                cache_keys=(key_lists[0] if key_lists is not None else None),
+            )
             return [am], (lg[None, :] if lg is not None else None)
         flat: list[int] = []
         lens: list[int] = []
@@ -1052,7 +1097,8 @@ class Qwen4NpuModel:
         out_ams = [int(x) for x in ams]
         for i, sid in enumerate(slot_ids):
             if 0 <= sid < Q4_MAX_SLOTS:
-                self._slot_tokens[sid].extend(int(t) for t in token_lists[i])
+                rec = key_lists[i] if key_lists is not None else token_lists[i]
+                self._slot_tokens[sid].extend(int(t) for t in rec)
                 self._slot_last_am[sid] = out_ams[i]
                 self._slot_last_lg[sid] = logits[i].copy() if logits is not None else None
         return out_ams, logits
@@ -1142,11 +1188,13 @@ class Qwen4NpuModel:
         free_slots: list[int],
         prompt_ids: list[int],
         return_logits: bool = False,
+        cache_keys: list[int] | None = None,
     ) -> tuple[int, int, int, np.ndarray | None]:
         """Select optimal free slot (Hot-Slot > Prefix Cache > Cold) WITHOUT running delta forward yet.
         Returns (slot, matched_len, exact_am_or_neg1, exact_lg_or_None).
         """
-        n = len(prompt_ids)
+        match_seq = cache_keys if cache_keys is not None else prompt_ids
+        n = len(match_seq)
         best_hot_slot = -1
         best_hot_len = 0
         for s in free_slots:
@@ -1159,7 +1207,7 @@ class Qwen4NpuModel:
                     continue
                 if not return_logits and self._slot_last_am[s] < 0:
                     continue
-            if st[0] == prompt_ids[0] and st[-1] == prompt_ids[sl - 1] and prompt_ids[:sl] == st:
+            if st[0] == match_seq[0] and st[-1] == match_seq[sl - 1] and match_seq[:sl] == st:
                 if sl > best_hot_len:
                     best_hot_len = sl
                     best_hot_slot = s
@@ -1176,8 +1224,8 @@ class Qwen4NpuModel:
                         continue
                     if not return_logits and entry[2] < 0:
                         continue
-                if key[0] == prompt_ids[0] and key[-1] == prompt_ids[kl - 1] and key[kl >> 1] == prompt_ids[kl >> 1]:
-                    if tuple(prompt_ids[:kl]) == key:
+                if key[0] == match_seq[0] and key[-1] == match_seq[kl - 1] and key[kl >> 1] == match_seq[kl >> 1]:
+                    if tuple(match_seq[:kl]) == key:
                         best_cache_len = kl
                         best_cache_key = key
 

@@ -163,6 +163,7 @@ curl -s http://localhost:8102/health | jq .
 - **`PREFIX_CACHE_MB` (`--prefix-cache-mb`):** Zero-copy multi-turn / Shared-RAG KV prefix cache RAM cap (`3072` MiB default; `1024` MiB for lean sidecar, `8192` MiB for 100K RAG).
 - **`PLE_CACHE_MB` (`--ple-cache-mb`):** Hot-row RAM LRU cache fronting the `40.96 GB` NVMe-streamed BF16 PLE table (`2048` MiB default; `512`–`1024` MiB keeps footprint tight).
 - **`--default-thinking --reasoning-effort high`:** Optional extra args for Qwen4 Thinking Mode (`<think>`) by default (`temperature=1.0`, `top_p=0.95`, `top_k=20`).
+- **Built-in Zero-GPU Vision (`vision_bf16.safetensors`, `852 MiB`):** Auto-detected and lazy-loaded on CPU (`0 B` extra RAM for text-only serving!) with full interleaved 3D mRoPE (`[11, 11, 10]`) and SHA-256 image prefix caching (`--vision-max-pixels`, `--preload-vision`, `--no-vision`).
 - **`OMP_NUM_THREADS` / `GOMP_SPINCOUNT`:** Tune CPU helper threads (`16` default) and OpenMP spin-wait (`300000` default; lower to `0` or pair with `boost=0` for cooler, quieter co-serving alongside an active GPU model).
 
 ---

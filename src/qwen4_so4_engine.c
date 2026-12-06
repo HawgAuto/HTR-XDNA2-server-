@@ -2757,6 +2757,19 @@ typedef struct {
   float*    mtp_v_sc;        // [Q4_QSA_NKV][max_seq]
   float*    mtp_idx_raw_k;   // [Q4_IDX_COMP][Q4_IDX_D]
   uint16_t* mtp_idx_comp_k;  // [max_seq/4 + 2][Q4_IDX_D]
+  // Multimodal Vision + Interleaved 3D mRoPE (lazy, 0 B for text-only!)
+  int       mrope_active;
+  int       mrope_len;
+  int       mrope_cap;
+  int       rope_delta;
+  float*    mrope_cos;       // [mrope_cap][Q4_QSA_ROT / 2]
+  float*    mrope_sin;       // [mrope_cap][Q4_QSA_ROT / 2]
+  int       vis_n;
+  int       vis_cap;
+  int       vis_map_len;
+  int       vis_map_cap;
+  int32_t*  vis_pos_map;     // [vis_map_cap]: -1 for text, >=0 index into vis_embeds
+  float*    vis_embeds;      // [vis_cap][Q4_H]
 } q4_slot_t;
 
 typedef struct q4_engine {
@@ -10661,8 +10674,43 @@ static inline void q4_qsa_head_writeout(
 }
 
 // Wave 35D-3b: Vectorized serial partial-block update for QSA indexer comp_k_cache (used for <=3 boundary tokens)
+static inline void q4_get_rope(
+    const q4_engine_t* e, const q4_slot_t* sl, int pos,
+    const float** cosp, const float** sinp
+) {
+  if (__builtin_expect(sl && sl->mrope_active, 0)) {
+    if (pos >= 0 && pos < sl->mrope_len) {
+      *cosp = sl->mrope_cos + (size_t)pos * (Q4_QSA_ROT / 2);
+      *sinp = sl->mrope_sin + (size_t)pos * (Q4_QSA_ROT / 2);
+      return;
+    }
+    int rpos = pos + sl->rope_delta;
+    if (rpos < 0) rpos = 0;
+    if (rpos >= e->max_seq) rpos = e->max_seq - 1;
+    *cosp = e->rope_cos + (size_t)rpos * (Q4_QSA_ROT / 2);
+    *sinp = e->rope_sin + (size_t)rpos * (Q4_QSA_ROT / 2);
+    return;
+  }
+  *cosp = e->rope_cos + (size_t)pos * (Q4_QSA_ROT / 2);
+  *sinp = e->rope_sin + (size_t)pos * (Q4_QSA_ROT / 2);
+}
+
+static inline void q4_load_tok_embed(
+    const q4_engine_t* e, const q4_slot_t* sl, int pos, int64_t tid, float* emb_out
+) {
+  if (__builtin_expect(sl && sl->vis_n > 0 && pos >= 0 && pos < sl->vis_map_len, 0)) {
+    int idx = sl->vis_pos_map[pos];
+    if (idx >= 0 && idx < sl->vis_n) {
+      memcpy(emb_out, sl->vis_embeds + (size_t)idx * Q4_H, Q4_H * sizeof(float));
+      return;
+    }
+  }
+  if (tid < 0 || tid >= Q4_VOCAB) tid = 0;
+  bf16_to_f32_vec(e->embed_bf16 + (size_t)tid * Q4_H, emb_out, Q4_H);
+}
+
 static inline void q4_qsa_comp_k_step1(
-    const q4_engine_t* e, const q4_layer_t* L,
+    const q4_engine_t* e, const q4_slot_t* sl, const q4_layer_t* L,
     const float* idx_k, int pos, float* raw_k_ring, uint16_t* comp_k_cache
 ) {
   int gslot = pos % Q4_IDX_COMP;
@@ -10677,8 +10725,8 @@ static inline void q4_qsa_comp_k_step1(
   }
   q4_gemma_rmsnorm(pooled, L->qsa_idx_k_norm, pooled, Q4_IDX_D, Q4_RMS_EPS);
   int first_pos = gblk * Q4_IDX_COMP;
-  q4_apply_neox_rope(pooled, e->rope_cos + (size_t)first_pos * (Q4_QSA_ROT / 2),
-                     e->rope_sin + (size_t)first_pos * (Q4_QSA_ROT / 2));
+  const float *rc, *rs; q4_get_rope(e, sl, first_pos, &rc, &rs);
+  q4_apply_neox_rope(pooled, rc, rs);
   fp32_to_fp16_vec(pooled, comp_k_cache + (size_t)gblk * Q4_IDX_D, Q4_IDX_D);
 }
 
@@ -11382,8 +11430,7 @@ static void q4_run_qsa(q4_engine_t* e, const q4_layer_t* L, q4_slot_t* sl, const
     const uint8_t* out_slab = dense_src + L->out_proj.w_off;
     const int pos = start_pos;
     const int kv_len = pos + 1;
-    const float* cosp = e->rope_cos + (size_t)pos * (Q4_QSA_ROT / 2);
-    const float* sinp = e->rope_sin + (size_t)pos * (Q4_QSA_ROT / 2);
+    const float *cosp, *sinp; q4_get_rope(e, sl, pos, &cosp, &sinp);
     const float scale = 1.0f / sqrtf((float)Q4_QSA_D);
     const int in_n_passes = Q4_QSA_QKV / 512;
     double t_in_end = 0.0, t_attn_end = 0.0;
@@ -11436,8 +11483,7 @@ static void q4_run_qsa(q4_engine_t* e, const q4_layer_t* L, q4_slot_t* sl, const
           }
           q4_gemma_rmsnorm(pooled, L->qsa_idx_k_norm, pooled, Q4_IDX_D, Q4_RMS_EPS);
           int first_pos = gblk * Q4_IDX_COMP;
-          q4_apply_neox_rope(pooled, e->rope_cos + (size_t)first_pos * (Q4_QSA_ROT / 2),
-                             e->rope_sin + (size_t)first_pos * (Q4_QSA_ROT / 2));
+          { const float *rc, *rs; q4_get_rope(e, sl, first_pos, &rc, &rs); q4_apply_neox_rope(pooled, rc, rs); }
           fp32_to_fp16_vec(pooled, comp_k_cache + (size_t)gblk * Q4_IDX_D, Q4_IDX_D);
         } else {
           int h = t - 3;
@@ -11631,8 +11677,7 @@ static void q4_run_qsa(q4_engine_t* e, const q4_layer_t* L, q4_slot_t* sl, const
         #pragma omp for schedule(static) nowait
         for (int m = 0; m < M; ++m) {
           int pos = start_pos + m;
-          const float* cosp = e->rope_cos + (size_t)pos * (Q4_QSA_ROT / 2);
-          const float* sinp = e->rope_sin + (size_t)pos * (Q4_QSA_ROT / 2);
+          const float *cosp, *sinp; q4_get_rope(e, sl, pos, &cosp, &sinp);
           const float* idx_qk = e->sc_idx_qk_all + (size_t)m * Q4_IDX_QKV;
           for (int ih = 0; ih < Q4_IDX_NQ; ++ih) {
             float* iq = idx_q_all + ((size_t)m * Q4_IDX_NQ + ih) * Q4_IDX_D;
@@ -11659,14 +11704,13 @@ static void q4_run_qsa(q4_engine_t* e, const q4_layer_t* L, q4_slot_t* sl, const
           _mm512_store_ps(pooled + d, _mm512_mul_ps(s, vq4));
         }
         q4_gemma_rmsnorm(pooled, L->qsa_idx_k_norm, pooled, Q4_IDX_D, Q4_RMS_EPS);
-        q4_apply_neox_rope(pooled, e->rope_cos + (size_t)first_pos * (Q4_QSA_ROT / 2),
-                           e->rope_sin + (size_t)first_pos * (Q4_QSA_ROT / 2));
+        { const float *rc, *rs; q4_get_rope(e, sl, first_pos, &rc, &rs); q4_apply_neox_rope(pooled, rc, rs); }
         fp32_to_fp16_vec(pooled, comp_k_cache + (size_t)gblk * Q4_IDX_D, Q4_IDX_D);
       }
       #pragma omp single nowait
       {
         for (int m = 0; m < ck_pre; ++m)
-          q4_qsa_comp_k_step1(e, L, e->sc_idx_qk_all + (size_t)m * Q4_IDX_QKV + 4 * Q4_IDX_D, start_pos + m, raw_k_ring, comp_k_cache);
+          q4_qsa_comp_k_step1(e, sl, L, e->sc_idx_qk_all + (size_t)m * Q4_IDX_QKV + 4 * Q4_IDX_D, start_pos + m, raw_k_ring, comp_k_cache);
         if (ck_nfull > 0 && ck_full_end == M) {
           for (int r = 0; r < Q4_IDX_COMP; ++r)
             memcpy(raw_k_ring + (size_t)r * Q4_IDX_D,
@@ -11674,7 +11718,7 @@ static void q4_run_qsa(q4_engine_t* e, const q4_layer_t* L, q4_slot_t* sl, const
                    Q4_IDX_D * sizeof(float));
         }
         for (int m = ck_full_end; m < M; ++m)
-          q4_qsa_comp_k_step1(e, L, e->sc_idx_qk_all + (size_t)m * Q4_IDX_QKV + 4 * Q4_IDX_D, start_pos + m, raw_k_ring, comp_k_cache);
+          q4_qsa_comp_k_step1(e, sl, L, e->sc_idx_qk_all + (size_t)m * Q4_IDX_QKV + 4 * Q4_IDX_D, start_pos + m, raw_k_ring, comp_k_cache);
       }
     }
     if (async_out && !e->out_proj_predeq) {
@@ -11735,8 +11779,7 @@ static void q4_run_qsa(q4_engine_t* e, const q4_layer_t* L, q4_slot_t* sl, const
     for (int m = 0; m < M; ++m) {
       int pos = start_pos + m;
       float* qkv = e->sc_qkvz + (size_t)m * Q4_QSA_QKV;
-      const float* cosp = e->rope_cos + (size_t)pos * (Q4_QSA_ROT / 2);
-      const float* sinp = e->rope_sin + (size_t)pos * (Q4_QSA_ROT / 2);
+      const float *cosp, *sinp; q4_get_rope(e, sl, pos, &cosp, &sinp);
       for (int h = 0; h < Q4_QSA_NQ; ++h) {
         float* qh = qkv + (size_t)h * (2 * Q4_QSA_D);
         q4_gemma_rmsnorm(qh, L->qsa_q_norm, qh, Q4_QSA_D, Q4_RMS_EPS);
@@ -11763,8 +11806,7 @@ static void q4_run_qsa(q4_engine_t* e, const q4_layer_t* L, q4_slot_t* sl, const
         #pragma omp for schedule(static) nowait
         for (int m = 0; m < M; ++m) {
           int pos = start_pos + m;
-          const float* cosp = e->rope_cos + (size_t)pos * (Q4_QSA_ROT / 2);
-          const float* sinp = e->rope_sin + (size_t)pos * (Q4_QSA_ROT / 2);
+          const float *cosp, *sinp; q4_get_rope(e, sl, pos, &cosp, &sinp);
           const float* idx_qk = e->sc_idx_qk_all + (size_t)m * Q4_IDX_QKV;
           for (int ih = 0; ih < Q4_IDX_NQ; ++ih) {
             float* iq = idx_q_all + ((size_t)m * Q4_IDX_NQ + ih) * Q4_IDX_D;
@@ -11790,14 +11832,13 @@ static void q4_run_qsa(q4_engine_t* e, const q4_layer_t* L, q4_slot_t* sl, const
           _mm512_store_ps(pooled + d, _mm512_mul_ps(s, vq4));
         }
         q4_gemma_rmsnorm(pooled, L->qsa_idx_k_norm, pooled, Q4_IDX_D, Q4_RMS_EPS);
-        q4_apply_neox_rope(pooled, e->rope_cos + (size_t)first_pos * (Q4_QSA_ROT / 2),
-                           e->rope_sin + (size_t)first_pos * (Q4_QSA_ROT / 2));
+        { const float *rc, *rs; q4_get_rope(e, sl, first_pos, &rc, &rs); q4_apply_neox_rope(pooled, rc, rs); }
         fp32_to_fp16_vec(pooled, comp_k_cache + (size_t)gblk * Q4_IDX_D, Q4_IDX_D);
       }
       #pragma omp single nowait
       {
         for (int m = 0; m < ck_pre_na; ++m)
-          q4_qsa_comp_k_step1(e, L, e->sc_idx_qk_all + (size_t)m * Q4_IDX_QKV + 4 * Q4_IDX_D, start_pos + m, raw_k_ring, comp_k_cache);
+          q4_qsa_comp_k_step1(e, sl, L, e->sc_idx_qk_all + (size_t)m * Q4_IDX_QKV + 4 * Q4_IDX_D, start_pos + m, raw_k_ring, comp_k_cache);
         if (ck_nfull_na > 0 && ck_full_end_na == M) {
           for (int r = 0; r < Q4_IDX_COMP; ++r)
             memcpy(raw_k_ring + (size_t)r * Q4_IDX_D,
@@ -11805,7 +11846,7 @@ static void q4_run_qsa(q4_engine_t* e, const q4_layer_t* L, q4_slot_t* sl, const
                    Q4_IDX_D * sizeof(float));
         }
         for (int m = ck_full_end_na; m < M; ++m)
-          q4_qsa_comp_k_step1(e, L, e->sc_idx_qk_all + (size_t)m * Q4_IDX_QKV + 4 * Q4_IDX_D, start_pos + m, raw_k_ring, comp_k_cache);
+          q4_qsa_comp_k_step1(e, sl, L, e->sc_idx_qk_all + (size_t)m * Q4_IDX_QKV + 4 * Q4_IDX_D, start_pos + m, raw_k_ring, comp_k_cache);
       }
     }
   }
@@ -15953,6 +15994,89 @@ int q4_slot_reset(q4_engine_t* e, int slot_id) {
   sl->mtp_pend_n = 0;
   sl->mtp_hi_mask = 0u;
   if (sl->mtp_idx_raw_k) memset(sl->mtp_idx_raw_k, 0, (size_t)Q4_IDX_COMP * Q4_IDX_D * sizeof(float));
+  sl->mrope_active = 0;
+  sl->mrope_len = 0;
+  sl->rope_delta = 0;
+  sl->vis_n = 0;
+  sl->vis_map_len = 0;
+  return 0;
+}
+
+int q4_engine_set_slot_vision(
+    q4_engine_t* e, int slot_id,
+    const int32_t* pos3d_flat, int mrope_len, int rope_delta,
+    const int32_t* img_positions, const float* img_embeds, int n_img
+) {
+  if (!e || slot_id < 0 || slot_id >= Q4_MAX_SLOTS) return -1;
+  if (mrope_len < 0 || mrope_len > e->max_seq || n_img < 0) return -2;
+  q4_slot_t* sl = &e->slots[slot_id];
+  if (!sl->active) q4_slot_reset(e, slot_id);
+
+  if (mrope_len > 0) {
+    if (!pos3d_flat) return -3;
+    const int half = Q4_QSA_ROT / 2; // 32
+    if (mrope_len > sl->mrope_cap) {
+      free(sl->mrope_cos);
+      free(sl->mrope_sin);
+      sl->mrope_cap = mrope_len;
+      sl->mrope_cos = (float*)aligned_alloc(64, (((size_t)mrope_len * half * sizeof(float)) + 63u) & ~(size_t)63u);
+      sl->mrope_sin = (float*)aligned_alloc(64, (((size_t)mrope_len * half * sizeof(float)) + 63u) & ~(size_t)63u);
+    }
+    const int32_t* pos_t = pos3d_flat;
+    const int32_t* pos_h = pos3d_flat + (size_t)mrope_len;
+    const int32_t* pos_w = pos3d_flat + (size_t)2 * (size_t)mrope_len;
+    for (int p = 0; p < mrope_len; ++p) {
+      int pt = pos_t[p]; if (pt < 0) pt = 0; if (pt >= e->max_seq) pt = e->max_seq - 1;
+      int ph = pos_h[p]; if (ph < 0) ph = 0; if (ph >= e->max_seq) ph = e->max_seq - 1;
+      int pw = pos_w[p]; if (pw < 0) pw = 0; if (pw >= e->max_seq) pw = e->max_seq - 1;
+      float* dst_c = sl->mrope_cos + (size_t)p * half;
+      float* dst_s = sl->mrope_sin + (size_t)p * half;
+      for (int d = 0; d < half; ++d) {
+        int rpos = (d % 3 == 1) ? ph : ((d % 3 == 2 && d < 30) ? pw : pt);
+        dst_c[d] = e->rope_cos[(size_t)rpos * half + d];
+        dst_s[d] = e->rope_sin[(size_t)rpos * half + d];
+      }
+    }
+    sl->mrope_active = 1;
+    sl->mrope_len = mrope_len;
+    sl->rope_delta = rope_delta;
+  } else {
+    sl->mrope_active = 0;
+    sl->mrope_len = 0;
+    sl->rope_delta = 0;
+  }
+
+  if (n_img > 0 && img_positions && img_embeds && mrope_len > 0) {
+    if (n_img > sl->vis_cap) {
+      free(sl->vis_embeds);
+      sl->vis_cap = n_img;
+      sl->vis_embeds = (float*)aligned_alloc(64, (((size_t)n_img * Q4_H * sizeof(float)) + 63u) & ~(size_t)63u);
+    }
+    memcpy(sl->vis_embeds, img_embeds, (size_t)n_img * Q4_H * sizeof(float));
+    if (mrope_len > sl->vis_map_cap) {
+      free(sl->vis_pos_map);
+      sl->vis_map_cap = mrope_len;
+      sl->vis_pos_map = (int32_t*)malloc((size_t)mrope_len * sizeof(int32_t));
+    }
+    for (int p = 0; p < mrope_len; ++p) sl->vis_pos_map[p] = -1;
+    for (int i = 0; i < n_img; ++i) {
+      int pos = img_positions[i];
+      if (pos >= 0 && pos < mrope_len) sl->vis_pos_map[pos] = i;
+    }
+    sl->vis_n = n_img;
+    sl->vis_map_len = mrope_len;
+  } else {
+    sl->vis_n = 0;
+    sl->vis_map_len = 0;
+  }
+  return 0;
+}
+
+int q4_engine_clear_slot_vision_embeds(q4_engine_t* e, int slot_id) {
+  if (!e || slot_id < 0 || slot_id >= Q4_MAX_SLOTS) return -1;
+  q4_slot_t* sl = &e->slots[slot_id];
+  sl->vis_n = 0;
+  sl->vis_map_len = 0;
   return 0;
 }
 
@@ -15991,6 +16115,8 @@ typedef struct {
   float*    mtp_v_sc;
   float*    mtp_idx_raw_k;
   uint16_t* mtp_idx_comp_k;
+  int       mrope_active;
+  int       rope_delta;
 } q4_snapshot_t;
 
 static void q4_parallel_memcpy(void* dst, const void* src, size_t nbytes) {
@@ -16047,6 +16173,8 @@ q4_snapshot_t* q4_slot_save_snapshot(
   e->slots[slot_id].prefix_len = sn->seq_len;
   sn->last_argmax = last_argmax;
   sn->has_logits = last_logits ? 1 : 0;
+  sn->mrope_active = sl->mrope_active;
+  sn->rope_delta = sl->rope_delta;
 
   const size_t ple_b = (size_t)Q4_PLE_STATE_LEN * Q4_HC_H * sizeof(float);
   const size_t gconv_b = (size_t)Q4_N_GDN * 3 * Q4_GDN_QKV * sizeof(float);
@@ -16158,6 +16286,11 @@ int q4_slot_restore_snapshot(q4_engine_t* e, int slot_id, const q4_snapshot_t* s
   sl->ple_prev2[1] = sn->ple_prev2[1];
   sl->prefix_uid = sn->uid;
   sl->prefix_len = sn->seq_len;
+  sl->mrope_active = sn->mrope_active;
+  sl->mrope_len = 0;
+  sl->rope_delta = sn->rope_delta;
+  sl->vis_n = 0;
+  sl->vis_map_len = 0;
 
   const size_t ple_b = (size_t)Q4_PLE_STATE_LEN * Q4_HC_H * sizeof(float);
   const size_t gconv_b = (size_t)Q4_N_GDN * 3 * Q4_GDN_QKV * sizeof(float);
@@ -16627,7 +16760,7 @@ static int q4_forward_m1_fused(
   int64_t tid_clamped = (token_id >= 0 && token_id < Q4_VOCAB) ? token_id : 0;
   {
     float emb[Q4_H] __attribute__((aligned(64)));
-    bf16_to_f32_vec(e->embed_bf16 + (size_t)tid_clamped * Q4_H, emb, Q4_H);
+    q4_load_tok_embed(e, sl, pos, tid_clamped, emb);
     for (int c = 0; c < Q4_HC; ++c) memcpy(e->sc_H + c * Q4_H, emb, Q4_H * sizeof(float));
   }
 
@@ -16746,8 +16879,7 @@ static int q4_forward_m1_fused(
   const float inv_sqrt_h = 1.0f / sqrtf((float)Q4_H);
   const float gdn_q_scale = 1.0f / sqrtf((float)Q4_GDN_D);
   const float qsa_scale   = 1.0f / sqrtf((float)Q4_QSA_D);
-  const float* qsa_cosp   = e->rope_cos + (size_t)pos * (Q4_QSA_ROT / 2);
-  const float* qsa_sinp   = e->rope_sin + (size_t)pos * (Q4_QSA_ROT / 2);
+  const float *qsa_cosp, *qsa_sinp; q4_get_rope(e, sl, pos, &qsa_cosp, &qsa_sinp);
   const size_t comp_layer_stride = (size_t)(e->max_seq / Q4_IDX_COMP + 2) * Q4_IDX_D;
   const int gdn_in_np = Q4_GDN_QKVZ / 512;
   const int qsa_in_np = Q4_QSA_QKV / 512;
@@ -17456,8 +17588,7 @@ static int q4_forward_m1_fused(
             }
             q4_gemma_rmsnorm(pooled, L->qsa_idx_k_norm, pooled, Q4_IDX_D, Q4_RMS_EPS);
             int first_pos = gblk * Q4_IDX_COMP;
-            q4_apply_neox_rope(pooled, e->rope_cos + (size_t)first_pos * (Q4_QSA_ROT / 2),
-                               e->rope_sin + (size_t)first_pos * (Q4_QSA_ROT / 2));
+            { const float *rc, *rs; q4_get_rope(e, sl, first_pos, &rc, &rs); q4_apply_neox_rope(pooled, rc, rs); }
             fp32_to_fp16_vec(pooled, comp_k_cache + (size_t)gblk * Q4_IDX_D, Q4_IDX_D);
           } else if (need_sparse_qsa && tid >= 3 && tid < 3 + Q4_IDX_NQ) {
             int ih = tid - 3;
@@ -18291,9 +18422,8 @@ int q4_engine_forward(
       #pragma omp parallel for schedule(static)
       for (int m = 0; m < M; ++m) {
         int64_t tid = toks[m];
-        if (tid < 0 || tid >= Q4_VOCAB) tid = 0;
         float emb[Q4_H] __attribute__((aligned(64)));
-        bf16_to_f32_vec(e->embed_bf16 + (size_t)tid * Q4_H, emb, Q4_H);
+        q4_load_tok_embed(e, sl, start_pos0 + m, tid, emb);
         float* hm = e->sc_H + (size_t)m * Q4_HC_H;
         for (int c = 0; c < Q4_HC; ++c) memcpy(hm + c * Q4_H, emb, Q4_H * sizeof(float));
       }
@@ -18513,9 +18643,8 @@ int q4_engine_forward(
 
     for (int m = 0; m < M; ++m) {
       int64_t tid = toks[m];
-      if (tid < 0 || tid >= Q4_VOCAB) tid = 0;
       float emb[Q4_H] __attribute__((aligned(64)));
-      bf16_to_f32_vec(e->embed_bf16 + (size_t)tid * Q4_H, emb, Q4_H);
+      q4_load_tok_embed(e, sl, start_pos + m, tid, emb);
       float* hm = e->sc_H + (size_t)m * Q4_HC_H;
       for (int c = 0; c < Q4_HC; ++c) memcpy(hm + c * Q4_H, emb, Q4_H * sizeof(float));
     }
@@ -19210,8 +19339,7 @@ static void q4_run_qsa_batch(q4_engine_t* e, const q4_layer_t* L, q4_slot_t** sl
         int b = bt / 19, t = bt % 19;
         q4_slot_t* sl = slots_b[b];
         int pos = sl->seq_len;
-        const float* cosp = e->rope_cos + (size_t)pos * (Q4_QSA_ROT / 2);
-        const float* sinp = e->rope_sin + (size_t)pos * (Q4_QSA_ROT / 2);
+        const float *cosp, *sinp; q4_get_rope(e, sl, pos, &cosp, &sinp);
         float* qkv = e->sc_qkvz + (size_t)b * Q4_QSA_QKV;
         if (t < 2) {
           int kvh = t;
@@ -19236,8 +19364,7 @@ static void q4_run_qsa_batch(q4_engine_t* e, const q4_layer_t* L, q4_slot_t** sl
           }
           q4_gemma_rmsnorm(pooled, L->qsa_idx_k_norm, pooled, Q4_IDX_D, Q4_RMS_EPS);
           int first_pos = gblk * Q4_IDX_COMP;
-          q4_apply_neox_rope(pooled, e->rope_cos + (size_t)first_pos * (Q4_QSA_ROT / 2),
-                             e->rope_sin + (size_t)first_pos * (Q4_QSA_ROT / 2));
+          { const float *rc, *rs; q4_get_rope(e, sl, first_pos, &rc, &rs); q4_apply_neox_rope(pooled, rc, rs); }
           fp32_to_fp16_vec(pooled, comp_k_cache + (size_t)gblk * Q4_IDX_D, Q4_IDX_D);
         } else {
           int h = t - 3;
@@ -19304,8 +19431,7 @@ static void q4_run_qsa_batch(q4_engine_t* e, const q4_layer_t* L, q4_slot_t** sl
       q4_slot_t* sl = slots_b[b];
       int pos = sl->seq_len;
       float* qkv = e->sc_qkvz + (size_t)b * Q4_QSA_QKV;
-      const float* cosp = e->rope_cos + (size_t)pos * (Q4_QSA_ROT / 2);
-      const float* sinp = e->rope_sin + (size_t)pos * (Q4_QSA_ROT / 2);
+      const float *cosp, *sinp; q4_get_rope(e, sl, pos, &cosp, &sinp);
       for (int h = 0; h < Q4_QSA_NQ; ++h) {
         float* qh = qkv + (size_t)h * (2 * Q4_QSA_D);
         q4_gemma_rmsnorm(qh, L->qsa_q_norm, qh, Q4_QSA_D, Q4_RMS_EPS);
@@ -19332,8 +19458,7 @@ static void q4_run_qsa_batch(q4_engine_t* e, const q4_layer_t* L, q4_slot_t** sl
       int pos = sl->seq_len;
       const float* idx_qk = e->sc_idx_qk_all + (size_t)b * Q4_IDX_QKV;
       if (pos + 1 > Q4_IDX_BUDGET) {
-        const float* cosp = e->rope_cos + (size_t)pos * (Q4_QSA_ROT / 2);
-        const float* sinp = e->rope_sin + (size_t)pos * (Q4_QSA_ROT / 2);
+        const float *cosp, *sinp; q4_get_rope(e, sl, pos, &cosp, &sinp);
         for (int ih = 0; ih < Q4_IDX_NQ; ++ih) {
           float* iq = idx_q_all + ((size_t)b * Q4_IDX_NQ + ih) * Q4_IDX_D;
           q4_gemma_rmsnorm(idx_qk + ih * Q4_IDX_D, L->qsa_idx_q_norm, iq, Q4_IDX_D, Q4_RMS_EPS);
@@ -19354,8 +19479,7 @@ static void q4_run_qsa_batch(q4_engine_t* e, const q4_layer_t* L, q4_slot_t** sl
       }
       q4_gemma_rmsnorm(pooled, L->qsa_idx_k_norm, pooled, Q4_IDX_D, Q4_RMS_EPS);
       int first_pos = gblk * Q4_IDX_COMP;
-      q4_apply_neox_rope(pooled, e->rope_cos + (size_t)first_pos * (Q4_QSA_ROT / 2),
-                         e->rope_sin + (size_t)first_pos * (Q4_QSA_ROT / 2));
+      { const float *rc, *rs; q4_get_rope(e, sl, first_pos, &rc, &rs); q4_apply_neox_rope(pooled, rc, rs); }
       fp32_to_fp16_vec(pooled, comp_k_cache + (size_t)gblk * Q4_IDX_D, Q4_IDX_D);
     }
 
@@ -21367,8 +21491,7 @@ static int q4_decode_batch_fused(
           for (int b = 0; b < B; ++b) {
             q4_slot_t* sl = slots_b[b];
             int pos = sl->seq_len + ((is_spec == 1) ? b : ((is_spec == 2) ? (b % ms_step) : 0));
-            const float* cosp = e->rope_cos + (size_t)pos * (Q4_QSA_ROT / 2);
-            const float* sinp = e->rope_sin + (size_t)pos * (Q4_QSA_ROT / 2);
+            const float *cosp, *sinp; q4_get_rope(e, sl, pos, &cosp, &sinp);
             float* qh = e->sc_qkvz + (size_t)b * Q4_QSA_QKV + (size_t)tid * (2 * Q4_QSA_D);
             q4_gemma_rmsnorm(qh, L->qsa_q_norm, qh, Q4_QSA_D, Q4_RMS_EPS);
             q4_apply_neox_rope(qh, cosp, sinp);
@@ -21378,8 +21501,7 @@ static int q4_decode_batch_fused(
             for (int b = 0; b < B; ++b) {
               q4_slot_t* sl = slots_b[b];
               int pos = sl->seq_len + ((is_spec == 1) ? b : ((is_spec == 2) ? (b % ms_step) : 0));
-              const float* cosp = e->rope_cos + (size_t)pos * (Q4_QSA_ROT / 2);
-              const float* sinp = e->rope_sin + (size_t)pos * (Q4_QSA_ROT / 2);
+              const float *cosp, *sinp; q4_get_rope(e, sl, pos, &cosp, &sinp);
               float* qkv = e->sc_qkvz + (size_t)b * Q4_QSA_QKV;
               float* kh = qkv + 8192 + (size_t)kvh * Q4_QSA_D;
               const float* vh = qkv + 8704 + (size_t)kvh * Q4_QSA_D;
@@ -21412,8 +21534,7 @@ static int q4_decode_batch_fused(
                 }
                 q4_gemma_rmsnorm(pooled, L->qsa_idx_k_norm, pooled, Q4_IDX_D, Q4_RMS_EPS);
                 int first_pos = gblk * Q4_IDX_COMP;
-                q4_apply_neox_rope(pooled, e->rope_cos + (size_t)first_pos * (Q4_QSA_ROT / 2),
-                                   e->rope_sin + (size_t)first_pos * (Q4_QSA_ROT / 2));
+                { const float *rc, *rs; q4_get_rope(e, sl, first_pos, &rc, &rs); q4_apply_neox_rope(pooled, rc, rs); }
                 fp32_to_fp16_vec(pooled, comp_k_cache + (size_t)gblk * Q4_IDX_D, Q4_IDX_D);
               }
             }
@@ -21423,8 +21544,7 @@ static int q4_decode_batch_fused(
               q4_slot_t* sl = slots_b[b];
               int pos = sl->seq_len + ((is_spec == 1) ? b : ((is_spec == 2) ? (b % ms_step) : 0));
               if (pos + 1 > Q4_IDX_BUDGET) {
-                const float* cosp = e->rope_cos + (size_t)pos * (Q4_QSA_ROT / 2);
-                const float* sinp = e->rope_sin + (size_t)pos * (Q4_QSA_ROT / 2);
+                const float *cosp, *sinp; q4_get_rope(e, sl, pos, &cosp, &sinp);
                 const float* idx_qk = e->sc_idx_qk_all + (size_t)b * Q4_IDX_QKV;
                 float* iq = e->sc_idx_q + ((size_t)b * Q4_IDX_NQ + ih) * Q4_IDX_D;
                 q4_gemma_rmsnorm(idx_qk + ih * Q4_IDX_D, L->qsa_idx_q_norm, iq, Q4_IDX_D, Q4_RMS_EPS);
@@ -22795,8 +22915,7 @@ static void q4_run_qsa_prefill_batch(
       int b = tok_slot[m], pos = tok_pos[m];
       q4_slot_t* sl = slots_b[b];
       float* qkv = e->sc_qkvz + (size_t)m * Q4_QSA_QKV;
-      const float* cosp = e->rope_cos + (size_t)pos * (Q4_QSA_ROT / 2);
-      const float* sinp = e->rope_sin + (size_t)pos * (Q4_QSA_ROT / 2);
+      const float *cosp, *sinp; q4_get_rope(e, sl, pos, &cosp, &sinp);
       for (int h = 0; h < Q4_QSA_NQ; ++h) {
         float* qh = qkv + (size_t)h * (2 * Q4_QSA_D);
         q4_gemma_rmsnorm(qh, L->qsa_q_norm, qh, Q4_QSA_D, Q4_RMS_EPS);
@@ -22831,7 +22950,7 @@ static void q4_run_qsa_prefill_batch(
       int nfull = (lb - pre) / Q4_IDX_COMP;
       int full_end = pre + nfull * Q4_IDX_COMP;
       for (int dm = 0; dm < pre; ++dm)
-        q4_qsa_comp_k_step1(e, L, e->sc_idx_qk_all + (size_t)(m0 + dm) * Q4_IDX_QKV + 4 * Q4_IDX_D, sp + dm, raw_k_ring, comp_k_cache);
+        q4_qsa_comp_k_step1(e, sl, L, e->sc_idx_qk_all + (size_t)(m0 + dm) * Q4_IDX_QKV + 4 * Q4_IDX_D, sp + dm, raw_k_ring, comp_k_cache);
       const __m512 vq4 = _mm512_set1_ps(0.25f);
       for (int fb = 0; fb < nfull; ++fb) {
         int dm0 = pre + fb * Q4_IDX_COMP;
@@ -22847,8 +22966,7 @@ static void q4_run_qsa_prefill_batch(
           _mm512_store_ps(pooled + d, _mm512_mul_ps(s, vq4));
         }
         q4_gemma_rmsnorm(pooled, L->qsa_idx_k_norm, pooled, Q4_IDX_D, Q4_RMS_EPS);
-        q4_apply_neox_rope(pooled, e->rope_cos + (size_t)first_pos * (Q4_QSA_ROT / 2),
-                           e->rope_sin + (size_t)first_pos * (Q4_QSA_ROT / 2));
+        { const float *rc, *rs; q4_get_rope(e, sl, first_pos, &rc, &rs); q4_apply_neox_rope(pooled, rc, rs); }
         fp32_to_fp16_vec(pooled, comp_k_cache + (size_t)gblk * Q4_IDX_D, Q4_IDX_D);
       }
       if (nfull > 0 && full_end == lb) {
@@ -22858,7 +22976,7 @@ static void q4_run_qsa_prefill_batch(
                  Q4_IDX_D * sizeof(float));
       }
       for (int dm = full_end; dm < lb; ++dm)
-        q4_qsa_comp_k_step1(e, L, e->sc_idx_qk_all + (size_t)(m0 + dm) * Q4_IDX_QKV + 4 * Q4_IDX_D, sp + dm, raw_k_ring, comp_k_cache);
+        q4_qsa_comp_k_step1(e, sl, L, e->sc_idx_qk_all + (size_t)(m0 + dm) * Q4_IDX_QKV + 4 * Q4_IDX_D, sp + dm, raw_k_ring, comp_k_cache);
     }
   }
 
@@ -23135,13 +23253,16 @@ int q4_engine_prefill_batch(
   }
   if (total_M > Q4_MAX_CHUNK) return -3;
 
-  for (int m = 0; m < total_M; ++m) {
-    int64_t tid = token_ids_flat[m];
-    if (tid < 0 || tid >= Q4_VOCAB) tid = 0;
-    float emb[Q4_H] __attribute__((aligned(64)));
-    bf16_to_f32_vec(e->embed_bf16 + (size_t)tid * Q4_H, emb, Q4_H);
-    float* hm = e->sc_H + (size_t)m * Q4_HC_H;
-    for (int c = 0; c < Q4_HC; ++c) memcpy(hm + c * Q4_H, emb, Q4_H * sizeof(float));
+  for (int b = 0; b < B; ++b) {
+    q4_slot_t* sl = slots_b[b];
+    int m0 = offs[b], lb = lens[b], sp = sl->seq_len;
+    for (int t = 0; t < lb; ++t) {
+      int m = m0 + t;
+      float emb[Q4_H] __attribute__((aligned(64)));
+      q4_load_tok_embed(e, sl, sp + t, token_ids_flat[m], emb);
+      float* hm = e->sc_H + (size_t)m * Q4_HC_H;
+      for (int c = 0; c < Q4_HC; ++c) memcpy(hm + c * Q4_H, emb, Q4_H * sizeof(float));
+    }
   }
 
   e->has_pre_inj = 0;
@@ -23441,8 +23562,7 @@ int q4_engine_spec_commit(q4_engine_t* e, int slot_id, int n_commit) {
       }
       q4_gemma_rmsnorm(pooled, L->qsa_idx_k_norm, pooled, Q4_IDX_D, Q4_RMS_EPS);
       int first_pos = gblk * Q4_IDX_COMP;
-      q4_apply_neox_rope(pooled, e->rope_cos + (size_t)first_pos * (Q4_QSA_ROT / 2),
-                         e->rope_sin + (size_t)first_pos * (Q4_QSA_ROT / 2));
+      { const float *rc, *rs; q4_get_rope(e, sl, first_pos, &rc, &rs); q4_apply_neox_rope(pooled, rc, rs); }
       fp32_to_fp16_vec(pooled, comp_k_cache + (size_t)gblk * Q4_IDX_D, Q4_IDX_D);
     }
   }
@@ -23748,8 +23868,7 @@ int q4_engine_spec_commit_multi(
         }
         q4_gemma_rmsnorm(pooled, L->qsa_idx_k_norm, pooled, Q4_IDX_D, Q4_RMS_EPS);
         int first_pos = gblk * Q4_IDX_COMP;
-        q4_apply_neox_rope(pooled, e->rope_cos + (size_t)first_pos * (Q4_QSA_ROT / 2),
-                           e->rope_sin + (size_t)first_pos * (Q4_QSA_ROT / 2));
+        { const float *rc, *rs; q4_get_rope(e, sl, first_pos, &rc, &rs); q4_apply_neox_rope(pooled, rc, rs); }
         fp32_to_fp16_vec(pooled, comp_k_cache + (size_t)gblk * Q4_IDX_D, Q4_IDX_D);
       }
     }
@@ -24115,8 +24234,7 @@ static void q4_mtp_kv_only_batch(
     for (int m = 0; m < M; ++m) {
       int pos = start_pos + m;
       float* qkv = e->sc_qkvz + (size_t)m * Q4_QSA_QKV;
-      const float* cosp = e->rope_cos + (size_t)pos * (Q4_QSA_ROT / 2);
-      const float* sinp = e->rope_sin + (size_t)pos * (Q4_QSA_ROT / 2);
+      const float *cosp, *sinp; q4_get_rope(e, sl, pos, &cosp, &sinp);
       for (int kvh = 0; kvh < Q4_QSA_NKV; ++kvh) {
         float* kh = qkv + 8192 + (size_t)kvh * Q4_QSA_D;
         const float* vh = qkv + 8704 + (size_t)kvh * Q4_QSA_D;
@@ -24143,15 +24261,14 @@ static void q4_mtp_kv_only_batch(
         _mm512_store_ps(pooled + d, _mm512_mul_ps(s, vq4));
       }
       q4_gemma_rmsnorm(pooled, L->qsa_idx_k_norm, pooled, Q4_IDX_D, Q4_RMS_EPS);
-      q4_apply_neox_rope(pooled, e->rope_cos + (size_t)first_pos * (Q4_QSA_ROT / 2),
-                         e->rope_sin + (size_t)first_pos * (Q4_QSA_ROT / 2));
+      { const float *rc, *rs; q4_get_rope(e, sl, first_pos, &rc, &rs); q4_apply_neox_rope(pooled, rc, rs); }
       fp32_to_fp16_vec(pooled, sl->mtp_idx_comp_k + (size_t)gblk * Q4_IDX_D, Q4_IDX_D);
     }
 
     #pragma omp single nowait
     {
       for (int m = 0; m < ck_pre_c; ++m)
-        q4_qsa_comp_k_step1(e, L, e->sc_idx_qk_all + (size_t)m * Q4_IDX_QKV + 4 * Q4_IDX_D, start_pos + m, sl->mtp_idx_raw_k, sl->mtp_idx_comp_k);
+        q4_qsa_comp_k_step1(e, sl, L, e->sc_idx_qk_all + (size_t)m * Q4_IDX_QKV + 4 * Q4_IDX_D, start_pos + m, sl->mtp_idx_raw_k, sl->mtp_idx_comp_k);
       if (ck_nfull > 0 && ck_full_end == M) {
         for (int r = 0; r < Q4_IDX_COMP; ++r)
           memcpy(sl->mtp_idx_raw_k + (size_t)r * Q4_IDX_D,
@@ -24159,7 +24276,7 @@ static void q4_mtp_kv_only_batch(
                  Q4_IDX_D * sizeof(float));
       }
       for (int m = ck_full_end; m < M; ++m)
-        q4_qsa_comp_k_step1(e, L, e->sc_idx_qk_all + (size_t)m * Q4_IDX_QKV + 4 * Q4_IDX_D, start_pos + m, sl->mtp_idx_raw_k, sl->mtp_idx_comp_k);
+        q4_qsa_comp_k_step1(e, sl, L, e->sc_idx_qk_all + (size_t)m * Q4_IDX_QKV + 4 * Q4_IDX_D, start_pos + m, sl->mtp_idx_raw_k, sl->mtp_idx_comp_k);
     }
   }
   e->prof_mtp[0] += q4_now_s() - t0;
@@ -24245,8 +24362,7 @@ static void q4_mtp_step_m1_fused(
   const int kv_len = pos + 1;
   const int need_sparse = (kv_len > Q4_IDX_BUDGET);
   const float qsa_scale = 1.0f / sqrtf((float)Q4_QSA_D);
-  const float* cosp = e->rope_cos + (size_t)pos * (Q4_QSA_ROT / 2);
-  const float* sinp = e->rope_sin + (size_t)pos * (Q4_QSA_ROT / 2);
+  const float *cosp, *sinp; q4_get_rope(e, sl, pos, &cosp, &sinp);
   const int qsa_in_np = Q4_QSA_QKV / 512;
 
   float    H_mtp[Q4_HC_H] __attribute__((aligned(64)));
@@ -24477,7 +24593,7 @@ static void q4_mtp_step_m1_fused(
         q4_apply_neox_rope(kh, cosp, sinp);
         q4_slot_mtp_kv_write(sl, e->max_seq, kvh, pos, kh, vh);
       } else if (t == 2) {
-        q4_qsa_comp_k_step1(e, L, e->sc_idx_qk_all + 4 * Q4_IDX_D, pos, sl->mtp_idx_raw_k, sl->mtp_idx_comp_k);
+        q4_qsa_comp_k_step1(e, sl, L, e->sc_idx_qk_all + 4 * Q4_IDX_D, pos, sl->mtp_idx_raw_k, sl->mtp_idx_comp_k);
       } else if (t < 19) {
         int h = t - 3;
         float* qh = e->sc_qkvz + (size_t)h * (2 * Q4_QSA_D);
@@ -25195,15 +25311,14 @@ static void q4_mtp_kv_only_multi(
       float* kh = qkv + 8192 + (size_t)kvh * Q4_QSA_D;
       const float* vh = qkv + 8704 + (size_t)kvh * Q4_QSA_D;
       q4_gemma_rmsnorm(kh, L->qsa_k_norm, kh, Q4_QSA_D, Q4_RMS_EPS);
-      q4_apply_neox_rope(kh, e->rope_cos + (size_t)pos * (Q4_QSA_ROT / 2),
-                         e->rope_sin + (size_t)pos * (Q4_QSA_ROT / 2));
+      { const float *rc, *rs; q4_get_rope(e, slots_m[m], pos, &rc, &rs); q4_apply_neox_rope(kh, rc, rs); }
       q4_slot_mtp_kv_write(slots_m[m], e->max_seq, kvh, pos, kh, vh);
     }
 
     #pragma omp single
     {
       for (int m = 0; m < M; ++m)
-        q4_qsa_comp_k_step1(e, L, e->sc_idx_qk_all + (size_t)m * Q4_IDX_QKV + 4 * Q4_IDX_D,
+        q4_qsa_comp_k_step1(e, slots_m[m], L, e->sc_idx_qk_all + (size_t)m * Q4_IDX_QKV + 4 * Q4_IDX_D,
                              pos_m[m], slots_m[m]->mtp_idx_raw_k, slots_m[m]->mtp_idx_comp_k);
     }
   }
@@ -25464,8 +25579,7 @@ static void q4_mtp_step_batch_fused(
       int b = bt / 19, t = bt % 19;
       q4_slot_t* sl = slots_b[b];
       int pos = pos_arr[b];
-      const float* cosp = e->rope_cos + (size_t)pos * (Q4_QSA_ROT / 2);
-      const float* sinp = e->rope_sin + (size_t)pos * (Q4_QSA_ROT / 2);
+      const float *cosp, *sinp; q4_get_rope(e, sl, pos, &cosp, &sinp);
       float* qkv = e->sc_qkvz + (size_t)b * Q4_QSA_QKV;
       if (t < 16) {
         float* qh = qkv + (size_t)t * (2 * Q4_QSA_D);
@@ -25487,7 +25601,7 @@ static void q4_mtp_step_batch_fused(
           }
         }
       } else {
-        q4_qsa_comp_k_step1(e, L, e->sc_idx_qk_all + (size_t)b * Q4_IDX_QKV + 4 * Q4_IDX_D,
+        q4_qsa_comp_k_step1(e, sl, L, e->sc_idx_qk_all + (size_t)b * Q4_IDX_QKV + 4 * Q4_IDX_D,
                              pos, sl->mtp_idx_raw_k, sl->mtp_idx_comp_k);
       }
     }
@@ -27046,6 +27160,10 @@ void q4_engine_destroy(q4_engine_t* e) {
     free(e->slots[i].mtp_v_sc);
     free(e->slots[i].mtp_idx_raw_k);
     free(e->slots[i].mtp_idx_comp_k);
+    free(e->slots[i].mrope_cos);
+    free(e->slots[i].mrope_sin);
+    free(e->slots[i].vis_pos_map);
+    free(e->slots[i].vis_embeds);
   }
   if (e->mtp_loaded) {
     if (!e->mtp_layer.moe_w_is_bo) free(e->mtp_layer.moe_w);
