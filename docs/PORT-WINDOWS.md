@@ -190,7 +190,90 @@ Prefer a thin `compat.h` selected by `#ifdef _WIN32` over touching 29 call sites
 - **Sandbox**: `d1` imports Python modules from the HF model dir; `omni` fetches
   URLs and runs `ffmpeg`. Run untrusted checkpoints sandboxed.
 
-## 7. References
+## 7. Qwen4-35B-A3B-HTR-SO4 (PLE-on-SSD model)
+
+Status: **serving on the NPU on toth (2026-12-07)**, including long context up to
+the configured `max_seq`. Separate engine (`src/qwen4_so4_engine.c`, DLL
+`libqwen4_so4.dll`), separate build (`scripts/build_qwen4.ps1`) and its own
+`.def` (`scripts/qwen4_so4.def`, 45 exports).
+
+Run:
+
+```
+scripts\build_qwen4.ps1        # clang-cl, RC=0, libqwen4_so4.dll 1.5 MiB
+python -u src\qwen4_server.py --host 127.0.0.1 --port 8102 ^
+  --model-dir C:\Users\ai\models\hf\hstolte\Qwen4-35B-A3B-HTR-SO4 ^
+  --max-seq 8192 --max-batch 1 --ple-cache-mb 1024 --prefix-cache-mb 1024 ^
+  --lm-mode 2 --no-vision
+```
+
+Startup: `Loaded 40 layers in 12-17 s | Dense: SO4-K5.0 | Native MTP: ON
+(~344 MiB) | PLE SSD: 160,003,584 rows (38.15 GiB on NVMe) | Hot PLE LRU Cache:
+977.8 MiB`. Decode 34-37 tok/s.
+
+The PLE sidecar is eight shards `ple_bf16_00..07.bin` at 5,120,114,688 B each.
+They must be fully materialized: a sparse shard returns zeros silently, so the
+model answers fluently but wrongly. `fsutil file queryvaliddata <f>` on each
+shard is the check.
+
+### 7.1 Two bugs fixed during bring-up
+
+**PLE gather `rc=-1` -> `abort()` -> IREE `FIRMWARE status 0x8`.**
+Several gather threads shared one `FILE_FLAG_OVERLAPPED` handle with
+`hEvent == NULL`. With no event, completion is signalled on the file handle, so
+a thread could reap *another* thread's completion: `GetOverlappedResult`
+returned TRUE with 0 bytes, the gather reported a short read, and
+`q4_ple_async_wait()` aborted. The abort then surfaced as a secondary IREE
+`driver_failure ... FIRMWARE status 0x00000008`, which reads as an NPU fault and
+sends you chasing the device instead of the I/O path.
+
+Fix: a thread-local `HANDLE` event, `ResetEvent` before each `ReadFile`,
+`ov.hEvent` set per call. A second real defect hid behind it: `meta_bytes`
+accounted a descriptor as 4 bytes while `ple_file_t` is 8 on Windows, which
+undersized the scratch buffer by 4 bytes per unique row.
+
+**Long-context crash: HTTP 400 `stack overflow` / `access violation writing
+0x...B80000`.** The address being a 2 MiB multiple means "just past a
+`q4_alloc_huge()` region". Two independent causes:
+
+1. `e->sc_Hn` was allocated for `Q4_MAX_CHUNK` (512) rows, but the layer-outer
+   macro-prefill path indexes it by `M` up to `Q4_MAX_LO_M` (4096).
+   `q4_precompute_hc_inj()` reads it as `M` full float rows
+   (`Hn + m * Q4_HC_H`), so a 4096-token chunk overran a 16 MiB buffer by
+   ~128 MiB. `sc_H`, `sc_in`, `sc_out`, `sc_xbf16` and `sc_hc_inj` were all
+   already sized for `Q4_MAX_LO_M`; only `sc_Hn` was missed. **Cross-platform
+   defect**, it would hit Linux identically.
+2. The `qwen4-engine` worker thread ran on the default stack, 1 MB on Windows,
+   while `q4_run_moe_lo()` keeps ~278 KiB of `Q4_MAX_LO_M`-sized arrays on the
+   stack (`top_idx`, `top_w`, `sh_gate_arr`). Fixed with
+   `threading.stack_size(64 MB)` before the thread starts.
+
+Both symptoms are SEH exceptions raised in native code and surface through
+ctypes as `str(payload)`, so they arrive as HTTP 400 — the message text does not
+exist anywhere in the sources. Do not grep for it; correlate with the address.
+
+Measured before/after, cold, single request, temperature 0:
+
+| prompt tokens | before | after |
+|---|---|---|
+| 1135 / 1335 / 1535 / 1735 / 1935 | FAIL | OK, correct answer |
+| 2535 | — | 1.8 s |
+| 4035 | — | 2.2 s |
+| 6035 | — | 3.4 s |
+| 9035 | — | rejected by `max_seq=8192`, not a crash |
+
+### 7.2 Not yet done
+
+- Loaded-module scan of the live process to prove every runtime DLL comes from
+  the intended dist.
+- `PLE_GATHER_MAX_THREADS=1` control run on a long prompt, to close out the
+  gather-vs-engine question independently.
+- Long-context prefix-cache / continuation reuse probe.
+- `max_seq` above 8192 is neither raised nor validated.
+- Omni (vision/audio), d1 decisions, hot-swap and batching are not exercised for
+  this model on Windows; the server runs `--no-vision`.
+
+## 8. References
 
 - `hrx-system` (Loom, `libamdf`, Windows wheel):
   https://github.com/ROCm/hrx-system (`libamdf/README.md`, `releases`, targets).
