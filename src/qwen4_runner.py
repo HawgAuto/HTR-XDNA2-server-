@@ -24,6 +24,7 @@ os.environ["HIP_VISIBLE_DEVICES"] = ""
 os.environ["CUDA_VISIBLE_DEVICES"] = ""
 os.environ.setdefault("OMP_NUM_THREADS", "16")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 import numpy as np
 from jinja2 import Environment
@@ -494,7 +495,18 @@ class Qwen4NpuModel:
         self.ple_manifest = json.loads((self.model_dir / "ple_ssd_manifest.json").read_text())
         self.protocol = Qwen4ChatProtocol(self.model_dir)
 
-        self.lib = ctypes.CDLL(str(self.repo_root / "libqwen4_so4.so"))
+        self._dll_dirs = []
+        if os.name == "nt":
+            _add_dll = getattr(os, "add_dll_directory", None)
+            if _add_dll is not None:
+                try:
+                    self._dll_dirs.append(_add_dll(str(self.repo_root)))
+                except OSError:
+                    pass
+            _lib_name = "libqwen4_so4.dll"
+        else:
+            _lib_name = "libqwen4_so4.so"
+        self.lib = ctypes.CDLL(str(self.repo_root / _lib_name))
         self._bind_ctypes()
 
         self.dense_bpw = float(self.manifest.get("dense_bpw", 3.0))
