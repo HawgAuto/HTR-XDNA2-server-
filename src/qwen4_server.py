@@ -136,6 +136,7 @@ class Qwen4Scheduler:
         self._stop = threading.Event()
 
         self._cv = threading.Condition()
+        self._engine_lock = threading.Lock()  # Serialize CPU BF16 ViT between closed NPU epochs (prevents amdxdna TDR timeout)
         self._pending: deque[_GenRequest] = deque()
         self._prefilling: deque[_GenRequest] = deque()
         self._active: list[_GenRequest] = []
@@ -879,11 +880,14 @@ class Qwen4Scheduler:
                             self._cv.wait(timeout=0.5)
                     if self._stop.is_set():
                         break
-                self._admit_pending()
+                with self._engine_lock:
+                    self._admit_pending()
                 if self._prefilling:
-                    self._step_prefill_chunk()
+                    with self._engine_lock:
+                        self._step_prefill_chunk()
                 if self._active:
-                    self._step_active_batch()
+                    with self._engine_lock:
+                        self._step_active_batch()
         finally:
             if self.model is not None:
                 self.model.close()
@@ -972,7 +976,12 @@ def create_app(args: argparse.Namespace) -> FastAPI:
             if hit is not None:
                 emb, thw = hit
             else:
-                emb, thw = vision_enc.encode_image(img)
+                sched_cur = sched_box.get("sched")
+                if sched_cur is not None:
+                    with sched_cur._engine_lock:
+                        emb, thw = vision_enc.encode_image(img)
+                else:
+                    emb, thw = vision_enc.encode_image(img)
                 with vis_lru_lock:
                     vis_lru[sha] = (emb, thw)
                     while len(vis_lru) > 32:
