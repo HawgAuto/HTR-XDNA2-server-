@@ -1110,7 +1110,7 @@ class EngineScheduler:
     def _new_prefix_cache(self, npu: So4NpuModel) -> RadixPrefixCache:
         def _zero_blk(pb: int):
             npu.lib.so4_engine_kv_zero_block(npu.eng, pb)
-        return RadixPrefixCache(self.num_kv_blocks, _zero_blk, max_conv_snapshots=128)
+        return RadixPrefixCache(self.num_kv_blocks, _zero_blk, max_conv_snapshots=2048)
 
     def _activate_bundle(self, bundle: _ResidentEngine, omni: OmniRuntime, tok: Tokenizer, proto: ChatProtocol, d1: D1DecisionRuntime | None) -> None:
         if self._dspark is not None:

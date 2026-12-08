@@ -496,7 +496,6 @@ int dspark_draft_block(void* handle, const float* block_emb_8xH, int anchor_pos,
 
           for (int t = t_beg; t < t_end; ++t) {
             const uint16_t* kb = L->k_ctx + (size_t)t * kv_dim + kh * 128;
-            const uint16_t* vb = L->v_ctx + (size_t)t * kv_dim + kh * 128;
             __m512 k0 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)(kb +   0))), 16));
             __m512 k1 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)(kb +  16))), 16));
             __m512 k2 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)(kb +  32))), 16));
@@ -505,15 +504,9 @@ int dspark_draft_block(void* handle, const float* block_emb_8xH, int anchor_pos,
             __m512 k5 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)(kb +  80))), 16));
             __m512 k6 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)(kb +  96))), 16));
             __m512 k7 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)(kb + 112))), 16));
-            __m512 v0 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)(vb +   0))), 16));
-            __m512 v1 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)(vb +  16))), 16));
-            __m512 v2 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)(vb +  32))), 16));
-            __m512 v3 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)(vb +  48))), 16));
-            __m512 v4 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)(vb +  64))), 16));
-            __m512 v5 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)(vb +  80))), 16));
-            __m512 v6 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)(vb +  96))), 16));
-            __m512 v7 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)(vb + 112))), 16));
 
+            float scs[32];
+            uint32_t active_mask = 0;
             for (int q = 0; q < 32; ++q) {
               const float* qp = qptrs[q];
               __m512 d0 = _mm512_mul_ps(_mm512_loadu_ps(qp +   0), k0);
@@ -525,6 +518,25 @@ int dspark_draft_block(void* handle, const float* block_emb_8xH, int anchor_pos,
               d0 = _mm512_fmadd_ps(_mm512_loadu_ps(qp +  96), k6, d0);
               d1 = _mm512_fmadd_ps(_mm512_loadu_ps(qp + 112), k7, d1);
               float sc = _mm512_reduce_add_ps(_mm512_add_ps(d0, d1)) * scale;
+              scs[q] = sc;
+              if (sc > p_max[kh][sp][q] - 16.0f) active_mask |= (1u << q);
+            }
+            if (!active_mask) continue;
+
+            const uint16_t* vb = L->v_ctx + (size_t)t * kv_dim + kh * 128;
+            __m512 v0 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)(vb +   0))), 16));
+            __m512 v1 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)(vb +  16))), 16));
+            __m512 v2 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)(vb +  32))), 16));
+            __m512 v3 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)(vb +  48))), 16));
+            __m512 v4 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)(vb +  64))), 16));
+            __m512 v5 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)(vb +  80))), 16));
+            __m512 v6 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)(vb +  96))), 16));
+            __m512 v7 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)(vb + 112))), 16));
+
+            while (active_mask) {
+              int q = __builtin_ctz(active_mask);
+              active_mask &= active_mask - 1u;
+              float sc = scs[q];
               float* ac = acc_base + (size_t)q * 128;
               float ms = p_max[kh][sp][q];
               if (sc > ms) {
@@ -542,18 +554,16 @@ int dspark_draft_block(void* handle, const float* block_emb_8xH, int anchor_pos,
                 p_max[kh][sp][q] = sc;
               } else {
                 float w = expf(sc - ms);
-                if (w > 1e-12f) {
-                  __m512 vw = _mm512_set1_ps(w);
-                  _mm512_store_ps(ac +   0, _mm512_fmadd_ps(vw, v0, _mm512_load_ps(ac +   0)));
-                  _mm512_store_ps(ac +  16, _mm512_fmadd_ps(vw, v1, _mm512_load_ps(ac +  16)));
-                  _mm512_store_ps(ac +  32, _mm512_fmadd_ps(vw, v2, _mm512_load_ps(ac +  32)));
-                  _mm512_store_ps(ac +  48, _mm512_fmadd_ps(vw, v3, _mm512_load_ps(ac +  48)));
-                  _mm512_store_ps(ac +  64, _mm512_fmadd_ps(vw, v4, _mm512_load_ps(ac +  64)));
-                  _mm512_store_ps(ac +  80, _mm512_fmadd_ps(vw, v5, _mm512_load_ps(ac +  80)));
-                  _mm512_store_ps(ac +  96, _mm512_fmadd_ps(vw, v6, _mm512_load_ps(ac +  96)));
-                  _mm512_store_ps(ac + 112, _mm512_fmadd_ps(vw, v7, _mm512_load_ps(ac + 112)));
-                  p_sum[kh][sp][q] += w;
-                }
+                __m512 vw = _mm512_set1_ps(w);
+                _mm512_store_ps(ac +   0, _mm512_fmadd_ps(vw, v0, _mm512_load_ps(ac +   0)));
+                _mm512_store_ps(ac +  16, _mm512_fmadd_ps(vw, v1, _mm512_load_ps(ac +  16)));
+                _mm512_store_ps(ac +  32, _mm512_fmadd_ps(vw, v2, _mm512_load_ps(ac +  32)));
+                _mm512_store_ps(ac +  48, _mm512_fmadd_ps(vw, v3, _mm512_load_ps(ac +  48)));
+                _mm512_store_ps(ac +  64, _mm512_fmadd_ps(vw, v4, _mm512_load_ps(ac +  64)));
+                _mm512_store_ps(ac +  80, _mm512_fmadd_ps(vw, v5, _mm512_load_ps(ac +  80)));
+                _mm512_store_ps(ac +  96, _mm512_fmadd_ps(vw, v6, _mm512_load_ps(ac +  96)));
+                _mm512_store_ps(ac + 112, _mm512_fmadd_ps(vw, v7, _mm512_load_ps(ac + 112)));
+                p_sum[kh][sp][q] += w;
               }
             }
           }
