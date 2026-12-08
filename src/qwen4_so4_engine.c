@@ -6,20 +6,33 @@
 //  - Exact Qwen4 architecture: 4-stream GatedResidual Hyper-Connections, Layer-1 PLE + dilated conv1d,
 //    30 GatedDeltaNet linear_attention layers (sigmoid output gate), 10 QSA full_attention layers
 //    (GemmaRMSNorm + partial NeoX RoPE + sigmoid gate + QSAIndexer sparse top-2048), 256E top-8 MoE + shared expert.
+#ifndef _WIN32
 #define _GNU_SOURCE
+#endif
 #include <ctype.h>
 #include <immintrin.h>
 #include <math.h>
 #include <omp.h>
-#include <pthread.h>
-#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
 #include <time.h>
+#ifdef _WIN32
+#include "platform_compat.h"
+#include "win_compat.h"
+#ifndef MADV_HUGEPAGE
+#define MADV_HUGEPAGE 0
+#endif
+#define madvise(addr, len, advice) ((void)(addr), (void)(len), (void)(advice), 0)
+#define q4_fseeko(f, off, wh) _fseeki64((f), (__int64)(off), (wh))
+#else
+#include <pthread.h>
+#include <sched.h>
+#include <sys/mman.h>
 #include <unistd.h>
+#define q4_fseeko(f, off, wh) fseeko((f), (off_t)(off), (wh))
+#endif
 
 // External XDNA HAL (libxdna_hal.so)
 extern void*    xdna_open(const char* uri);
@@ -8547,6 +8560,9 @@ static void q4_hc_combine_and_mix_m1(
 static void* q4_ple_async_worker(void* arg) {
   q4_engine_t* e = (q4_engine_t*)arg;
   // Wave 68: Unpin async PLE worker from OMP tid=0's Core 0 so NVMe I/O + LRU never contend with tid=0!
+#ifdef _WIN32
+  // Windows: keep the process/thread default affinity (all processor groups).
+#else
   {
     cpu_set_t cs;
     CPU_ZERO(&cs);
@@ -8556,6 +8572,7 @@ static void* q4_ple_async_worker(void* arg) {
     for (long c = 0; c < ncpu; ++c) CPU_SET((int)c, &cs);
     (void)sched_setaffinity(0, sizeof(cs), &cs);
   }
+#endif
   for (;;) {
     pthread_mutex_lock(&e->ple_mu);
     while (e->ple_job_state == 0) pthread_cond_wait(&e->ple_cv_go, &e->ple_mu);
@@ -15396,10 +15413,18 @@ q4_engine_t* q4_engine_create(
     const char* embed_path, int max_seq
 ) {
   q4_engine_t* e = NULL;
+#ifdef _WIN32
+  e = (q4_engine_t*)_aligned_malloc(sizeof(q4_engine_t), 64);
+  if (!e) {
+    fprintf(stderr, "FATAL: _aligned_malloc q4_engine_t failed\n");
+    return NULL;
+  }
+#else
   if (posix_memalign((void**)&e, 64, sizeof(q4_engine_t)) != 0 || !e) {
     fprintf(stderr, "FATAL: posix_memalign q4_engine_t failed\n");
     return NULL;
   }
+#endif
   memset(e, 0, sizeof(q4_engine_t));
   e->max_seq = max_seq > 0 ? max_seq : 8192;
   e->npu_pf_min_m = 200; // Wave 35B v2.1: silicon-verified crossover (M=64..199 is +3..+39% faster on 1-epoch resident + Zen 5 VNNI!)
@@ -15609,7 +15634,7 @@ q4_engine_t* q4_engine_create(
   }
 
   e->sc_H        = (float*)q4_alloc_huge((size_t)Q4_MAX_LO_M * Q4_HC_H * 4);
-  e->sc_Hn       = (float*)q4_alloc_huge((size_t)Q4_MAX_CHUNK * Q4_HC_H * 4);
+  e->sc_Hn       = (float*)q4_alloc_huge((size_t)Q4_MAX_LO_M * Q4_HC_H * 4);
   e->sc_in       = (float*)q4_alloc_huge((size_t)Q4_MAX_LO_M * Q4_H * 4);
   e->sc_out      = (float*)q4_alloc_huge((size_t)Q4_MAX_LO_M * Q4_H * 4);
   e->sc_qkvz     = (float*)q4_alloc_huge((size_t)Q4_MAX_CHUNK * Q4_GDN_QKVZ * 4);
@@ -15798,7 +15823,7 @@ static int q4_fread_at(const char* path_spec, void* dst, size_t nbytes) {
     unsigned long long off = strtoull(at + 1, NULL, 10);
     f = fopen(buf, "rb");
     if (!f) return 0;
-    if (fseeko(f, (off_t)off, SEEK_SET) != 0) { fclose(f); return 0; }
+    if (q4_fseeko(f, off, SEEK_SET) != 0) { fclose(f); return 0; }
   } else {
     f = fopen(path_spec, "rb");
     if (!f) return 0;

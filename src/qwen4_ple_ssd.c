@@ -2,6 +2,23 @@
 // Qwen4-35B-A3B SSD-Backed PLE Gather + Bounded O(1) Hot-Row LRU Cache for HTR-XDNA NPU Engine.
 // Adapted directly from HawgAuto/HTR-vllm htr_runtime/native-source/ple-gather/ple_gather_v25.c
 // with Strix Halo APU defaults (NOWAIT_MAX=256, SPIN_ITERS=0, MAX_THREADS=16, default 2 GiB hot LRU).
+#ifdef _WIN32
+#include "platform_compat.h"
+#include "win_compat.h"
+#include <windows.h>
+#include <io.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#ifndef MADV_HUGEPAGE
+#define MADV_HUGEPAGE 0
+#endif
+#define madvise(addr, len, advice) ((void)(addr), (void)(len), (void)(advice), 0)
+#define posix_fadvise(...) 0
+#else
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -20,10 +37,160 @@
 #include <sys/types.h>
 #include <sys/uio.h>
 #include <unistd.h>
+#endif
 
 #ifndef RWF_NOWAIT
 #define RWF_NOWAIT 0x00000008
 #endif
+
+// -----------------------------------------------------------------------------
+// Platform file layer.
+//
+// The gather engine only needs three things from a "file": positional reads,
+// duplication (several logical parts may share one physical shard), and close.
+// Everything above this layer is single-source and platform independent.
+//
+// Windows: hold the raw HANDLE. Going through the CRT (_open_osfhandle/_dup)
+// loses the FILE_FLAG_OVERLAPPED contract on duplicated descriptors, which made
+// ReadFile return 0 bytes at valid offsets (silent short read -> rc=-1).
+// POSIX: a plain int fd; pread() is positional and shares nothing mutable.
+// -----------------------------------------------------------------------------
+#ifdef _WIN32
+typedef HANDLE ple_file_t;
+#define PLE_FILE_INVALID INVALID_HANDLE_VALUE
+
+static ple_file_t ple_file_open(const char *path) {
+  wchar_t wpath[32768];
+  int n = MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath,
+                              (int)(sizeof(wpath) / sizeof(wpath[0])));
+  if (n <= 0) return PLE_FILE_INVALID;
+  return CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                     OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+}
+
+static ple_file_t ple_file_dup(ple_file_t f) {
+  HANDLE d = INVALID_HANDLE_VALUE;
+  if (!DuplicateHandle(GetCurrentProcess(), f, GetCurrentProcess(), &d,
+                       0, FALSE, DUPLICATE_SAME_ACCESS))
+    return PLE_FILE_INVALID;
+  return d;
+}
+
+static void ple_file_close(ple_file_t f) {
+  if (f != PLE_FILE_INVALID) CloseHandle(f);
+}
+
+static int64_t ple_file_pread(ple_file_t f, void *buf, size_t len, int64_t off) {
+  if (f == PLE_FILE_INVALID) return -1;
+
+  /* Several gather threads issue concurrent overlapped ReadFile calls on the
+     same shard HANDLE. With hEvent == NULL the completion is signalled on the
+     file handle itself, so GetOverlappedResult can pick up another thread's
+     completion and report 0 bytes at a valid offset. Give every thread its own
+     event and reset it before each call. */
+  static __declspec(thread) HANDLE t_event = NULL;
+  if (!t_event) {
+    t_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!t_event) { errno = ENOMEM; return -1; }
+  }
+
+  size_t total = 0;
+  while (total < len) {
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof(ov));
+    const int64_t o = off + (int64_t)total;
+    ov.Offset = (DWORD)(o & 0xFFFFFFFFu);
+    ov.OffsetHigh = (DWORD)((o >> 32) & 0xFFFFFFFFu);
+    ov.hEvent = t_event;
+    ResetEvent(t_event);
+    DWORD got = 0;
+    DWORD want = (DWORD)((len - total) > 0xFFFFFFFFu ? 0xFFFFFFFFu : (len - total));
+    SetLastError(0);
+    BOOL ok = ReadFile(f, (char *)buf + total, want, &got, &ov);
+    DWORD e = GetLastError();
+    if (!ok && e == ERROR_IO_PENDING) {
+      if (!GetOverlappedResult(f, &ov, &got, TRUE)) {
+        e = GetLastError();
+        if (e != ERROR_HANDLE_EOF) {
+          fprintf(stderr, "[ple] OVL-FAIL h=%p off=%lld want=%lu err=%lu\n",
+                  (void *)f, (long long)o, (unsigned long)want, (unsigned long)e);
+          errno = EIO;
+          return -1;
+        }
+        got = 0;
+      }
+      ok = TRUE;
+    }
+    if (!ok) {
+      if (e != ERROR_HANDLE_EOF) {
+        fprintf(stderr, "[ple] READ-FAIL h=%p off=%lld want=%lu err=%lu\n",
+                (void *)f, (long long)o, (unsigned long)want, (unsigned long)e);
+        errno = EIO;
+        return -1;
+      }
+      got = 0;
+    }
+    if (got == 0) {
+      /* A real read can never complete with 0 bytes inside the file: reaching
+         here means the request was not satisfied, so surface it as an error
+         instead of silently turning it into a bogus short read. */
+      LARGE_INTEGER sz; sz.QuadPart = -1;
+      GetFileSizeEx(f, &sz);
+      if (sz.QuadPart > 0 && o < sz.QuadPart) {
+        fprintf(stderr, "[ple] ZERO-READ h=%p off=%lld want=%lu filesize=%lld\n",
+                (void *)f, (long long)o, (unsigned long)want, (long long)sz.QuadPart);
+        errno = EIO;
+        return -1;
+      }
+      return (int64_t)total;
+    }
+    total += got;
+    if (got < want) return (int64_t)total;
+  }
+  return (int64_t)total;
+}
+#else
+typedef int ple_file_t;
+#define PLE_FILE_INVALID (-1)
+
+static ple_file_t ple_file_open(const char *path) {
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd >= 0) (void)posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
+  return fd;
+}
+
+static ple_file_t ple_file_dup(ple_file_t f) { return dup(f); }
+
+static void ple_file_close(ple_file_t f) {
+  if (f != PLE_FILE_INVALID) close(f);
+}
+
+static int64_t ple_file_pread(ple_file_t f, void *buf, size_t len, int64_t off) {
+  ssize_t r;
+  do {
+    r = pread(f, buf, len, (off_t)off);
+  } while (r < 0 && errno == EINTR);
+  return (int64_t)r;
+}
+#endif
+
+/* Common positional reader: fills the whole [done, len) range or reports the
+   exact position where the file ended early, so a short read can never hide
+   behind a bare -1 again. Used by every platform and every gather mode. */
+static int read_rest(ple_file_t f, char *dst, int64_t len, int64_t off, int64_t done) {
+  while (done < len) {
+    int64_t r = ple_file_pread(f, dst + done, (size_t)(len - done), off + done);
+    if (r < 0) return errno ? (int)errno : -1;
+    if (r == 0) {
+      fprintf(stderr,
+              "[ple] short read off=%lld want=%lld done=%lld (EOF before row end)\n",
+              (long long)(off + done), (long long)len, (long long)done);
+      return -1;
+    }
+    done += r;
+  }
+  return 0;
+}
 
 #define PLE_MAXT 64
 #define PLE_RC_NIL UINT32_MAX
@@ -82,7 +249,7 @@ typedef struct { int64_t id; int64_t pos; } idpos_t;
 typedef struct {
   int kind; // 0 = cold pread, 1 = parallel scatter memcpy
   int do_willneed; // Wave 68: parallel batched POSIX_FADV_WILLNEED per worker (16 NVMe queues!)
-  const int32_t *fds;
+  const ple_file_t *fds;
   const int64_t *offs, *lens, *outs;
   char *out;
   const int32_t *items;
@@ -109,6 +276,20 @@ static int g_pool = 0;
 static int g_nparts = 1;
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic uint64_t g_io_stat[4]; // [0]=calls, [1]=total_runs, [2]=cold_runs, [3]=pool_dispatches
+
+#ifdef _WIN32
+static CRITICAL_SECTION g_futex_mu;
+static CONDITION_VARIABLE g_futex_cv;
+BOOL WINAPI DllMain(HINSTANCE hInst, DWORD dwReason, LPVOID lpReserved) {
+  (void)hInst; (void)lpReserved;
+  if (dwReason == DLL_PROCESS_ATTACH) {
+    InitializeCriticalSection(&g_futex_mu);
+    InitializeConditionVariable(&g_futex_cv);
+    InitializeCriticalSection(&g_mu);
+  }
+  return TRUE;
+}
+#endif
 
 static char *g_scratch = NULL;
 static size_t g_scratch_cap = 0;
@@ -163,6 +344,23 @@ static int ensure_cold(size_t n) {
   return 0;
 }
 
+#ifdef _WIN32
+static long fwait(_Atomic uint32_t *addr, uint32_t val) {
+  EnterCriticalSection(&g_futex_mu);
+  while (atomic_load_explicit(addr, memory_order_acquire) == val)
+    SleepConditionVariableCS(&g_futex_cv, &g_futex_mu, INFINITE);
+  LeaveCriticalSection(&g_futex_mu);
+  return 0;
+}
+
+static long fwake(_Atomic uint32_t *addr, int n) {
+  (void)addr; (void)n;
+  EnterCriticalSection(&g_futex_mu);
+  WakeAllConditionVariable(&g_futex_cv);
+  LeaveCriticalSection(&g_futex_mu);
+  return 0;
+}
+#else
 static long fwait(_Atomic uint32_t *addr, uint32_t val) {
   return syscall(SYS_futex, (uint32_t *)addr, FUTEX_WAIT_PRIVATE, val, NULL, NULL, 0);
 }
@@ -170,16 +368,8 @@ static long fwait(_Atomic uint32_t *addr, uint32_t val) {
 static long fwake(_Atomic uint32_t *addr, int n) {
   return syscall(SYS_futex, (uint32_t *)addr, FUTEX_WAKE_PRIVATE, n, NULL, NULL, 0);
 }
+#endif
 
-static int read_rest(int fd, char *dst, int64_t len, int64_t off, int64_t done) {
-  while (done < len) {
-    ssize_t r = pread(fd, dst + done, (size_t)(len - done), (off_t)(off + done));
-    if (r < 0 && errno == EINTR) continue;
-    if (r <= 0) return r < 0 ? errno : -1;
-    done += r;
-  }
-  return 0;
-}
 
 static void run_part(int part) {
   const int64_t b = g_job.n * part / g_nparts;
@@ -269,6 +459,7 @@ static void dispatch_pool(int k) {
   }
 }
 
+#ifndef _WIN32
 // Wave 72C: Persistent 1-thread io_uring (QD=256) for cold PLE batches (nc >= 32)!
 // Zero extra worker threads -> zero CPU contention with 16 OMP cores during Wave 69A async PLE!
 #define PLE_URING_QD 256
@@ -321,7 +512,7 @@ static int ple_uring_ensure(void) {
 }
 
 static int ple_uring_read_cold(
-    const int32_t *fds, const int64_t *offs, const int64_t *lens, const int64_t *outs,
+    const ple_file_t *fds, const int64_t *offs, const int64_t *lens, const int64_t *outs,
     char *out, const int32_t *items, const int64_t *done0, int64_t nc
 ) {
   if (ple_uring_ensure() != 0) return -1;
@@ -371,8 +562,9 @@ static int ple_uring_read_cold(
   }
   return err;
 }
+#endif
 
-static int ple_gather_locked(const int32_t *fds, const int64_t *offs, const int64_t *lens,
+static int ple_gather_locked(const ple_file_t *fds, const int64_t *offs, const int64_t *lens,
                              const int64_t *outs, char *out, int64_t n, int nthreads) {
   int cap = get_max_threads_cap();
   if (nthreads > cap) nthreads = cap;
@@ -388,6 +580,25 @@ static int ple_gather_locked(const int32_t *fds, const int64_t *offs, const int6
     items = g_cold_items;
     done0 = g_cold_done0;
   }
+  #ifdef _WIN32
+  // Windows: no io_uring/NOWAIT. Read every miss directly through the worker
+  // pool (parallel blocking positional reads via ReadFile/OVERLAPPED).
+  int64_t nc = 0;
+  int err = 0;
+  for (int64_t i = 0; i < n; i++) { items[nc] = (int32_t)i; done0[nc] = 0; ++nc; }
+  if (nc) {
+    atomic_fetch_add_explicit(&g_io_stat[2], (uint64_t)nc, memory_order_relaxed);
+    int k = nthreads - 1;
+    if (k > nc - 1) k = (int)(nc - 1);
+    g_job.kind = 0;
+    g_job.do_willneed = 0;
+    g_job.fds = fds; g_job.offs = offs; g_job.lens = lens; g_job.outs = outs; g_job.out = out;
+    g_job.items = items; g_job.done0 = done0; g_job.n = nc;
+    dispatch_pool(k);
+    err = atomic_load_explicit(&g_err, memory_order_relaxed);
+  }
+  return err;
+#else
   int64_t nc = 0;
   int err = 0;
   const int big = (n > get_nowait_max()) && (g_mode < 0);
@@ -440,6 +651,7 @@ static int ple_gather_locked(const int32_t *fds, const int64_t *offs, const int6
     err = atomic_load_explicit(&g_err, memory_order_relaxed);
   }
   return err;
+#endif
 }
 
 static int cmp_idpos(const void *a, const void *b) {
@@ -459,7 +671,7 @@ typedef struct {
 } ple_rc_entry_t;
 
 typedef struct qwen4_ple_ssd {
-  int32_t pfd[PLE_RC_PART_MAX];
+  ple_file_t pfd[PLE_RC_PART_MAX];
   int64_t pbase[PLE_RC_PART_MAX];
   int64_t prows[PLE_RC_PART_MAX];
   int nparts;
@@ -553,7 +765,11 @@ static void rc_insert(qwen4_ple_ssd_t *c, int64_t id, const char *row) {
 
 static int rc_alloc_arena(qwen4_ple_ssd_t *c, uint64_t budget) {
   if (c->arena) {
+#ifdef _WIN32
+    VirtualFree(c->arena, 0, MEM_RELEASE);
+#else
     munmap(c->arena, c->arena_bytes);
+#endif
     c->arena = NULL;
   }
   c->arena_bytes = 0; c->entries = NULL; c->buckets = NULL; c->data = NULL;
@@ -582,9 +798,14 @@ static int rc_alloc_arena(qwen4_ple_ssd_t *c, uint64_t budget) {
     size_t off_dat = (off_bkt + b_bkt + (size_t)63) & ~(size_t)63;
     size_t tot = ((off_dat + (size_t)cap * (size_t)c->row_bytes) + (size_t)4095) & ~(size_t)4095;
     if (tot <= budget || cap <= 64) {
+#ifdef _WIN32
+      void *a = VirtualAlloc(NULL, tot, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+      if (!a) return ENOMEM;
+#else
       void *a = mmap(NULL, tot, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
       if (a == MAP_FAILED) return ENOMEM;
       madvise(a, tot, MADV_HUGEPAGE);
+#endif
       c->arena = a;
       c->arena_bytes = tot;
       c->entries = (ple_rc_entry_t *)a;
@@ -624,7 +845,7 @@ qwen4_ple_ssd_t *qwen4_ple_open(
 
   qwen4_ple_ssd_t *c = (qwen4_ple_ssd_t *)calloc(1, sizeof(qwen4_ple_ssd_t));
   if (!c) return NULL;
-  for (int i = 0; i < PLE_RC_PART_MAX; i++) c->pfd[i] = -1;
+  for (int i = 0; i < PLE_RC_PART_MAX; i++) c->pfd[i] = PLE_FILE_INVALID;
 
   c->nparts = nparts;
   c->shard_stride = shard_stride;
@@ -633,23 +854,21 @@ qwen4_ple_ssd_t *qwen4_ple_open(
 
   // Deduplicate open() calls when multiple PLE shards live in the same safetensors file!
   for (int i = 0; i < nparts; i++) {
-    int fd = -1;
+    ple_file_t f = PLE_FILE_INVALID;
     for (int j = 0; j < i; j++) {
       if (strcmp(shard_paths[i], shard_paths[j]) == 0) {
-        fd = dup(c->pfd[j]);
+        f = ple_file_dup(c->pfd[j]);
         break;
       }
     }
-    if (fd < 0) {
-      fd = open(shard_paths[i], O_RDONLY | O_CLOEXEC);
-      if (fd >= 0) (void)posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
-    }
-    if (fd < 0) {
-      for (int k = 0; k < i; k++) if (c->pfd[k] >= 0) close(c->pfd[k]);
+    if (f == PLE_FILE_INVALID) f = ple_file_open(shard_paths[i]);
+    if (f == PLE_FILE_INVALID) {
+      fprintf(stderr, "[ple] open failed: %s\n", shard_paths[i]);
+      for (int k = 0; k < i; k++) ple_file_close(c->pfd[k]);
       free(c);
       return NULL;
     }
-    c->pfd[i] = fd;
+    c->pfd[i] = f;
     c->pbase[i] = base_offsets[i];
     c->prows[i] = shard_rows[i];
   }
@@ -664,7 +883,7 @@ qwen4_ple_ssd_t *qwen4_ple_open(
     }
   }
   if (rc_alloc_arena(c, budget) != 0) {
-    for (int i = 0; i < nparts; i++) if (c->pfd[i] >= 0) close(c->pfd[i]);
+    for (int i = 0; i < nparts; i++) ple_file_close(c->pfd[i]);
     free(c);
     return NULL;
   }
@@ -674,9 +893,15 @@ qwen4_ple_ssd_t *qwen4_ple_open(
 void qwen4_ple_close(qwen4_ple_ssd_t *c) {
   if (!c) return;
   for (int i = 0; i < c->nparts; i++) {
-    if (c->pfd[i] >= 0) close(c->pfd[i]);
+    ple_file_close(c->pfd[i]);
   }
-  if (c->arena) munmap(c->arena, c->arena_bytes);
+  if (c->arena) {
+#ifdef _WIN32
+    VirtualFree(c->arena, 0, MEM_RELEASE);
+#else
+    munmap(c->arena, c->arena_bytes);
+#endif
+  }
   free(c->id_scratch);
   free(c);
 }
@@ -731,7 +956,11 @@ int qwen4_ple_gather_ids(
   c->stats[11] += (uint64_t)u_total;
 
   const int64_t rb = c->row_bytes;
-  size_t meta_bytes = (size_t)u_total * (sizeof(int64_t) * 6 + sizeof(int32_t) * 2);
+  // Metadata layout: 6 x int64 arrays + 2 x ple_file_t arrays, all
+  // pointer-aligned (ple_file_t is HANDLE/8B on Windows, int/4B on POSIX).
+  // The row payload starts on an 8-byte boundary after that.
+  size_t meta_bytes = (size_t)u_total * (sizeof(int64_t) * 6 + sizeof(ple_file_t) * 2);
+  meta_bytes = (meta_bytes + 7u) & ~(size_t)7u;
   size_t need = meta_bytes + (size_t)u_total * (size_t)rb;
   char *mem = ensure_scratch(need);
   if (!mem) { pthread_mutex_unlock(&g_mu); return ENOMEM; }
@@ -742,9 +971,9 @@ int qwen4_ple_gather_ids(
   int64_t *routs = rlens + u_total;
   int64_t *ush = routs + u_total;
   int64_t *miss_ids = ush + u_total;
-  int32_t *ufd = (int32_t *)(miss_ids + u_total);
-  int32_t *rfds = ufd + u_total;
-  char *ubuf = (char *)(rfds + u_total);
+  ple_file_t *ufd = (ple_file_t *)(miss_ids + u_total);
+  ple_file_t *rfds = ufd + u_total;
+  char *ubuf = mem + meta_bytes;
 
   int64_t u_miss = 0, nr = 0;
   int err = 0;
