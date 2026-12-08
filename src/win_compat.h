@@ -25,6 +25,13 @@ typedef CRITICAL_SECTION   pthread_mutex_t;
 typedef CONDITION_VARIABLE pthread_cond_t;
 typedef void*              pthread_attr_t;
 
+/* CRITICAL_SECTION cannot be statically initialized; this zero initializer
+   only satisfies the declaration. Initialise the object with
+   pthread_mutex_init() (or InitializeCriticalSection) before first use. */
+#ifndef PTHREAD_MUTEX_INITIALIZER
+#define PTHREAD_MUTEX_INITIALIZER {0}
+#endif
+
 static __inline int pthread_mutex_init(pthread_mutex_t* m, const void* a) { (void)a; InitializeCriticalSection(m); return 0; }
 static __inline int pthread_mutex_lock(pthread_mutex_t* m) { EnterCriticalSection(m); return 0; }
 static __inline int pthread_mutex_unlock(pthread_mutex_t* m) { LeaveCriticalSection(m); return 0; }
@@ -50,6 +57,11 @@ static __inline int pthread_join(pthread_t t, void** ret) {
   if (!t) return 1;
   WaitForSingleObject(t, INFINITE);
   CloseHandle(t);
+  return 0;
+}
+
+static __inline int pthread_detach(pthread_t t) {
+  if (t) CloseHandle(t);
   return 0;
 }
 

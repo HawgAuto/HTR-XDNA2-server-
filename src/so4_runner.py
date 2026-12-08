@@ -123,6 +123,8 @@ class SharedXdnaRuntime:
             lib.so4_engine_set_model_cfg.argtypes = [
                 ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int
             ]
+        if hasattr(lib, "so4_engine_set_k5"):
+            lib.so4_engine_set_k5.argtypes = [ctypes.c_void_p, ctypes.c_int]
         if hasattr(lib, "so4_engine_update_lut"):
             lib.so4_engine_update_lut.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
         lib.so4_engine_set_globals.argtypes = [
@@ -223,6 +225,7 @@ class ModelWeightAssets:
             self.manifest = json.load(f)
         self.cfg = self.manifest["config"]
         self.matrices = self.manifest["matrices"]
+        self.is_k5 = (self.manifest.get("V") == 2) or ("5.00" in str(self.manifest.get("format", "")))
         raw_params = np.load(os.path.join(model_dir, "params_so4.npz"))
         self.params = {k: np.ascontiguousarray(raw_params[k], dtype=np.float32) for k in raw_params.files}
         raw_params.close()
@@ -260,7 +263,7 @@ class ModelWeightAssets:
 
         self.shape_sig = (
             self.n_layers, self.H, self.I, self.n_heads, self.n_kv,
-            self.head_dim, self.vocab_size, self.vocab_pad, self.conv_k, self.w_size,
+            self.head_dim, self.vocab_size, self.vocab_pad, self.conv_k, self.w_size, self.is_k5,
         )
 
     def _make_rope(self, rp: dict, lt: str, max_seq: int):
@@ -334,6 +337,8 @@ class So4NpuModel:
                 1 if self.mlp_act == "gelu" else 0,
                 1 if self.rope_style == "slice" else 0,
                 self.rope_rot_sliding, self.rope_rot_full)
+        if hasattr(self.lib, "so4_engine_set_k5"):
+            self.lib.so4_engine_set_k5(self.eng, 1 if self.is_k5 else 0)
         self._bind_all_weights()
         n_i8 = sum(1 for k, v in self.execs.items() if k[0] == "i8_pf512" and v)
         n_128 = sum(1 for k, v in self.execs.items() if k[0] == "i8_pf512_128" and v)
@@ -343,6 +348,7 @@ class So4NpuModel:
         self.assets = assets
         self.model_dir = assets.model_dir
         self.manifest = assets.manifest
+        self.is_k5 = assets.is_k5
         self.cfg = assets.cfg
         self.matrices = assets.matrices
         self.params = assets.params
@@ -382,8 +388,10 @@ class So4NpuModel:
             a = self.params.get(k)
             return a.ctypes.data if a is not None else 0
 
+        dec_kind = "k5_dec32" if self.is_k5 else "dec32"
+        pf512_kind = "k5_pf512" if self.is_k5 else "pf512"
         lm_info = self.matrices.get("lm_head")
-        lm_ex = get_exec("dec32", lm_info["shape"][0], lm_info["shape"][1]) if lm_info else None
+        lm_ex = get_exec(dec_kind, lm_info["shape"][0], lm_info["shape"][1]) if lm_info else None
         lib.so4_engine_set_globals(
             self.eng, fptr("embedding_norm"),
             self.assets.rope_sl_cos.ctypes.data, self.assets.rope_sl_sin.ctypes.data,
@@ -407,7 +415,7 @@ class So4NpuModel:
         pf_qkv_sp   = int(os.environ.get("SO4_PF_QKV_SPLIT", "0"))
         pf_out_sp   = int(os.environ.get("SO4_PF_OUT_SPLIT", "0"))
         pf_out_conv_only = int(os.environ.get("SO4_PF_OUT_CONV_ONLY", "1"))
-        lm_split_ex = get_split_exec(lm_split_n, lm_info["shape"][0], lm_info["shape"][1]) if (lm_info and lm_split_n > 0) else None
+        lm_split_ex = None if self.is_k5 else (get_split_exec(lm_split_n, lm_info["shape"][0], lm_info["shape"][1]) if (lm_info and lm_split_n > 0) else None)
         if lm_split_ex:
             lib.so4_engine_set_lm_split(self.eng, lm_split_ex, lm_split_n)
 
@@ -424,9 +432,9 @@ class So4NpuModel:
             for i, mk in enumerate(mkeys):
                 mi = self.matrices[mk]
                 N, K = mi["shape"]
-                dec_a[i]    = get_exec("dec32", N, K) or 0
-                pf256_a[i]  = get_exec("pf256", N, K) or 0
-                pf512_a[i]  = get_exec("pf512", N, K) or 0
+                dec_a[i]    = get_exec(dec_kind, N, K) or 0
+                pf256_a[i]  = 0 if self.is_k5 else (get_exec("pf256", N, K) or 0)
+                pf512_a[i]  = get_exec(pf512_kind, N, K) or 0
                 i8_a[i]     = get_exec("i8_pf512", N, K) or 0
                 i8_128_a[i] = get_exec("i8_pf512_128", N, K) or 0
                 off_a[i] = mi["offset"]; len_a[i] = mi["nbytes"]
@@ -441,7 +449,7 @@ class So4NpuModel:
             )
             lib.so4_engine_set_layer_i8(self.eng, l, i8_a)
             lib.so4_engine_set_layer_i8_128(self.eng, l, i8_128_a)
-            w13_sp_ex = get_split_exec(w13_split_n, N_a[2], K_a[2]) if w13_split_n > 0 else None
+            w13_sp_ex = None if self.is_k5 else (get_split_exec(w13_split_n, N_a[2], K_a[2]) if w13_split_n > 0 else None)
             if w13_sp_ex:
                 lib.so4_engine_set_layer_split(self.eng, l, w13_sp_ex, w13_split_n)
             in_sp = pf_conv_sp if lt_i == 0 else pf_qkv_sp
@@ -470,6 +478,8 @@ class So4NpuModel:
                 1 if self.mlp_act == "gelu" else 0,
                 1 if self.rope_style == "slice" else 0,
                 self.rope_rot_sliding, self.rope_rot_full)
+        if hasattr(self.lib, "so4_engine_set_k5"):
+            self.lib.so4_engine_set_k5(self.eng, 1 if self.is_k5 else 0)
         if hasattr(self.lib, "so4_engine_update_lut"):
             self.lib.so4_engine_update_lut(self.eng, assets.lut.ctypes.data)
         self._bind_all_weights()

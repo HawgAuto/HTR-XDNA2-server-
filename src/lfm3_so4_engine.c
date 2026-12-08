@@ -93,6 +93,10 @@ struct so4_deq_pool_s {
   int interleave_128;
   int pf_split_n;
   const uint32_t* cb_u32;
+  int is_k5;
+  const uint32_t* cb_k5_lo;
+  const uint32_t* cb_k5_hi;
+  const int* k3_to_k5;
 };
 
 typedef struct {
@@ -110,7 +114,12 @@ typedef struct {
   void* y_pf_w2;      // 512 * H * 2 (2 MiB dedicated w2 output -> enables zero-buf_I at M=512!)
 
   // v4/v5 CPU-Pipelined Pure-INT8 Turbo M=512 DMA buffers (2x Ping-Pong slots for 100% Async NPU/CPU Overlap!)
-  SO4_ALIGNED(64) uint32_t cb_u32[2048] ; // 8 KiB L1D-resident codebook (4 int8s per state!)
+  SO4_ALIGNED(64) uint32_t cb_u32[2048] ;      // 8 KiB L1D-resident K3 codebook (4 int8s per state!)
+  SO4_ALIGNED(64) uint32_t cb_k5_u32_lo[2048] ; // 8 KiB L1D-resident K5 lo16 codebook (2 int8s per state)
+  SO4_ALIGNED(64) uint32_t cb_k5_u32_hi[2048] ; // 8 KiB L1D-resident K5 hi16 codebook (2 int8s << 16)
+  int is_k5;                                    // 0 = SO4-3.00 (192B/kp), 1 = SO4-K5.0 (320B/kp)
+  int k3_to_k5_H[256], k5_to_k3_H[256];
+  int k3_to_k5_I[256], k5_to_k3_I[256];
   void* w_i8_buf[2];          // 2 x max(N*K) ping-pong INT8 weight DMA buffers (~2 x 30 MiB)
   void* x_i8_k1[2];           // 2 x (4 x (H/64)*8K) (~2 x 1.0 MiB, ZERO LUT!)
   void* x_i8_k2[2];           // 2 x (4 x w2_pf512_passes x (I/64)*8K) (~2 x 15.0 MiB, ZERO LUT!)
@@ -652,6 +661,211 @@ static void so4_dequant_slab_128_range(const uint8_t* __restrict__ so4_src,
   _mm_sfence();
 }
 
+
+// ---------- Zen 5 AVX-512 VBMI SO4-K5.0 (5.000 BPW, V=2, 320B/kp, 2560B/K-tile) Helpers ----------
+SO4_ALIGNED(64) static const uint8_t SO4_K5_IDX_0E[64] = {
+   0,127,0,0,  2, 65,0,0,  4, 67,0,0,  6, 69,0,0,
+   8, 71,0,0, 10, 73,0,0, 12, 75,0,0, 14, 77,0,0,
+  16, 79,0,0, 18, 81,0,0, 20, 83,0,0, 22, 85,0,0,
+  24, 87,0,0, 26, 89,0,0, 28, 91,0,0, 30, 93,0,0
+};
+SO4_ALIGNED(64) static const uint8_t SO4_K5_IDX_0O[64] = {
+   1, 64,0,0,  3, 66,0,0,  5, 68,0,0,  7, 70,0,0,
+   9, 72,0,0, 11, 74,0,0, 13, 76,0,0, 15, 78,0,0,
+  17, 80,0,0, 19, 82,0,0, 21, 84,0,0, 23, 86,0,0,
+  25, 88,0,0, 27, 90,0,0, 29, 92,0,0, 31, 94,0,0
+};
+SO4_ALIGNED(64) static const uint8_t SO4_K5_IDX_1E[64] = {
+  32, 95,0,0, 34, 97,0,0, 36, 99,0,0, 38,101,0,0,
+  40,103,0,0, 42,105,0,0, 44,107,0,0, 46,109,0,0,
+  48,111,0,0, 50,113,0,0, 52,115,0,0, 54,117,0,0,
+  56,119,0,0, 58,121,0,0, 60,123,0,0, 62,125,0,0
+};
+SO4_ALIGNED(64) static const uint8_t SO4_K5_IDX_1O[64] = {
+  33, 96,0,0, 35, 98,0,0, 37,100,0,0, 39,102,0,0,
+  41,104,0,0, 43,106,0,0, 45,108,0,0, 47,110,0,0,
+  49,112,0,0, 51,114,0,0, 53,116,0,0, 55,118,0,0,
+  57,120,0,0, 59,122,0,0, 61,124,0,0, 63,126,0,0
+};
+
+#define SO4_K5_DEQ64_DUAL(B64, SGN16, CBLO, CBHI, I0E, I0O, I1E, I1O, KLO16, V7, VZERO, V0, V1) do { \
+  __m512i _vb = _mm512_loadu_si512((const void*)(B64)); \
+  __m512i _vh = _mm512_and_si512(_vb, (V7)); \
+  __m512i _g0e = _mm512_i32gather_epi32(_mm512_maskz_permutex2var_epi8((KLO16), _vb, (I0E), _vh), (const void*)(CBLO), 4); \
+  __m512i _g0o = _mm512_i32gather_epi32(_mm512_maskz_permutex2var_epi8((KLO16), _vb, (I0O), _vh), (const void*)(CBHI), 4); \
+  (V0) = _mm512_or_si512(_g0e, _g0o); \
+  uint64_t _m0; memcpy(&_m0, (SGN16), 8); \
+  (V0) = _mm512_mask_sub_epi8((V0), (__mmask64)_m0, (VZERO), (V0)); \
+  __m512i _g1e = _mm512_i32gather_epi32(_mm512_maskz_permutex2var_epi8((KLO16), _vb, (I1E), _vh), (const void*)(CBLO), 4); \
+  __m512i _g1o = _mm512_i32gather_epi32(_mm512_maskz_permutex2var_epi8((KLO16), _vb, (I1O), _vh), (const void*)(CBHI), 4); \
+  (V1) = _mm512_or_si512(_g1e, _g1o); \
+  uint64_t _m1; memcpy(&_m1, (SGN16) + 8, 8); \
+  (V1) = _mm512_mask_sub_epi8((V1), (__mmask64)_m1, (VZERO), (V1)); \
+} while (0)
+
+#define SO4_DEQ_K5_B128_DUAL(B128, SGN32, CBLO, CBHI, I0E, I0O, I1E, I1O, KLO16, V7, VZERO, V0, V1, V2, V3) do { \
+  SO4_K5_DEQ64_DUAL((B128) +  0, (SGN32) +  0, (CBLO), (CBHI), (I0E), (I0O), (I1E), (I1O), (KLO16), (V7), (VZERO), (V0), (V1)); \
+  SO4_K5_DEQ64_DUAL((B128) + 64, (SGN32) + 16, (CBLO), (CBHI), (I0E), (I0O), (I1E), (I1O), (KLO16), (V7), (VZERO), (V2), (V3)); \
+} while (0)
+
+static inline void so4_build_kt_map_ex(int K, int* kt_map, int is_k5) {
+  int k_tiles = K / 64;
+  int q = k_tiles / 4;
+  int burst_kt;
+  if (is_k5) {
+    burst_kt = (q % 4 == 0) ? 4 : ((q % 3 == 0) ? 3 : ((q % 2 == 0) ? 2 : 1));
+  } else {
+    burst_kt = (q % 8 == 0) ? 8 : ((q % 6 == 0) ? 6 : ((q % 4 == 0) ? 4 : ((q % 2 == 0) ? 2 : 1)));
+  }
+  int n_bursts = q / burst_kt;
+  int idx = 0;
+  for (int bg = 0; bg < n_bursts; ++bg)
+    for (int r = 0; r < 4; ++r)
+      for (int bkt = 0; bkt < burst_kt; ++bkt)
+        kt_map[idx++] = r * q + bg * burst_kt + bkt;
+}
+
+static inline void so4_build_k5_io_maps(int K, int* k5_to_k3, int* k3_to_k5) {
+  int k_tiles = K / 64;
+  int kt_k3[256], kt_k5[256], inv_k3[256];
+  so4_build_kt_map_ex(K, kt_k3, 0);
+  so4_build_kt_map_ex(K, kt_k5, 1);
+  for (int io = 0; io < k_tiles; ++io) inv_k3[kt_k3[io]] = io;
+  for (int io5 = 0; io5 < k_tiles; ++io5) {
+    int io3 = inv_k3[kt_k5[io5]];
+    k5_to_k3[io5] = io3;
+    k3_to_k5[io3] = io5;
+  }
+}
+
+static void so4_k5_dequant_slab_range(const uint8_t* __restrict__ so4_src,
+                                      const uint32_t* __restrict__ cb_lo,
+                                      const uint32_t* __restrict__ cb_hi,
+                                      const int* __restrict__ k3_to_k5,
+                                      int8_t* __restrict__ i8_dst,
+                                      int n_passes_512, int k_tiles,
+                                      size_t ti_begin, size_t ti_end) {
+  const __m512i vzero = _mm512_setzero_si512();
+  const __m512i v7 = _mm512_set1_epi8(7);
+  const __mmask64 klo16 = (__mmask64)0x3333333333333333ULL;
+  const __m512i i0e = _mm512_load_si512((const void*)SO4_K5_IDX_0E);
+  const __m512i i0o = _mm512_load_si512((const void*)SO4_K5_IDX_0O);
+  const __m512i i1e = _mm512_load_si512((const void*)SO4_K5_IDX_1E);
+  const __m512i i1o = _mm512_load_si512((const void*)SO4_K5_IDX_1O);
+  int aligned64 = (((uintptr_t)i8_dst & 63u) == 0);
+  size_t col_tiles = (size_t)n_passes_512 * (size_t)k_tiles;
+  for (size_t ti = ti_begin; ti < ti_end; ++ti) {
+    size_t col = ti / col_tiles;
+    size_t rem = ti - col * col_tiles;
+    size_t np512 = rem / (size_t)k_tiles;
+    size_t io3 = rem - np512 * (size_t)k_tiles;
+    size_t src_ti = (col * (size_t)n_passes_512 + np512) * (size_t)k_tiles + (size_t)k3_to_k5[io3];
+    const uint8_t* src_tile = so4_src + src_ti * 2560;
+    int8_t* dst_tile = i8_dst + ti * 4096;
+    for (int pi = 0; pi < 8; ++pi) {
+      const uint8_t* p = src_tile + pi * 320;
+      int8_t* dst = dst_tile + pi * 512;
+      for (int hi = 0; hi < 2; ++hi) {
+        __m512i vs[4];
+        SO4_DEQ_K5_B128_DUAL(p + hi * 128, p + 256 + hi * 32, cb_lo, cb_hi,
+                             i0e, i0o, i1e, i1o, klo16, v7, vzero, vs[0], vs[1], vs[2], vs[3]);
+        int8_t* out256 = dst + hi * 256;
+        for (int ns = 0; ns < 4; ++ns) {
+          if (aligned64) _mm512_stream_si512((__m512i*)(out256 + ns * 64), vs[ns]);
+          else           _mm512_storeu_si512((void*)(out256 + ns * 64), vs[ns]);
+        }
+      }
+    }
+  }
+  _mm_sfence();
+}
+
+static void so4_k5_dequant_slab_128_range(const uint8_t* __restrict__ so4_src,
+                                          const uint32_t* __restrict__ cb_lo,
+                                          const uint32_t* __restrict__ cb_hi,
+                                          const int* __restrict__ k3_to_k5,
+                                          int8_t* __restrict__ i8_dst,
+                                          int8_t* __restrict__ w_vnni_dst,
+                                          int n_passes_512, int k_tiles, int pf_split_n,
+                                          size_t ti_begin, size_t ti_end) {
+  SO4_ALIGNED(64) static const int8_t tr_vnni8x8_arr[64]  = {
+     0, 8,16,24,  1, 9,17,25,  2,10,18,26,  3,11,19,27,
+     4,12,20,28,  5,13,21,29,  6,14,22,30,  7,15,23,31,
+    32,40,48,56, 33,41,49,57, 34,42,50,58, 35,43,51,59,
+    36,44,52,60, 37,45,53,61, 38,46,54,62, 39,47,55,63
+  };
+  const __m512i tr_vnni = _mm512_load_si512((const void*)tr_vnni8x8_arr);
+  const __m512i vzero = _mm512_setzero_si512();
+  const __m512i v7 = _mm512_set1_epi8(7);
+  const __mmask64 klo16 = (__mmask64)0x3333333333333333ULL;
+  const __m512i i0e = _mm512_load_si512((const void*)SO4_K5_IDX_0E);
+  const __m512i i0o = _mm512_load_si512((const void*)SO4_K5_IDX_0O);
+  const __m512i i1e = _mm512_load_si512((const void*)SO4_K5_IDX_1E);
+  const __m512i i1o = _mm512_load_si512((const void*)SO4_K5_IDX_1O);
+  int aligned64 = (((uintptr_t)i8_dst & 63u) == 0);
+  int np512_split = (pf_split_n > 0 && pf_split_n < n_passes_512 * 512 && w_vnni_dst) ? (pf_split_n / 512) : n_passes_512;
+  int np1024_split = np512_split >> 1;
+  size_t col_tiles = (size_t)n_passes_512 * (size_t)k_tiles;
+  size_t k4_tot = (size_t)k_tiles * 16;
+
+  for (size_t ti = ti_begin; ti < ti_end; ++ti) {
+    size_t col   = ti / col_tiles;
+    size_t rem   = ti - col * col_tiles;
+    size_t np512 = rem / (size_t)k_tiles;
+    size_t io    = rem - np512 * (size_t)k_tiles;
+    size_t src_ti = (col * (size_t)n_passes_512 + np512) * (size_t)k_tiles + (size_t)k3_to_k5[io];
+    const uint8_t* src_tile = so4_src + src_ti * 2560;
+
+    if ((int)np512 < np512_split) {
+      size_t k128_tiles = (size_t)k_tiles >> 1;
+      size_t dst_ti = ((col * (size_t)np1024_split + (np512 >> 1)) * k128_tiles + (io >> 1)) * 2 + (np512 & 1);
+      int8_t* dst_tile = i8_dst + dst_ti * 8192;
+      int k8_base = (int)(io & 1) << 3;
+      for (int pi = 0; pi < 8; ++pi) {
+        int nh = pi >> 2;
+        int kp = pi & 3;
+        const uint8_t* p = src_tile + pi * 320;
+        for (int hi = 0; hi < 2; ++hi) {
+          int k8 = k8_base + (kp << 1) + hi;
+          __m512i vs[4];
+          SO4_DEQ_K5_B128_DUAL(p + hi * 128, p + 256 + hi * 32, cb_lo, cb_hi,
+                               i0e, i0o, i1e, i1o, klo16, v7, vzero, vs[0], vs[1], vs[2], vs[3]);
+          for (int ns = 0; ns < 4; ++ns) {
+            int nb = (nh << 1) + (ns >> 1);
+            int wh = ns & 1;
+            int8_t* out64 = dst_tile + (size_t)((((nb << 4) + k8) << 1) | wh) * 64;
+            if (aligned64) _mm512_stream_si512((__m512i*)out64, vs[ns]);
+            else           _mm512_storeu_si512((void*)out64, vs[ns]);
+          }
+        }
+      }
+    } else {
+      size_t n64 = (np512 - (size_t)np512_split) * 8 + col;
+      int8_t* w_n64 = w_vnni_dst + n64 * k4_tot * 256;
+      for (int pi = 0; pi < 8; ++pi) {
+        int nh = pi >> 2;
+        int kp = pi & 3;
+        const uint8_t* p = src_tile + pi * 320;
+        for (int hi = 0; hi < 2; ++hi) {
+          size_t k4_lo = io * 16 + (size_t)(kp * 2 + hi) * 2;
+          int8_t* dst_lo = w_n64 + k4_lo * 256;
+          int8_t* dst_hi = dst_lo + 256;
+          __m512i vs[4];
+          SO4_DEQ_K5_B128_DUAL(p + hi * 128, p + 256 + hi * 32, cb_lo, cb_hi,
+                               i0e, i0o, i1e, i1o, klo16, v7, vzero, vs[0], vs[1], vs[2], vs[3]);
+          for (int ns = 0; ns < 4; ++ns) {
+            __m512i vp = _mm512_permutexvar_epi8(tr_vnni, vs[ns]);
+            size_t noff = (size_t)(nh * 32 + ns * 8) * 4;
+            _mm256_store_si256((__m256i*)(dst_lo + noff), _mm512_castsi512_si256(vp));
+            _mm256_store_si256((__m256i*)(dst_hi + noff), _mm512_extracti64x4_epi64(vp, 1));
+          }
+        }
+      }
+    }
+  }
+  _mm_sfence();
+}
+
 static void* so4_deq_worker_main(void* arg) {
   so4_deq_targ_t* ta = (so4_deq_targ_t*)arg;
   so4_deq_pool_t* pool = ta->pool;
@@ -675,6 +889,10 @@ static void* so4_deq_worker_main(void* arg) {
     int spn = pool->pf_split_n;
     int athr = pool->active_thr;
     const uint32_t* cb = pool->cb_u32;
+    int is_k5 = pool->is_k5;
+    const uint32_t* cb_lo = pool->cb_k5_lo;
+    const uint32_t* cb_hi = pool->cb_k5_hi;
+    const int* k3_to_k5 = pool->k3_to_k5;
     pthread_mutex_unlock(&pool->mu);
 
     if (tid >= athr) continue;
@@ -684,7 +902,16 @@ static void* so4_deq_worker_main(void* arg) {
       size_t n_tiles = n_pairs >> 3;
       size_t t0 = (n_tiles * (size_t)tid) / (size_t)athr;
       size_t t1 = (n_tiles * (size_t)(tid + 1)) / (size_t)athr;
-      so4_dequant_slab_128_range(src, cb, dst_ptr, w_vnni, np512, kt, spn, t0, t1);
+      if (is_k5)
+        so4_k5_dequant_slab_128_range(src, cb_lo, cb_hi, k3_to_k5, dst_ptr, w_vnni, np512, kt, spn, t0, t1);
+      else
+        so4_dequant_slab_128_range(src, cb, dst_ptr, w_vnni, np512, kt, spn, t0, t1);
+    } else if (is_k5) {
+      size_t n_tiles = n_pairs >> 3;
+      size_t t0 = (n_tiles * (size_t)tid) / (size_t)athr;
+      size_t t1 = (n_tiles * (size_t)(tid + 1)) / (size_t)athr;
+      so4_k5_dequant_slab_range(src, cb_lo, cb_hi, k3_to_k5, dst_ptr, np512, kt, t0, t1);
+      if (((uintptr_t)dst_ptr & 63u) != 0) so4_flush_st(dst_buf, t0 * 4096, (t1 - t0) * 4096);
     } else {
       size_t p0 = (n_pairs * (size_t)tid) / (size_t)athr;
       size_t p1 = (n_pairs * (size_t)(tid + 1)) / (size_t)athr;
@@ -721,12 +948,16 @@ static inline void so4_deq_start(so4_engine_t* e, const so4_lin_t* lin, int slot
   pool->so4_src = (const uint8_t*)so4_map_ptr(e->w_slab) + lin->w_off;
   pool->dst_dma_buf = e->w_i8_buf[slot];
   pool->w_vnni_dst = spn ? e->w_vnni_cpu[slot] : NULL;
-  pool->n_pairs = lin->w_len / 192;
+  pool->n_pairs = lin->w_len / (e->is_k5 ? 320 : 192);
   pool->n_passes_512 = lin->N / 512;
   pool->k_tiles = lin->K / 64;
   pool->interleave_128 = use_128;
   pool->pf_split_n = spn;
   pool->cb_u32 = e->cb_u32;
+  pool->is_k5 = e->is_k5;
+  pool->cb_k5_lo = e->cb_k5_u32_lo;
+  pool->cb_k5_hi = e->cb_k5_u32_hi;
+  pool->k3_to_k5 = (lin->K == e->H) ? e->k3_to_k5_H : e->k3_to_k5_I;
   pool->active_thr = n_thr;
   pool->remaining = n_thr;
   pool->job_gen++;
@@ -760,11 +991,17 @@ void* so4_engine_create(
   e->w13_cpu_m1 = 1;
   e->lm_cpu_m1 = 1;
 
-  // Unpack 8 KiB L1D-resident codebook cb_u32[2048] directly from AIE2P lut_16k!
+  // Unpack 8 KiB L1D-resident K3 & K5 codebooks directly from AIE2P lut_16k!
   for (int st = 0; st < 2048; ++st) {
     size_t off = ((size_t)(st >> 3) << 6) + ((size_t)(st & 7) << 2);
     memcpy(&e->cb_u32[st], lut_16k + off, 4);
+    uint16_t u16;
+    memcpy(&u16, lut_16k + off, 2);
+    e->cb_k5_u32_lo[st] = (uint32_t)u16;
+    e->cb_k5_u32_hi[st] = (uint32_t)u16 << 16;
   }
+  so4_build_k5_io_maps(H, e->k5_to_k3_H, e->k3_to_k5_H);
+  so4_build_k5_io_maps(I, e->k5_to_k3_I, e->k3_to_k5_I);
 
   int q1 = (H / 64) / 4;
   int q2 = (I / 64) / 4;
@@ -888,12 +1125,22 @@ void so4_engine_set_model_cfg(void* handle, int mlp_act, int rope_style,
   e->rope_rot_full = rope_rot_full;
 }
 
+void so4_engine_set_k5(void* handle, int enable) {
+  so4_engine_t* e = (so4_engine_t*)handle;
+  if (!e) return;
+  e->is_k5 = enable ? 1 : 0;
+}
+
 void so4_engine_update_lut(void* handle, const uint8_t* lut_16k) {
   so4_engine_t* e = (so4_engine_t*)handle;
   uint32_t new_cb[2048];
   for (int st = 0; st < 2048; ++st) {
     size_t off = ((size_t)(st >> 3) << 6) + ((size_t)(st & 7) << 2);
     memcpy(&new_cb[st], lut_16k + off, 4);
+    uint16_t u16;
+    memcpy(&u16, lut_16k + off, 2);
+    e->cb_k5_u32_lo[st] = (uint32_t)u16;
+    e->cb_k5_u32_hi[st] = (uint32_t)u16 << 16;
   }
   if (memcmp(e->cb_u32, new_cb, sizeof(new_cb)) == 0) return;
   memcpy(e->cb_u32, new_cb, sizeof(new_cb));
@@ -943,8 +1190,18 @@ static void so4_precompute_w_sum_range(so4_engine_t* e, so4_lin_t* lin, int np_s
   if (!lin->w_sum) lin->w_sum = (int32_t*)calloc((size_t)N, sizeof(int32_t));
   const uint8_t* slab = (const uint8_t*)so4_map_ptr(e->w_slab) + lin->w_off;
   const uint32_t* cb = e->cb_u32;
+  const uint32_t* cb_lo = e->cb_k5_u32_lo;
+  const uint32_t* cb_hi = e->cb_k5_u32_hi;
+  const int is_k5 = e->is_k5;
   const __m512i vzero = _mm512_setzero_si512();
+  const __m512i v7 = _mm512_set1_epi8(7);
+  const __mmask64 klo16 = (__mmask64)0x3333333333333333ULL;
+  const __m512i i0e = _mm512_load_si512((const void*)SO4_K5_IDX_0E);
+  const __m512i i0o = _mm512_load_si512((const void*)SO4_K5_IDX_0O);
+  const __m512i i1e = _mm512_load_si512((const void*)SO4_K5_IDX_1E);
+  const __m512i i1o = _mm512_load_si512((const void*)SO4_K5_IDX_1O);
   int np_cnt = n_passes - np_start;
+  size_t kp_bytes = is_k5 ? 320u : 192u;
 
   #pragma omp parallel for schedule(static)
   for (int blk = 0; blk < 16 * np_cnt; ++blk) {
@@ -954,33 +1211,46 @@ static void so4_precompute_w_sum_range(so4_engine_t* e, so4_lin_t* lin, int np_s
     int np = np_start + (col_i % np_cnt);
     int col_np = col * n_passes + np;
     int n_base = (np * 8 + col) * 64 + nh * 32;
-    const uint8_t* p_col_np = slab + (size_t)col_np * (size_t)k_tiles * 2 * 4 * 192;
+    const uint8_t* p_col_np = slab + (size_t)col_np * (size_t)k_tiles * 8 * kp_bytes;
     int32_t sums[32];
     memset(sums, 0, sizeof(sums));
     for (int io = 0; io < k_tiles; ++io) {
-      const uint8_t* p_nh = p_col_np + ((size_t)io * 2 + (size_t)nh) * 4 * 192;
+      const uint8_t* p_nh = p_col_np + ((size_t)io * 2 + (size_t)nh) * 4 * kp_bytes;
       for (int kp = 0; kp < 4; ++kp) {
-        const uint8_t* p = p_nh + (size_t)kp * 192;
+        const uint8_t* p = p_nh + (size_t)kp * kp_bytes;
         for (int hi = 0; hi < 2; ++hi) {
-          const uint8_t* b64 = p + hi * 64;
-          const uint8_t* sgn32 = p + 128 + hi * 32;
-          uint32_t prev = (uint32_t)(b64[63] & 7u) << 8;
-          for (int ns = 0; ns < 4; ++ns) {
-            SO4_ALIGNED(64) uint32_t tmp[16] ;
-            const uint8_t* bp = b64 + ns * 16;
-            for (int t = 0; t < 16; ++t) {
-              uint32_t cur = (uint32_t)bp[t];
-              tmp[t] = cb[prev | cur];
-              prev = (cur & 7u) << 8;
+          if (is_k5) {
+            __m512i vs[4];
+            SO4_DEQ_K5_B128_DUAL(p + hi * 128, p + 256 + hi * 32, cb_lo, cb_hi,
+                                 i0e, i0o, i1e, i1o, klo16, v7, vzero, vs[0], vs[1], vs[2], vs[3]);
+            for (int ns = 0; ns < 4; ++ns) {
+              SO4_ALIGNED(64) int8_t wb[64];
+              _mm512_store_si512((void*)wb, vs[ns]);
+              for (int k8 = 0; k8 < 8; ++k8)
+                for (int n8 = 0; n8 < 8; ++n8)
+                  sums[ns * 8 + n8] += (int32_t)wb[k8 * 8 + n8];
             }
-            uint64_t m64; memcpy(&m64, sgn32 + ns * 8, 8);
-            __m512i w = _mm512_load_si512((const void*)tmp);
-            w = _mm512_mask_sub_epi8(w, (__mmask64)m64, vzero, w);
-            SO4_ALIGNED(64) int8_t wb[64] ;
-            _mm512_store_si512((void*)wb, w);
-            for (int k8 = 0; k8 < 8; ++k8)
-              for (int n8 = 0; n8 < 8; ++n8)
-                sums[ns * 8 + n8] += (int32_t)wb[k8 * 8 + n8];
+          } else {
+            const uint8_t* b64 = p + hi * 64;
+            const uint8_t* sgn32 = p + 128 + hi * 32;
+            uint32_t prev = (uint32_t)(b64[63] & 7u) << 8;
+            for (int ns = 0; ns < 4; ++ns) {
+              SO4_ALIGNED(64) uint32_t tmp[16] ;
+              const uint8_t* bp = b64 + ns * 16;
+              for (int t = 0; t < 16; ++t) {
+                uint32_t cur = (uint32_t)bp[t];
+                tmp[t] = cb[prev | cur];
+                prev = (cur & 7u) << 8;
+              }
+              uint64_t m64; memcpy(&m64, sgn32 + ns * 8, 8);
+              __m512i w = _mm512_load_si512((const void*)tmp);
+              w = _mm512_mask_sub_epi8(w, (__mmask64)m64, vzero, w);
+              SO4_ALIGNED(64) int8_t wb[64] ;
+              _mm512_store_si512((void*)wb, w);
+              for (int k8 = 0; k8 < 8; ++k8)
+                for (int n8 = 0; n8 < 8; ++n8)
+                  sums[ns * 8 + n8] += (int32_t)wb[k8 * 8 + n8];
+            }
           }
         }
       }
@@ -1363,6 +1633,15 @@ static void so4_dec_cpu_vnni_range(so4_engine_t* e, const so4_lin_t* lin,
   const __m512i v7_64 = _mm512_set1_epi8(7);
   const uint8_t* slab = (const uint8_t*)so4_map_ptr(e->w_slab) + lin->w_off;
   const uint32_t* cb  = e->cb_u32;
+  const uint32_t* cb_lo = e->cb_k5_u32_lo;
+  const uint32_t* cb_hi = e->cb_k5_u32_hi;
+  const int is_k5 = e->is_k5;
+  const int* k5_to_k3 = (K == e->H) ? e->k5_to_k3_H : e->k5_to_k3_I;
+  const __mmask64 klo16 = (__mmask64)0x3333333333333333ULL;
+  const __m512i i0e = _mm512_load_si512((const void*)SO4_K5_IDX_0E);
+  const __m512i i0o = _mm512_load_si512((const void*)SO4_K5_IDX_0O);
+  const __m512i i1e = _mm512_load_si512((const void*)SO4_K5_IDX_1E);
+  const __m512i i1o = _mm512_load_si512((const void*)SO4_K5_IDX_1O);
   const int32_t* wsum = lin->w_sum;
   const float inv32 = 1.0f / 32.0f;
 
@@ -1390,12 +1669,41 @@ static void so4_dec_cpu_vnni_range(so4_engine_t* e, const so4_lin_t* lin,
         for (int dc = 0; dc < 2; ++dc) {
           int col = cpair * 2 + dc;
           int col_np = col * n_passes + np_i;
-          const uint8_t* p_cur = slab + (size_t)col_np * (size_t)k_tiles * 1536;
+          const uint8_t* p_cur = slab + (size_t)col_np * (size_t)k_tiles * (is_k5 ? 2560u : 1536u);
           __m512i acc[8];
           for (int i = 0; i < 8; ++i) acc[i] = _mm512_setzero_si512();
 
-          // V8b_reg: 100% Contiguous Linear DRAM Stream (io outer, nh=0,1 inner -> ZERO 768B holes, 1x xv load)
-          //          + ZERO Stack STLF (register 64-bit extract + _mm512_inserti32x4) + 2x prefetch!
+          if (is_k5) {
+            for (int io = 0; io < k_tiles; ++io) {
+              _mm_prefetch((const char*)(p_cur + 2560), _MM_HINT_T0);
+              _mm_prefetch((const char*)(p_cur + 5120), _MM_HINT_T0);
+              int io3 = k5_to_k3[io];
+              __m512i xvs[8];
+              for (int kb = 0; kb < 8; ++kb) {
+                uint64_t x8; memcpy(&x8, x0 + (io3 * 8 + kb) * 8, 8);
+                xvs[kb] = _mm512_set1_epi64((long long)x8);
+              }
+              for (int nh = 0; nh < 2; ++nh) {
+                __m512i a0 = acc[nh * 4 + 0], a1 = acc[nh * 4 + 1];
+                __m512i a2 = acc[nh * 4 + 2], a3 = acc[nh * 4 + 3];
+                for (int kp = 0; kp < 4; ++kp) {
+                  const uint8_t* p = p_cur; p_cur += 320;
+                  for (int hi = 0; hi < 2; ++hi) {
+                    __m512i xv = xvs[kp * 2 + hi];
+                    __m512i w0, w1, w2, w3;
+                    SO4_DEQ_K5_B128_DUAL(p + hi * 128, p + 256 + hi * 32, cb_lo, cb_hi,
+                                         i0e, i0o, i1e, i1o, klo16, v7_64, vzero, w0, w1, w2, w3);
+                    a0 = _mm512_dpbusd_epi32(a0, xv, _mm512_permutexvar_epi8(tr8x8, w0));
+                    a1 = _mm512_dpbusd_epi32(a1, xv, _mm512_permutexvar_epi8(tr8x8, w1));
+                    a2 = _mm512_dpbusd_epi32(a2, xv, _mm512_permutexvar_epi8(tr8x8, w2));
+                    a3 = _mm512_dpbusd_epi32(a3, xv, _mm512_permutexvar_epi8(tr8x8, w3));
+                  }
+                }
+                acc[nh * 4 + 0] = a0; acc[nh * 4 + 1] = a1;
+                acc[nh * 4 + 2] = a2; acc[nh * 4 + 3] = a3;
+              }
+            }
+          } else {
           for (int io = 0; io < k_tiles; ++io) {
             _mm_prefetch((const char*)(p_cur + 1536), _MM_HINT_T0);
             _mm_prefetch((const char*)(p_cur + 3072), _MM_HINT_T0);
@@ -1441,6 +1749,7 @@ static void so4_dec_cpu_vnni_range(so4_engine_t* e, const so4_lin_t* lin,
               acc[nh * 4 + 2] = a2; acc[nh * 4 + 3] = a3;
             }
           }
+          }
           for (int i = 0; i < 8; ++i) {
             SO4_ALIGNED(64) int32_t a16[16] ;
             _mm512_store_si512((void*)a16, acc[i]);
@@ -1453,11 +1762,42 @@ static void so4_dec_cpu_vnni_range(so4_engine_t* e, const so4_lin_t* lin,
         for (int dc = 0; dc < 2; ++dc) {
           int col = cpair * 2 + dc;
           int col_np = col * n_passes + np_i;
-          const uint8_t* p_cur = slab + (size_t)col_np * (size_t)k_tiles * 1536;
+          const uint8_t* p_cur = slab + (size_t)col_np * (size_t)k_tiles * (is_k5 ? 2560u : 1536u);
           __m512i acc[8][8];
           for (int m = 0; m < M; ++m)
             for (int i = 0; i < 8; ++i) acc[m][i] = _mm512_setzero_si512();
 
+          if (is_k5) {
+            for (int io = 0; io < k_tiles; ++io) {
+              _mm_prefetch((const char*)(p_cur + 2560), _MM_HINT_T0);
+              _mm_prefetch((const char*)(p_cur + 5120), _MM_HINT_T0);
+              int io3 = k5_to_k3[io];
+              __m512i xvs[8][8];
+              for (int kb = 0; kb < 8; ++kb) {
+                for (int m = 0; m < M; ++m) {
+                  uint64_t x8; memcpy(&x8, x_u8_slab[m] + (io3 * 8 + kb) * 8, 8);
+                  xvs[kb][m] = _mm512_set1_epi64((long long)x8);
+                }
+              }
+              for (int nh = 0; nh < 2; ++nh) {
+                for (int kp = 0; kp < 4; ++kp) {
+                  const uint8_t* p = p_cur; p_cur += 320;
+                  for (int hi = 0; hi < 2; ++hi) {
+                    int kb = kp * 2 + hi;
+                    __m512i ws[4];
+                    SO4_DEQ_K5_B128_DUAL(p + hi * 128, p + 256 + hi * 32, cb_lo, cb_hi,
+                                         i0e, i0o, i1e, i1o, klo16, v7_64, vzero, ws[0], ws[1], ws[2], ws[3]);
+                    for (int ns = 0; ns < 4; ++ns) {
+                      __m512i wt = _mm512_permutexvar_epi8(tr8x8, ws[ns]);
+                      int _idx = nh * 4 + ns;
+                      for (int m = 0; m < M; ++m)
+                        acc[m][_idx] = _mm512_dpbusd_epi32(acc[m][_idx], xvs[kb][m], wt);
+                    }
+                  }
+                }
+              }
+            }
+          } else {
           for (int io = 0; io < k_tiles; ++io) {
             _mm_prefetch((const char*)(p_cur + 1536), _MM_HINT_T0);
             _mm_prefetch((const char*)(p_cur + 3072), _MM_HINT_T0);
@@ -1503,6 +1843,7 @@ static void so4_dec_cpu_vnni_range(so4_engine_t* e, const so4_lin_t* lin,
                 }
               }
             }
+          }
           }
           for (int m = 0; m < M; ++m) {
             for (int i = 0; i < 8; ++i) {
@@ -1837,7 +2178,7 @@ static void so4_pf_prep_x_slot_ex(so4_engine_t* e, const float* x_in, const floa
   int m_blks = m_per_row / 8;
   int k_tiles = K / 64;
   int kt_map[256];
-  so4_build_kt_map(K, kt_map);
+  so4_build_kt_map_ex(K, kt_map, (!use_i8 && e->is_k5) ? 1 : 0);
 
   size_t rec_bytes = (size_t)m_per_row * 64;
   int use_k128 = (use_i8 && e->has_i8_128 && e->use_i8_128) ? 1 : 0;
@@ -2242,6 +2583,10 @@ static void so4_deq_full_vnni_omp(so4_engine_t* e, const so4_lin_t* lin, int8_t*
   };
   const uint8_t* so4_src = (const uint8_t*)so4_map_ptr(e->w_slab) + lin->w_off;
   const uint32_t* cb_u32 = e->cb_u32;
+  const uint32_t* cb_lo = e->cb_k5_u32_lo;
+  const uint32_t* cb_hi = e->cb_k5_u32_hi;
+  const int is_k5 = e->is_k5;
+  const int* k3_to_k5 = (lin->K == e->H) ? e->k3_to_k5_H : e->k3_to_k5_I;
   int n_passes_512 = lin->N / 512;
   int k_tiles = lin->K / 64;
   size_t col_tiles = (size_t)n_passes_512 * (size_t)k_tiles;
@@ -2252,39 +2597,58 @@ static void so4_deq_full_vnni_omp(so4_engine_t* e, const so4_lin_t* lin, int8_t*
   for (size_t ti = 0; ti < total_tiles; ++ti) {
     const __m512i tr_vnni = _mm512_load_si512((const void*)tr_vnni8x8_arr);
     const __m512i vzero = _mm512_setzero_si512();
+    const __m512i v7 = _mm512_set1_epi8(7);
+    const __mmask64 klo16 = (__mmask64)0x3333333333333333ULL;
+    const __m512i i0e = _mm512_load_si512((const void*)SO4_K5_IDX_0E);
+    const __m512i i0o = _mm512_load_si512((const void*)SO4_K5_IDX_0O);
+    const __m512i i1e = _mm512_load_si512((const void*)SO4_K5_IDX_1E);
+    const __m512i i1o = _mm512_load_si512((const void*)SO4_K5_IDX_1O);
     size_t col   = ti / col_tiles;
     size_t rem   = ti - col * col_tiles;
     size_t np512 = rem / (size_t)k_tiles;
     size_t io    = rem - np512 * (size_t)k_tiles;
-    const uint8_t* src_tile = so4_src + ti * 1536;
+    size_t src_ti = is_k5 ? ((col * (size_t)n_passes_512 + np512) * (size_t)k_tiles + (size_t)k3_to_k5[io]) : ti;
+    const uint8_t* src_tile = so4_src + src_ti * (is_k5 ? 2560u : 1536u);
     size_t n64 = np512 * 8 + col;
     int8_t* w_n64 = w_vnni_dst + n64 * k4_tot * 256;
     for (int pi = 0; pi < 8; ++pi) {
       int nh = pi >> 2;
       int kp = pi & 3;
-      const uint8_t* p = src_tile + pi * 192;
+      const uint8_t* p = src_tile + pi * (is_k5 ? 320u : 192u);
       for (int hi = 0; hi < 2; ++hi) {
         size_t k4_lo = io * 16 + (size_t)(kp * 2 + hi) * 2;
         int8_t* dst_lo = w_n64 + k4_lo * 256;
         int8_t* dst_hi = dst_lo + 256;
-        const uint8_t* b64 = p + hi * 64;
-        const uint8_t* sgn32 = p + 128 + hi * 32;
-        uint32_t prev = (uint32_t)(b64[63] & 7u) << 8;
-        for (int ns = 0; ns < 4; ++ns) {
-          SO4_ALIGNED(64) uint32_t tmp[16] ;
-          const uint8_t* bp = b64 + ns * 16;
-          for (int t = 0; t < 16; ++t) {
-            uint32_t cur = (uint32_t)bp[t];
-            tmp[t] = cb_u32[prev | cur];
-            prev = (cur & 7u) << 8;
+        if (is_k5) {
+          __m512i vs[4];
+          SO4_DEQ_K5_B128_DUAL(p + hi * 128, p + 256 + hi * 32, cb_lo, cb_hi,
+                               i0e, i0o, i1e, i1o, klo16, v7, vzero, vs[0], vs[1], vs[2], vs[3]);
+          for (int ns = 0; ns < 4; ++ns) {
+            __m512i vp = _mm512_permutexvar_epi8(tr_vnni, vs[ns]);
+            size_t noff = (size_t)(nh * 32 + ns * 8) * 4;
+            _mm256_store_si256((__m256i*)(dst_lo + noff), _mm512_castsi512_si256(vp));
+            _mm256_store_si256((__m256i*)(dst_hi + noff), _mm512_extracti64x4_epi64(vp, 1));
           }
-          uint64_t m64; memcpy(&m64, sgn32 + ns * 8, 8);
-          __m512i v = _mm512_load_si512((const void*)tmp);
-          v = _mm512_mask_sub_epi8(v, (__mmask64)m64, vzero, v);
-          __m512i vp = _mm512_permutexvar_epi8(tr_vnni, v);
-          size_t noff = (size_t)(nh * 32 + ns * 8) * 4;
-          _mm256_store_si256((__m256i*)(dst_lo + noff), _mm512_castsi512_si256(vp));
-          _mm256_store_si256((__m256i*)(dst_hi + noff), _mm512_extracti64x4_epi64(vp, 1));
+        } else {
+          const uint8_t* b64 = p + hi * 64;
+          const uint8_t* sgn32 = p + 128 + hi * 32;
+          uint32_t prev = (uint32_t)(b64[63] & 7u) << 8;
+          for (int ns = 0; ns < 4; ++ns) {
+            SO4_ALIGNED(64) uint32_t tmp[16] ;
+            const uint8_t* bp = b64 + ns * 16;
+            for (int t = 0; t < 16; ++t) {
+              uint32_t cur = (uint32_t)bp[t];
+              tmp[t] = cb_u32[prev | cur];
+              prev = (cur & 7u) << 8;
+            }
+            uint64_t m64; memcpy(&m64, sgn32 + ns * 8, 8);
+            __m512i v = _mm512_load_si512((const void*)tmp);
+            v = _mm512_mask_sub_epi8(v, (__mmask64)m64, vzero, v);
+            __m512i vp = _mm512_permutexvar_epi8(tr_vnni, v);
+            size_t noff = (size_t)(nh * 32 + ns * 8) * 4;
+            _mm256_store_si256((__m256i*)(dst_lo + noff), _mm512_castsi512_si256(vp));
+            _mm256_store_si256((__m256i*)(dst_hi + noff), _mm512_extracti64x4_epi64(vp, 1));
+          }
         }
       }
     }
@@ -3042,7 +3406,7 @@ static void so4_pf_w13_to_w2_megafused(so4_engine_t* e, const so4_lin_t* w13, co
 
   int k_tiles_w2 = I / 64;
   int kt_map_w2[256];
-  so4_build_kt_map(I, kt_map_w2);
+  so4_build_kt_map_ex(I, kt_map_w2, (!w2_i8 && e->is_k5) ? 1 : 0);
   int w2_512 = (w2_i8 || (use_512 && w2->pf512_exec != NULL)) ? 1 : 0;
   int chunk_m_w2 = w2_512 ? 512 : 256;
   int mpr_w2 = w2_512 ? 128 : 64;
@@ -5187,14 +5551,15 @@ static void so4_engine_prefill_impl(so4_engine_t* e, const float* emb_in, int M,
     if (last_argmax_out) *last_argmax_out = am[M - 1];
     return;
   }
-  int use_512 = (M > 256 && (e->layers[0].w13.pf512_exec != NULL || (e->has_i8_pf512 && e->turbo_i8_enabled))) ? 1 : 0;
+  int no_pf256 = (e->layers[0].w13.pf256_exec == NULL) ? 1 : 0;
+  int use_512 = ((M > 256 || no_pf256) && (e->layers[0].w13.pf512_exec != NULL || (e->has_i8_pf512 && e->turbo_i8_enabled))) ? 1 : 0;
   int use_i8_super = (use_512 && e->has_i8_pf512 && e->turbo_i8_enabled) ? 1 : 0;
   // Layer-Outer super-batching (up to 2048 tokens = 4 x 512 chunks) in Turbo INT8 mode:
   // Each weight matrix is dequantized ONCE per layer and reused across all chunks (up to 4x less dequant + 0.0ms DeqWait)!
   int super_max = use_i8_super ? SO4_PF_MAX : (use_512 ? 512 : 256);
   for (int m_super = 0; m_super < M; m_super += super_max) {
     int Ms = M - m_super; if (Ms > super_max) Ms = super_max;
-    int c512 = (Ms > 256 && (e->layers[0].w13.pf512_exec != NULL || use_i8_super)) ? 1 : 0;
+    int c512 = ((Ms > 256 || no_pf256) && (e->layers[0].w13.pf512_exec != NULL || use_i8_super)) ? 1 : 0;
     int c_i8 = (c512 && use_i8_super) ? 1 : 0;
     int chunk_sz = c512 ? 512 : 256;
     int n_chunks = (Ms + chunk_sz - 1) / chunk_sz;
@@ -6039,7 +6404,7 @@ void so4_engine_d1_forward(void* handle, const float* emb_in, int M, int state_l
   float*    g_all    = (float*)aligned_alloc(64, ((size_t)M * nH * sizeof(float) + 63) & ~(size_t)63);
   memcpy(h_all, emb_in, (size_t)M * H * sizeof(float));
 
-  int c512 = (M > 256 && (e->layers[0].w13.pf512_exec != NULL || (e->has_i8_pf512 && e->turbo_i8_enabled))) ? 1 : 0;
+  int c512 = ((M > 256 || e->layers[0].w13.pf256_exec == NULL) && (e->layers[0].w13.pf512_exec != NULL || (e->has_i8_pf512 && e->turbo_i8_enabled))) ? 1 : 0;
   int c_i8 = (c512 && e->has_i8_pf512 && e->turbo_i8_enabled) ? 1 : 0;
   int chunk_sz = c512 ? 512 : 256;
   int n_chunks = (M + chunk_sz - 1) / chunk_sz;

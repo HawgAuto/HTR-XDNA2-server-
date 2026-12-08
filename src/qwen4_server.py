@@ -1,0 +1,1392 @@
+#!/usr/bin/env python3
+"""
+OpenAI-Compatible Continuous-Batching API Server for Qwen/Qwen4-35B-A3B (HTR-XDNA SO4-3.00)
+on AMD Strix Halo XDNA2 NPU + Zen 5 AVX-512.
+
+Features:
+  - True Continuous Batching (B = 1..8 concurrent active slots via q4_engine_decode_batch)
+  - Single dedicated engine worker thread (clean 16-core OpenMP pool, zero thread-pool thrashing)
+  - 32-core XDNA2 NPU i8_pf512_128 prefill (740+ tok/s) + concurrent NPU||Zen5 LM head + 16+ TOP/s L2-fused MoE
+  - Zero-copy NVMe SSD PLE offload (38.15 GiB table) + bounded O(1) hot-row LRU RAM cache
+  - OpenAI API: GET /health, GET /v1/models, GET /v1/stats, POST /v1/chat/completions, POST /v1/completions
+"""
+from __future__ import annotations
+
+import os
+
+os.environ["ROCR_VISIBLE_DEVICES"] = ""
+os.environ["HIP_VISIBLE_DEVICES"] = ""
+os.environ["CUDA_VISIBLE_DEVICES"] = ""
+os.environ.setdefault("OMP_NUM_THREADS", "16")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+
+import argparse
+import asyncio
+from collections import OrderedDict, deque
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+import json
+from pathlib import Path
+import sys
+import threading
+import time
+from typing import Any
+import uuid
+
+_THIS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+
+from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, StreamingResponse
+import numpy as np
+from pydantic import BaseModel, ConfigDict
+import uvicorn
+
+from qwen4_runner import Q4_MAX_SLOTS, NgramIndex, Qwen4NpuModel, draft_ngram_tokens, sample_token
+from qwen4_vision import (
+    DEFAULT_MAX_PIXELS,
+    DEFAULT_MIN_PIXELS,
+    PreparedVisionPrompt,
+    Qwen4VisionEncoder,
+    build_vision_prompt,
+    extract_images_from_messages,
+)
+
+MODEL_ID = "Qwen4-35B-A3B"
+MODEL_ALIASES = ["Qwen4-35B-A3B", "Qwen/Qwen4-35B-A3B", "qwen4-35b-a3b", "qwen4"]
+
+
+@dataclass
+class _GenRequest:
+    req_id: str
+    prompt_ids: list[int]
+    max_tokens: int
+    temperature: float
+    top_p: float
+    top_k: int
+    repetition_penalty: float
+    stop_seqs: list[str]
+    rng: np.random.Generator
+    loop: asyncio.AbstractEventLoop
+    queue: asyncio.Queue[tuple[str, Any]]
+    slot: int = -1
+    seen_ids: list[int] = field(default_factory=list)
+    gen_ids: list[int] = field(default_factory=list)
+    prev_text: str = ""
+    last_tok: int = -1
+    emitted: int = 0
+    cancelled: bool = False
+    submitted_t: float = field(default_factory=time.perf_counter)
+    prefill_ms: float = 0.0
+    ngram_idx: NgramIndex | None = None
+    max_stop_len: int = 0
+    dec_anchor: int = 0
+    dec_prefix: str = ""
+    pf_pos: int = 0
+    pf_splits: list[int] = field(default_factory=list)
+    pf_t0: float = 0.0
+    cache_keys: list[int] | None = None
+    vision: PreparedVisionPrompt | None = None
+
+    @property
+    def need_logits(self) -> bool:
+        return (self.temperature > 1e-6) or (self.repetition_penalty != 1.0)
+
+
+class Qwen4Scheduler:
+    """Dedicated single-thread continuous-batching scheduler managing up to Q4_MAX_SLOTS=8 slots."""
+
+    def __init__(
+        self,
+        model_dir: str,
+        repo_root: str,
+        max_seq: int = 8192,
+        ple_cache_bytes: int | None = None,
+        max_batch: int = Q4_MAX_SLOTS,
+        moe_dec_mode: int = 0,
+        lm_mode: int = 2,
+        prefix_cache_bytes: int | None = None,
+        spec_enable: bool = True,
+        mspec_enable: bool = True,
+        mtp_enable: bool = True,
+        mtp_k: int = 3,
+        mtp_min_margin: float = 1.2,
+        chunk_prefill_size: int = 512,
+    ):
+        self.model_dir = model_dir
+        self.repo_root = repo_root
+        self.max_seq = int(max_seq)
+        self.ple_cache_bytes = ple_cache_bytes
+        self.prefix_cache_bytes = prefix_cache_bytes
+        self.spec_enable = bool(spec_enable)
+        self.mspec_enable = bool(mspec_enable) and bool(spec_enable)
+        self.mtp_enable = bool(mtp_enable)
+        self.mtp_k = max(0, min(int(mtp_k), 7))
+        self.mtp_min_margin = float(mtp_min_margin)
+        self.chunk_prefill_size = max(0, int(chunk_prefill_size))
+        self.max_batch = max(1, min(int(max_batch), Q4_MAX_SLOTS))
+        self.moe_dec_mode = int(moe_dec_mode)
+        self.lm_mode = int(lm_mode)
+
+        self.model: Qwen4NpuModel | None = None
+        self._ready = threading.Event()
+        self._init_error: BaseException | None = None
+        self._stop = threading.Event()
+
+        self._cv = threading.Condition()
+        self._engine_lock = threading.Lock()  # Serialize CPU BF16 ViT between closed NPU epochs (prevents amdxdna TDR timeout)
+        self._pending: deque[_GenRequest] = deque()
+        self._prefilling: deque[_GenRequest] = deque()
+        self._active: list[_GenRequest] = []
+        self._free_slots: list[int] = list(range(self.max_batch - 1, -1, -1))
+
+        self.completed_requests = 0
+        self.chunked_prefill_chunks = 0
+        self.batch_steps: dict[int, int] = {b: 0 for b in range(1, Q4_MAX_SLOTS + 1)}
+        prev_stack = None
+        try:
+            prev_stack = threading.stack_size(64 * 1024 * 1024)
+        except (ValueError, RuntimeError):
+            pass
+        try:
+            self._thread = threading.Thread(target=self._worker_loop, name="qwen4-engine", daemon=True)
+            self._thread.start()
+        finally:
+            if prev_stack is not None:
+                try:
+                    threading.stack_size(prev_stack)
+                except (ValueError, RuntimeError):
+                    pass
+
+    def wait_ready(self) -> Qwen4NpuModel:
+        self._ready.wait()
+        if self._init_error is not None:
+            raise self._init_error
+        assert self.model is not None
+        return self.model
+
+    def submit(
+        self,
+        req_id: str,
+        prompt_ids: list[int],
+        max_tokens: int,
+        temperature: float,
+        top_p: float,
+        top_k: int,
+        repetition_penalty: float,
+        stop_seqs: list[str],
+        seed: int | None,
+        loop: asyncio.AbstractEventLoop,
+        cache_keys: list[int] | None = None,
+        vision: PreparedVisionPrompt | None = None,
+    ) -> _GenRequest:
+        rng = np.random.default_rng(seed) if seed is not None else np.random.default_rng()
+        stops = [s for s in stop_seqs if s]
+        req = _GenRequest(
+            req_id=req_id,
+            prompt_ids=list(prompt_ids),
+            max_tokens=max(1, int(max_tokens)),
+            temperature=float(temperature),
+            top_p=float(top_p),
+            top_k=int(top_k),
+            repetition_penalty=float(repetition_penalty),
+            stop_seqs=stops,
+            rng=rng,
+            loop=loop,
+            queue=asyncio.Queue(),
+            seen_ids=list(prompt_ids),
+            max_stop_len=max((len(s) for s in stops), default=0),
+            cache_keys=list(cache_keys) if cache_keys is not None else None,
+            vision=vision,
+        )
+        with self._cv:
+            self._pending.append(req)
+            self._cv.notify()
+        return req
+
+    def stop(self) -> None:
+        self._stop.set()
+        with self._cv:
+            self._cv.notify_all()
+        self._thread.join(timeout=15.0)
+
+    def _emit(self, req: _GenRequest, kind: str, payload: Any) -> None:
+        try:
+            req.loop.call_soon_threadsafe(req.queue.put_nowait, (kind, payload))
+        except RuntimeError:
+            req.cancelled = True
+
+    def _finish_req(self, req: _GenRequest, reason: str = "stop", error: str | None = None) -> None:
+        slot = req.slot
+        req.slot = -1
+        if error is not None:
+            self._emit(req, "error", error)
+        else:
+            self.completed_requests += 1
+            raw_text = (
+                self.model.protocol.decode(req.gen_ids, skip_special=False)
+                if (self.model is not None and req.gen_ids)
+                else req.prev_text
+            )
+            self._emit(req, "done", {
+                "finish_reason": reason,
+                "completion_tokens": req.emitted,
+                "prefill_ms": round(req.prefill_ms, 2),
+                "text": req.prev_text,
+                "raw_text": raw_text,
+            })
+        if slot >= 0:
+            # Wave 49: Zero-TTFT post-finish turn snapshot AFTER emitting "done" (0.0 ms added to finished req,
+            # eliminates eviction-snapshot pause on next req's TTFT, and caches full Turn-1 reply for interleaved multi-turn!)
+            if (
+                error is None
+                and req.emitted >= 16
+                and self.model is not None
+                and self.model.prefix_cache_max_bytes > 0
+                and len(self.model._slot_tokens[slot]) >= 64
+            ):
+                self.model._put_prefix_snapshot(
+                    slot, self.model._slot_last_am[slot], self.model._slot_last_lg[slot]
+                )
+            self._free_slots.append(slot)
+
+    def _accept_tokens(self, req: _GenRequest, toks: list[int]) -> bool:
+        """Wave 42B: O(1) incremental ByteLevel detokenization + batched spec token emit.
+        Processes 1..8 tokens in a single bounded decode + stop_seqs scan + SSE delta frame.
+        Returns True if req is still active, False if finished.
+        """
+        assert self.model is not None
+        if req.cancelled:
+            self._finish_req(req, "cancelled")
+            return False
+
+        stop_ids = self.model.protocol.stop_ids
+        hit_eos = False
+        hit_len = False
+        added = 0
+        for tok in toks:
+            if tok in stop_ids:
+                hit_eos = True
+                break
+            req.gen_ids.append(tok)
+            req.seen_ids.append(tok)
+            req.last_tok = tok
+            req.emitted += 1
+            added += 1
+            if req.emitted >= req.max_tokens or len(req.seen_ids) >= self.max_seq - 1:
+                hit_len = True
+                break
+
+        if added > 0 or (hit_eos and req.dec_anchor < len(req.gen_ids)):
+            tail_text = self.model.protocol.decode(req.gen_ids[req.dec_anchor:])
+            hold_utf8 = (
+                tail_text.endswith("\ufffd")
+                and (len(req.gen_ids) - req.dec_anchor) < 6
+                and not (hit_eos or hit_len)
+            )
+            if hold_utf8:
+                cur_visible = req.dec_prefix + tail_text.rstrip("\ufffd")
+            else:
+                cur_visible = req.dec_prefix + tail_text
+                req.dec_prefix = cur_visible
+                req.dec_anchor = len(req.gen_ids)
+
+            if req.stop_seqs:
+                search_from = max(0, len(req.prev_text) - req.max_stop_len)
+                best_pos = -1
+                for s in req.stop_seqs:
+                    idx = cur_visible.find(s, search_from)
+                    if idx >= 0 and (best_pos < 0 or idx < best_pos):
+                        best_pos = idx
+                if best_pos >= 0:
+                    cut = cur_visible[:best_pos]
+                    delta = cut[len(req.prev_text):]
+                    req.prev_text = cut
+                    if delta:
+                        self._emit(req, "delta", delta)
+                    self._finish_req(req, "stop")
+                    return False
+
+            if len(cur_visible) > len(req.prev_text):
+                delta = cur_visible[len(req.prev_text):]
+                req.prev_text = cur_visible
+                if delta:
+                    self._emit(req, "delta", delta)
+
+        if hit_eos:
+            self._finish_req(req, "stop")
+            return False
+        if hit_len:
+            self._finish_req(req, "length")
+            return False
+        return True
+
+    def _accept_token(self, req: _GenRequest, tok: int) -> bool:
+        return self._accept_tokens(req, [tok])
+
+    def _step_prefill_chunk(self) -> None:
+        """Wave 42B: Advance head of _prefilling by ONE <=512-tok chunk so active streaming
+        clients interleave decode steps instead of stalling behind multi-thousand-token arrivals.
+        Automatically collapses to a single full Layer-Outer pass if _active becomes empty!
+        """
+        assert self.model is not None
+        while self._prefilling:
+            req = self._prefilling[0]
+            if req.cancelled:
+                self._prefilling.popleft()
+                self._finish_req(req, "cancelled")
+                continue
+            try:
+                n_tot = len(req.prompt_ids)
+                while req.pf_splits and req.pf_splits[0] <= req.pf_pos:
+                    req.pf_splits.pop(0)
+
+                # If no active decode streams need latency protection, finish in 1 Layer-Outer pass!
+                ck = req.cache_keys
+                if not self._active:
+                    while req.pf_splits:
+                        split_at = req.pf_splits.pop(0)
+                        if split_at > req.pf_pos:
+                            self.model.forward(
+                                req.prompt_ids[req.pf_pos:split_at],
+                                slot_id=req.slot, return_logits=False, compute_lm=False,
+                                cache_keys=(ck[req.pf_pos:split_at] if ck is not None else None),
+                            )
+                            self.model._put_prefix_snapshot(req.slot, -1, None)
+                            req.pf_pos = split_at
+                    am, lg = self.model.forward(
+                        req.prompt_ids[req.pf_pos:], slot_id=req.slot, return_logits=req.need_logits,
+                        cache_keys=(ck[req.pf_pos:] if ck is not None else None),
+                    )
+                    if req.vision is not None:
+                        self.model.clear_slot_vision_embeds(req.slot)
+                    req.pf_pos = n_tot
+                    req.prefill_ms = (time.perf_counter() - req.pf_t0) * 1000.0
+                    self._prefilling.popleft()
+                    tok = (
+                        sample_token(lg, req.temperature, req.top_p, req.top_k, req.repetition_penalty, req.seen_ids, req.rng)
+                        if req.need_logits else am
+                    )
+                    sn_slot = req.slot
+                    if self._accept_token(req, tok):
+                        self._active.append(req)
+                    if n_tot >= 32:
+                        self.model._put_prefix_snapshot(sn_slot, am, lg if req.need_logits else None)
+                    return
+
+                chunk_lim = self.chunk_prefill_size if self.chunk_prefill_size > 0 else n_tot
+                end = min(req.pf_pos + chunk_lim, n_tot)
+                if req.pf_splits and req.pf_splits[0] <= end:
+                    split_at = req.pf_splits.pop(0)
+                    self.model.forward(
+                        req.prompt_ids[req.pf_pos:split_at],
+                        slot_id=req.slot, return_logits=False, compute_lm=False,
+                        cache_keys=(ck[req.pf_pos:split_at] if ck is not None else None),
+                    )
+                    self.model._put_prefix_snapshot(req.slot, -1, None)
+                    req.pf_pos = split_at
+                    self.chunked_prefill_chunks += 1
+                    return
+                if end < n_tot:
+                    self.model.forward(
+                        req.prompt_ids[req.pf_pos:end],
+                        slot_id=req.slot, return_logits=False, compute_lm=False,
+                        cache_keys=(ck[req.pf_pos:end] if ck is not None else None),
+                    )
+                    req.pf_pos = end
+                    self.chunked_prefill_chunks += 1
+                    return
+
+                # Final chunk -> compute LM head, emit first SSE token, then deferred prefix snapshot!
+                am, lg = self.model.forward(
+                    req.prompt_ids[req.pf_pos:n_tot], slot_id=req.slot, return_logits=req.need_logits,
+                    cache_keys=(ck[req.pf_pos:n_tot] if ck is not None else None),
+                )
+                if req.vision is not None:
+                    self.model.clear_slot_vision_embeds(req.slot)
+                req.pf_pos = n_tot
+                self.chunked_prefill_chunks += 1
+                req.prefill_ms = (time.perf_counter() - req.pf_t0) * 1000.0
+                self._prefilling.popleft()
+                tok = (
+                    sample_token(lg, req.temperature, req.top_p, req.top_k, req.repetition_penalty, req.seen_ids, req.rng)
+                    if req.need_logits else am
+                )
+                sn_slot = req.slot
+                if self._accept_token(req, tok):
+                    self._active.append(req)
+                if n_tot >= 32:
+                    self.model._put_prefix_snapshot(sn_slot, am, lg if req.need_logits else None)
+                return
+            except Exception as exc:
+                self._prefilling.popleft()
+                self._finish_req(req, error=str(exc))
+
+    def _admit_pending(self) -> None:
+        assert self.model is not None
+        batch_reqs: list[_GenRequest] = []
+        with self._cv:
+            while self._pending and len(batch_reqs) < len(self._free_slots):
+                cand = self._pending.popleft()
+                if cand.cancelled:
+                    self._finish_req(cand, "cancelled")
+                    continue
+                if len(cand.prompt_ids) >= self.max_seq - 1:
+                    self._finish_req(cand, error=f"Prompt length {len(cand.prompt_ids)} exceeds max_seq={self.max_seq}")
+                    continue
+                batch_reqs.append(cand)
+        if not batch_reqs:
+            return
+
+        # Idle single short arrival (<320 toks): full smart select_and_prefill (0 ms idle TTFT overhead!)
+        # Wave 39A + 73C: defer post-prefill snapshot until AFTER emitting first SSE token;
+        # long arrivals (>=320 toks) use the unified split + post-split pending re-drain path so
+        # concurrent Shared-RAG peers arriving during prefix prefill coalesce into ONE prefill_batch wave!
+        if len(batch_reqs) == 1 and not self._active and not self._prefilling and len(batch_reqs[0].prompt_ids) < 320 and batch_reqs[0].vision is None:
+            req = batch_reqs[0]
+            try:
+                t0 = time.perf_counter()
+                slot, am, lg, _saved = self.model.select_and_prefill(
+                    self._free_slots, req.prompt_ids, return_logits=req.need_logits, defer_snapshot=True
+                )
+                self._free_slots.remove(slot)
+                req.slot = slot
+                req.prefill_ms = (time.perf_counter() - t0) * 1000.0
+                tok = (
+                    sample_token(lg, req.temperature, req.top_p, req.top_k, req.repetition_penalty, req.seen_ids, req.rng)
+                    if req.need_logits else am
+                )
+                if self._accept_token(req, tok):
+                    self._active.append(req)
+                self.model.flush_deferred_snapshot()
+            except Exception as exc:
+                self._finish_req(req, error=str(exc))
+            return
+
+        # Wave 9 + 42B + 45B: Multi-arrival burst with Burst Shared-Prefix LCP Auto-Split & multi-wave packing!
+        t_burst0 = time.perf_counter()
+        # Wave 45B: Detect >=64-tok shared prefixes across concurrent burst peers (even inside RAG/user prompts!)
+        # so cluster leader snapshots at exact LCP and peers hit prefix cache in ~0.7 ms instead of re-prefilling!
+        burst_lcp_splits: dict[int, list[int]] = {}
+        if len(batch_reqs) >= 2 and self.model.prefix_cache_max_bytes > 0:
+            clusters: dict[tuple[int, ...], list[int]] = {}
+            for bi, breq in enumerate(batch_reqs):
+                ks = breq.cache_keys if breq.cache_keys is not None else breq.prompt_ids
+                if len(ks) >= 64:
+                    clusters.setdefault(tuple(ks[:64]), []).append(bi)
+            for idxs in clusters.values():
+                if len(idxs) < 2:
+                    continue
+                leader = idxs[0]
+                p0 = batch_reqs[leader].cache_keys if batch_reqs[leader].cache_keys is not None else batch_reqs[leader].prompt_ids
+                n0 = len(p0)
+                lcps: set[int] = set()
+                for peer_i in idxs[1:]:
+                    pp = batch_reqs[peer_i].cache_keys if batch_reqs[peer_i].cache_keys is not None else batch_reqs[peer_i].prompt_ids
+                    lim = min(n0, len(pp))
+                    # Fast 64-tok stride probe + exact mismatch scan
+                    k = 64
+                    while k + 64 <= lim and p0[k:k + 64] == pp[k:k + 64]:
+                        k += 64
+                    while k < lim and p0[k] == pp[k]:
+                        k += 1
+                    if 64 <= k < n0:
+                        lcps.add(k)
+                if lcps:
+                    burst_lcp_splits[leader] = sorted(lcps)
+
+        ready_waves: list[list[tuple[_GenRequest, list[int], list[int] | None]]] = []
+        ready_pack: list[tuple[_GenRequest, list[int], list[int] | None]] = []
+        pack_tokens = 0
+        long_reqs: list[tuple[_GenRequest, int, list[int]]] = []
+
+        def _enqueue_pack(req_i: _GenRequest, delta_i: list[int], dkeys_i: list[int] | None) -> None:
+            nonlocal ready_pack, pack_tokens
+            if ready_pack and pack_tokens + len(delta_i) > 512:
+                ready_waves.append(ready_pack)
+                ready_pack = []
+                pack_tokens = 0
+            ready_pack.append((req_i, delta_i, dkeys_i))
+            pack_tokens += len(delta_i)
+
+        ran_split_prefill = False
+        admit_queue: deque[tuple[int, _GenRequest]] = deque(enumerate(batch_reqs))
+        next_bi = len(batch_reqs)
+        while admit_queue:
+            bi, req = admit_queue.popleft()
+            try:
+                slot, matched, exact_am, exact_lg = self.model.prepare_slot_prefix(
+                    self._free_slots, req.prompt_ids, return_logits=req.need_logits, cache_keys=req.cache_keys
+                )
+                self._free_slots.remove(slot)
+                req.slot = slot
+                if matched == len(req.prompt_ids):
+                    req.prefill_ms = (time.perf_counter() - t_burst0) * 1000.0
+                    tok = (
+                        sample_token(exact_lg, req.temperature, req.top_p, req.top_k, req.repetition_penalty, req.seen_ids, req.rng)
+                        if req.need_logits else exact_am
+                    )
+                    if self._accept_token(req, tok):
+                        self._active.append(req)
+                    continue
+                if req.vision is not None:
+                    self.model.set_slot_vision(
+                        slot, req.vision.pos3d, req.vision.rope_delta,
+                        req.vision.img_positions, req.vision.img_embeds,
+                    )
+                delta = req.prompt_ids[matched:]
+                dkeys = req.cache_keys[matched:] if req.cache_keys is not None else None
+                splits = self.model._find_boundary_splits(req.prompt_ids, matched)
+                extra_lcps = burst_lcp_splits.get(bi)
+                if extra_lcps:
+                    # Merge exact burst LCP split points so subsequent peers in this burst get 100% cache hit!
+                    merged = sorted(set(splits) | {c for c in extra_lcps if matched < c < len(req.prompt_ids)})
+                    # Drop redundant boundary splits within 32 tokens of an exact burst LCP to avoid extra forward passes
+                    splits = []
+                    for c in merged:
+                        if c in extra_lcps or all(abs(c - lc) >= 32 for lc in extra_lcps):
+                            splits.append(c)
+                # Wave 42B: Interleave long arrivals (>chunk_prefill_size) whenever active streams are decoding!
+                if self.chunk_prefill_size > 0 and (self._active or self._prefilling) and len(delta) > self.chunk_prefill_size:
+                    req.pf_pos = matched
+                    req.pf_splits = splits
+                    req.pf_t0 = time.perf_counter()
+                    self._prefilling.append(req)
+                    continue
+                if splits:
+                    # Wave 16C + 45B + 73C: Multi-boundary & exact burst-LCP snapshots (zero LM-head overhead)!
+                    t0 = time.perf_counter()
+                    cur_m = matched
+                    ck = req.cache_keys
+                    for split_at in splits:
+                        if split_at > cur_m:
+                            self.model.forward(
+                                req.prompt_ids[cur_m:split_at], slot_id=req.slot, return_logits=False, compute_lm=False,
+                                cache_keys=(ck[cur_m:split_at] if ck is not None else None),
+                            )
+                            self.model._put_prefix_snapshot(req.slot, -1, None)
+                            cur_m = split_at
+                            ran_split_prefill = True
+                    rem_delta = req.prompt_ids[cur_m:]
+                    rem_keys = ck[cur_m:] if ck is not None else None
+                    if len(rem_delta) <= 512:
+                        _enqueue_pack(req, rem_delta, rem_keys)
+                    else:
+                        am, lg = self.model.forward(
+                            rem_delta, slot_id=req.slot, return_logits=req.need_logits, cache_keys=rem_keys
+                        )
+                        if req.vision is not None:
+                            self.model.clear_slot_vision_embeds(req.slot)
+                        req.prefill_ms = (time.perf_counter() - t0) * 1000.0
+                        tok = (
+                            sample_token(lg, req.temperature, req.top_p, req.top_k, req.repetition_penalty, req.seen_ids, req.rng)
+                            if req.need_logits else am
+                        )
+                        sn_slot = req.slot
+                        if self._accept_token(req, tok):
+                            self._active.append(req)
+                        if len(req.prompt_ids) >= 32:
+                            self.model._put_prefix_snapshot(sn_slot, am, lg if req.need_logits else None)
+                elif len(delta) <= 512:
+                    _enqueue_pack(req, delta, dkeys)
+                else:
+                    long_reqs.append((req, matched, splits))
+            except Exception as exc:
+                self._finish_req(req, error=str(exc))
+
+            # Wave 73C: After running a long prefix split+snapshot, re-drain any concurrent peers that
+            # arrived during the prefix forward so they hit the fresh snapshot and join the SAME prefill_batch wave!
+            if not admit_queue and ran_split_prefill and self._free_slots:
+                ran_split_prefill = False
+                with self._cv:
+                    while self._pending and len(admit_queue) < len(self._free_slots):
+                        cand = self._pending.popleft()
+                        if cand.cancelled:
+                            self._finish_req(cand, "cancelled")
+                            continue
+                        if len(cand.prompt_ids) >= self.max_seq - 1:
+                            self._finish_req(cand, error=f"Prompt length {len(cand.prompt_ids)} exceeds max_seq={self.max_seq}")
+                            continue
+                        admit_queue.append((next_bi, cand))
+                        next_bi += 1
+
+        if ready_pack:
+            ready_waves.append(ready_pack)
+
+        # Execute packed variable-length prefill_batch waves (<=512 toks/wave) across all short burst requests!
+        for wave in ready_waves:
+            try:
+                t0 = time.perf_counter()
+                if len(wave) == 1:
+                    req, d_toks, d_keys = wave[0]
+                    am, lg = self.model.forward(
+                        d_toks, slot_id=req.slot, return_logits=req.need_logits, cache_keys=d_keys
+                    )
+                    ams, lgs = [am], ([lg] if req.need_logits else None)
+                else:
+                    s_ids = [r.slot for r, _, _ in wave]
+                    t_lists = [d for _, d, _ in wave]
+                    k_lists = [k if k is not None else d for _, d, k in wave]
+                    any_lg = any(r.need_logits for r, _, _ in wave)
+                    ams, lgs = self.model.prefill_batch(s_ids, t_lists, return_logits=any_lg, key_lists=k_lists)
+                for req, _, _ in wave:
+                    if req.vision is not None:
+                        self.model.clear_slot_vision_embeds(req.slot)
+                pf_ms = (time.perf_counter() - t0) * 1000.0
+                snap_todo: list[tuple[int, int, np.ndarray | None]] = []
+                for idx, (req, d_toks, _) in enumerate(wave):
+                    req.prefill_ms = pf_ms
+                    lg_i = lgs[idx] if (lgs is not None and req.need_logits) else None
+                    tok = (
+                        sample_token(lg_i, req.temperature, req.top_p, req.top_k, req.repetition_penalty, req.seen_ids, req.rng)
+                        if req.need_logits else ams[idx]
+                    )
+                    if len(req.prompt_ids) >= 32 and len(d_toks) >= 64:
+                        snap_todo.append((req.slot, ams[idx], lg_i))
+                    if self._accept_token(req, tok):
+                        self._active.append(req)
+                # Wave 42B: Save deferred prefix snapshots AFTER emitting first SSE tokens (0 ms TTFT hit!)
+                for sn_slot, sn_am, sn_lg in snap_todo:
+                    if sn_slot >= 0 and len(self.model._slot_tokens[sn_slot]) >= 32:
+                        self.model._put_prefix_snapshot(sn_slot, sn_am, sn_lg)
+            except Exception as exc:
+                for req, _, _ in wave:
+                    self._finish_req(req, error=str(exc))
+
+        # Handle any overflow (>512 token) requests: first runs full Layer-Outer if idle, rest interleave!
+        for req, matched, splits in long_reqs:
+            try:
+                already = len(self.model._slot_tokens[req.slot])
+                rem_len = len(req.prompt_ids) - already
+                if self.chunk_prefill_size > 0 and (self._active or self._prefilling) and rem_len > self.chunk_prefill_size:
+                    req.pf_pos = already
+                    req.pf_splits = splits
+                    req.pf_t0 = time.perf_counter()
+                    self._prefilling.append(req)
+                    continue
+                t0 = time.perf_counter()
+                ck = req.cache_keys
+                am, lg = self.model.forward(
+                    req.prompt_ids[already:], slot_id=req.slot, return_logits=req.need_logits,
+                    cache_keys=(ck[already:] if ck is not None else None),
+                )
+                if req.vision is not None:
+                    self.model.clear_slot_vision_embeds(req.slot)
+                req.prefill_ms = (time.perf_counter() - t0) * 1000.0
+                tok = (
+                    sample_token(lg, req.temperature, req.top_p, req.top_k, req.repetition_penalty, req.seen_ids, req.rng)
+                    if req.need_logits else am
+                )
+                sn_slot = req.slot
+                if self._accept_token(req, tok):
+                    self._active.append(req)
+                if len(req.prompt_ids) >= 32:
+                    self.model._put_prefix_snapshot(sn_slot, am, lg if req.need_logits else None)
+            except Exception as exc:
+                self._finish_req(req, error=str(exc))
+
+    def _step_active_batch(self) -> None:
+        assert self.model is not None
+        # Drop any cancelled requests before stepping
+        still: list[_GenRequest] = []
+        for req in self._active:
+            if req.cancelled:
+                self._finish_req(req, "cancelled")
+            else:
+                still.append(req)
+        self._active = still
+        if not self._active:
+            return
+
+        B = len(self._active)
+        # Wave 7 + 12A + 36B: Lossless Stacked N-gram + Fused 1-Epoch Native MTP Speculative Decoding (greedy & sampled B=1)!
+        if B == 1 and self.spec_enable:
+            req = self._active[0]
+            rem_toks = min(req.max_tokens - req.emitted, self.max_seq - 1 - len(req.seen_ids))
+            if rem_toks >= 2:
+                use_mtp = self.mtp_enable and self.model.mtp_enabled and self.mtp_k > 0
+                if req.ngram_idx is None:
+                    req.ngram_idx = NgramIndex(req.seen_ids, min_n=4 if use_mtp else 3)
+                # Wave 44A: 4-gram >=3 draft threshold (+37 t/s on code editing/refactoring, 0 false hits on novel code!)
+                ngram_d = req.ngram_idx.draft(
+                    req.seen_ids,
+                    stop_ids=self.model.protocol.stop_ids,
+                    max_draft=min(7, rem_toks - 1),
+                    min_n=4 if use_mtp else 3,
+                ) if rem_toks >= 3 else []
+                emitted: list[int] | None = None
+                try:
+                    if len(ngram_d) >= (3 if use_mtp else 1):
+                        if req.need_logits:
+                            emitted, _acc = self.model.spec_step_sampled(
+                                req.slot, req.last_tok, ngram_d,
+                                temperature=req.temperature, top_p=req.top_p, top_k=req.top_k,
+                                repetition_penalty=req.repetition_penalty,
+                                seen_tokens=req.seen_ids, rng=req.rng,
+                                source="ngram",
+                            )
+                        else:
+                            emitted, _acc = self.model.spec_step_greedy(
+                                req.slot, req.last_tok, ngram_d, source="ngram"
+                            )
+                    elif use_mtp:
+                        k_use = min(self.mtp_k, rem_toks - 1)
+                        # Wave 70B: Hybrid Stacked N-gram + Native MTP Preset Padding!
+                        # When 1 <= len(ngram_d) < 3, feed lossless 4-gram tokens as preset_draft into Wave 67A Zero-LM-Head MTP!
+                        preset_d = ngram_d[:k_use] if ngram_d else None
+                        if req.need_logits:
+                            res = self.model.mtp_spec_step_sampled(
+                                req.slot, req.last_tok, k=k_use, min_margin=self.mtp_min_margin,
+                                temperature=req.temperature, top_p=req.top_p, top_k=req.top_k,
+                                repetition_penalty=req.repetition_penalty,
+                                seen_tokens=req.seen_ids, rng=req.rng,
+                                preset_draft=preset_d,
+                            )
+                        else:
+                            res = self.model.mtp_spec_step_greedy(
+                                req.slot, req.last_tok, k=k_use, min_margin=self.mtp_min_margin,
+                                preset_draft=preset_d,
+                            )
+                        if res is not None:
+                            emitted, _acc = res
+                    elif ngram_d:
+                        if req.need_logits:
+                            emitted, _acc = self.model.spec_step_sampled(
+                                req.slot, req.last_tok, ngram_d,
+                                temperature=req.temperature, top_p=req.top_p, top_k=req.top_k,
+                                repetition_penalty=req.repetition_penalty,
+                                seen_tokens=req.seen_ids, rng=req.rng,
+                                source="ngram",
+                            )
+                        else:
+                            emitted, _acc = self.model.spec_step_greedy(
+                                req.slot, req.last_tok, ngram_d, source="ngram"
+                            )
+                except Exception as exc:
+                    self._finish_req(req, error=str(exc))
+                    self._active.clear()
+                    return
+                if emitted is not None:
+                    self.batch_steps[1] = self.batch_steps.get(1, 0) + 1
+                    if not self._accept_tokens(req, emitted):
+                        self._active.clear()
+                    return
+
+        slot_ids = [r.slot for r in self._active]
+        tok_ids = [r.last_tok for r in self._active]
+        any_need_logits = any(r.need_logits for r in self._active)
+
+        # Wave 39B + 40C: Concurrent Multi-Slot Speculative Decoding (Batched Native MTP: B=2 adaptive K=1..2, B=3/4 K=1!)
+        if 2 <= B <= 4 and self.mspec_enable:
+            min_room = min(
+                min(r.max_tokens - r.emitted, self.max_seq - 1 - len(r.seen_ids))
+                for r in self._active
+            )
+            if min_room >= 2:
+                use_mtp = self.mtp_enable and self.model.mtp_enabled and self.mtp_k > 0
+                if B == 2:
+                    k_cap = min(3, min_room - 1)
+                    k_mspec = min(k_cap, self.mtp_k) if use_mtp else k_cap
+                else:
+                    k_mspec = 1
+                mm_mspec = self.mtp_min_margin if (k_mspec >= 2 and use_mtp) else 0.0
+                preset_rows: list[list[int]] = []
+                can_mspec = True
+                for req in self._active:
+                    if req.ngram_idx is None:
+                        req.ngram_idx = NgramIndex(req.seen_ids, min_n=4 if use_mtp else 3)
+                    ng = req.ngram_idx.draft(
+                        req.seen_ids,
+                        stop_ids=self.model.protocol.stop_ids,
+                        max_draft=k_mspec,
+                        min_n=4 if use_mtp else 3,
+                    )
+                    row = list(ng[:k_mspec])
+                    if len(row) < k_mspec:
+                        if use_mtp:
+                            row.extend([-1] * (k_mspec - len(row)))
+                        elif len(row) >= 1 and k_mspec > 1:
+                            k_mspec = 1
+                            mm_mspec = 0.0
+                            row = row[:1]
+                            preset_rows = [r[:1] for r in preset_rows]
+                        else:
+                            can_mspec = False
+                            break
+                    preset_rows.append(row)
+                if can_mspec:
+                    try:
+                        mres = self.model.spec_step_multi_batch(
+                            slot_ids=slot_ids,
+                            last_toks=tok_ids,
+                            preset_drafts=preset_rows,
+                            need_logits_flags=[r.need_logits for r in self._active],
+                            temperatures=[r.temperature for r in self._active],
+                            top_ps=[r.top_p for r in self._active],
+                            top_ks=[r.top_k for r in self._active],
+                            repetition_penalties=[r.repetition_penalty for r in self._active],
+                            seen_lists=[r.seen_ids for r in self._active],
+                            rngs=[r.rng for r in self._active],
+                            k_per_slot=k_mspec,
+                            min_margin=mm_mspec,
+                        )
+                    except Exception as exc:
+                        for req in self._active:
+                            self._finish_req(req, error=str(exc))
+                        self._active.clear()
+                        return
+                    if mres is not None:
+                        emitted_per_slot, _accs = mres
+                        self.batch_steps[B] = self.batch_steps.get(B, 0) + 1
+                        next_active: list[_GenRequest] = []
+                        for idx, req in enumerate(self._active):
+                            if self._accept_tokens(req, emitted_per_slot[idx]):
+                                next_active.append(req)
+                        self._active = next_active
+                        return
+
+        try:
+            ams, lgs = self.model.step_batch(slot_ids, tok_ids, return_logits=any_need_logits, reuse_buf=True)
+            self.batch_steps[B] = self.batch_steps.get(B, 0) + 1
+        except Exception as exc:
+            for req in self._active:
+                self._finish_req(req, error=str(exc))
+            self._active.clear()
+            return
+
+        next_active: list[_GenRequest] = []
+        for idx, req in enumerate(self._active):
+            tok = (
+                sample_token(lgs[idx], req.temperature, req.top_p, req.top_k, req.repetition_penalty, req.seen_ids, req.rng)
+                if req.need_logits else ams[idx]
+            )
+            if self._accept_token(req, tok):
+                next_active.append(req)
+        self._active = next_active
+
+    def _worker_loop(self) -> None:
+        try:
+            self.model = Qwen4NpuModel(
+                model_dir=self.model_dir,
+                repo_root=self.repo_root,
+                max_seq=self.max_seq,
+                ple_cache_bytes=self.ple_cache_bytes,
+                moe_dec_mode=self.moe_dec_mode,
+                lm_mode=self.lm_mode,
+                prefix_cache_bytes=self.prefix_cache_bytes,
+                enable_mtp=self.mtp_enable,
+            )
+        except BaseException as exc:
+            self._init_error = exc
+            self._ready.set()
+            return
+        self._ready.set()
+
+        try:
+            while not self._stop.is_set():
+                if not self._active and not self._prefilling:
+                    with self._cv:
+                        if not self._pending and not self._stop.is_set():
+                            self._cv.wait(timeout=0.5)
+                    if self._stop.is_set():
+                        break
+                with self._engine_lock:
+                    self._admit_pending()
+                if self._prefilling:
+                    with self._engine_lock:
+                        self._step_prefill_chunk()
+                if self._active:
+                    with self._engine_lock:
+                        self._step_active_batch()
+        finally:
+            if self.model is not None:
+                self.model.close()
+                self.model = None
+
+    def stats(self) -> dict[str, Any]:
+        base = self.model.get_stats() if self.model is not None else {}
+        with self._cv:
+            pending = len(self._pending)
+        base.update({
+            "max_batch": self.max_batch,
+            "active_slots": len(self._active),
+            "prefilling_slots": len(self._prefilling),
+            "pending_requests": pending,
+            "completed_requests": self.completed_requests,
+            "chunk_prefill_size": self.chunk_prefill_size,
+            "chunked_prefill_chunks": self.chunked_prefill_chunks,
+            "batch_steps_histogram": {str(k): v for k, v in self.batch_steps.items() if v > 0},
+            "continuous_batching": True,
+        })
+        return base
+
+
+class ChatRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    model: str = MODEL_ID
+    messages: list[dict[str, Any]]
+    max_tokens: int | None = None
+    max_completion_tokens: int | None = None
+    temperature: float | None = 1.0
+    top_p: float | None = 0.95
+    top_k: int | None = 20
+    repetition_penalty: float | None = 1.0
+    stop: str | list[str] | None = None
+    stream: bool | None = False
+    seed: int | None = None
+    enable_thinking: bool | None = None
+    reasoning_effort: str | None = None
+    chat_template_kwargs: dict[str, Any] | None = None
+    tools: list[dict[str, Any]] | None = None
+
+
+class CompletionRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    model: str = MODEL_ID
+    prompt: str
+    max_tokens: int | None = 256
+    temperature: float | None = 0.7
+    top_p: float | None = 0.95
+    top_k: int | None = 20
+    repetition_penalty: float | None = 1.0
+    stop: str | list[str] | None = None
+    stream: bool | None = False
+    seed: int | None = None
+
+
+def _norm_stop(stop: str | list[str] | None) -> list[str]:
+    if not stop:
+        return []
+    return [stop] if isinstance(stop, str) else [str(s) for s in stop if s]
+
+
+def create_app(args: argparse.Namespace) -> FastAPI:
+    sched_box: dict[str, Qwen4Scheduler | None] = {"sched": None}
+    vis_path = Path(args.vision_weights) if getattr(args, "vision_weights", None) else Qwen4VisionEncoder.find_weights(Path(args.model_dir))
+    vision_enc: Qwen4VisionEncoder | None = (
+        Qwen4VisionEncoder(
+            vis_path,
+            min_pixels=int(getattr(args, "vision_min_pixels", DEFAULT_MIN_PIXELS)),
+            max_pixels=int(getattr(args, "vision_max_pixels", DEFAULT_MAX_PIXELS)),
+        )
+        if (vis_path is not None and vis_path.is_file() and not getattr(args, "no_vision", False))
+        else None
+    )
+    vis_lru: OrderedDict[str, tuple[np.ndarray, tuple[int, int, int]]] = OrderedDict()
+    vis_lru_lock = threading.Lock()
+
+    def _encode_images_cached(raw_imgs: list[tuple[Any, str]]) -> list[tuple[np.ndarray, tuple[int, int, int], str]]:
+        assert vision_enc is not None
+        encoded: list[tuple[np.ndarray, tuple[int, int, int], str]] = []
+        for img, sha in raw_imgs:
+            with vis_lru_lock:
+                hit = vis_lru.get(sha)
+                if hit is not None:
+                    vis_lru.move_to_end(sha)
+            if hit is not None:
+                emb, thw = hit
+            else:
+                sched_cur = sched_box.get("sched")
+                if sched_cur is not None:
+                    with sched_cur._engine_lock:
+                        emb, thw = vision_enc.encode_image(img)
+                else:
+                    emb, thw = vision_enc.encode_image(img)
+                with vis_lru_lock:
+                    vis_lru[sha] = (emb, thw)
+                    while len(vis_lru) > 32:
+                        vis_lru.popitem(last=False)
+            encoded.append((emb, thw, sha))
+        return encoded
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        sched = Qwen4Scheduler(
+            model_dir=args.model_dir,
+            repo_root=args.repo_root,
+            max_seq=args.max_seq,
+            ple_cache_bytes=args.ple_cache_mb * 1024 * 1024,
+            max_batch=args.max_batch,
+            moe_dec_mode=args.moe_dec_mode,
+            lm_mode=args.lm_mode,
+            prefix_cache_bytes=args.prefix_cache_mb * 1024 * 1024,
+            spec_enable=not args.no_spec,
+            mspec_enable=(not args.no_spec) and (not args.no_mspec),
+            mtp_enable=(not args.no_spec) and (not args.no_mtp),
+            mtp_k=args.mtp_k,
+            mtp_min_margin=args.mtp_min_margin,
+            chunk_prefill_size=args.chunk_prefill_size,
+        )
+        await asyncio.to_thread(sched.wait_ready)
+        if vision_enc is not None and getattr(args, "preload_vision", False):
+            await asyncio.to_thread(vision_enc.ensure_loaded)
+        sched_box["sched"] = sched
+        yield
+        sched.stop()
+        sched_box["sched"] = None
+
+    app = FastAPI(title="HTR-XDNA Qwen4-35B-A3B Continuous-Batching NPU Server", lifespan=lifespan)
+    app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+
+    @app.get("/health")
+    def health():
+        s = sched_box["sched"]
+        return {
+            "status": "ok" if s is not None else "starting",
+            "model": MODEL_ID,
+            "ready": s is not None,
+            "max_batch": args.max_batch,
+            "continuous_batching": True,
+            "vision": vision_enc is not None,
+            "vision_loaded": bool(vision_enc and vision_enc._loaded),
+        }
+
+    @app.get("/v1/models")
+    def list_models():
+        mods = ["text", "image"] if vision_enc is not None else ["text"]
+        return {
+            "object": "list",
+            "data": [{
+                "id": m,
+                "object": "model",
+                "owned_by": "hawgauto-xdna",
+                "max_model_len": args.max_seq,
+                "continuous_batching": True,
+                "max_batch": args.max_batch,
+                "vision": vision_enc is not None,
+                "architecture": {"input_modalities": mods, "output_modalities": ["text"]},
+            } for m in MODEL_ALIASES],
+        }
+
+    @app.get("/v1/stats")
+    def stats():
+        s = sched_box["sched"]
+        assert s is not None
+        st = s.stats()
+        st["vision_available"] = vision_enc is not None
+        st["vision_loaded"] = bool(vision_enc and vision_enc._loaded)
+        return st
+
+    @app.post("/v1/chat/completions")
+    async def chat_completions(req: ChatRequest, raw_request: Request):
+        s = sched_box["sched"]
+        assert s is not None and s.model is not None
+        ctk = req.chat_template_kwargs or {}
+        eff = req.reasoning_effort or ctk.get("reasoning_effort") or getattr(args, "reasoning_effort", None)
+        if req.enable_thinking is not None:
+            et: bool | None = bool(req.enable_thinking)
+        elif "enable_thinking" in ctk and ctk["enable_thinking"] is not None:
+            et = bool(ctk["enable_thinking"])
+        elif eff is not None:
+            et = (eff != "off")
+        else:
+            et = True if getattr(args, "default_thinking", False) else False
+        rendered, base_prompt_ids = s.model.protocol.render_prompt(
+            req.messages, tools=req.tools, enable_thinking=et, reasoning_effort=eff
+        )
+        raw_imgs = extract_images_from_messages(req.messages)
+        vision_prep: PreparedVisionPrompt | None = None
+        cache_keys: list[int] | None = None
+        prompt_ids = base_prompt_ids
+        if raw_imgs:
+            if vision_enc is None:
+                return JSONResponse(
+                    {
+                        "error": {
+                            "message": "Image input received, but vision_bf16.safetensors was not found in model_dir (or --no-vision was set).",
+                            "type": "invalid_request_error",
+                        }
+                    },
+                    status_code=400,
+                )
+            encoded_imgs = await asyncio.to_thread(_encode_images_cached, raw_imgs)
+            vision_prep = build_vision_prompt(base_prompt_ids, encoded_imgs)
+            prompt_ids = vision_prep.token_ids
+            cache_keys = vision_prep.cache_keys
+        thinking_prefilled = rendered.endswith("<think>")
+        req_max = req.max_completion_tokens if req.max_completion_tokens is not None else req.max_tokens
+        if req_max is None or int(req_max) <= 0:
+            max_toks = max(1, min(16384, s.max_seq - len(prompt_ids) - 1))
+        else:
+            max_toks = int(req_max)
+        req_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
+        created = int(time.time())
+        loop = asyncio.get_running_loop()
+        gen = s.submit(
+            req_id=req_id,
+            prompt_ids=prompt_ids,
+            max_tokens=max_toks,
+            temperature=float(req.temperature if req.temperature is not None else 1.0),
+            top_p=float(req.top_p if req.top_p is not None else 0.95),
+            top_k=int(req.top_k if req.top_k is not None else 20),
+            repetition_penalty=float(req.repetition_penalty if req.repetition_penalty is not None else 1.0),
+            stop_seqs=_norm_stop(req.stop),
+            seed=req.seed,
+            loop=loop,
+            cache_keys=cache_keys,
+            vision=vision_prep,
+        )
+
+        if not req.stream:
+            while True:
+                kind, payload = await gen.queue.get()
+                if kind == "error":
+                    return JSONResponse({"error": {"message": str(payload), "type": "server_error"}}, status_code=400)
+                if kind == "done":
+                    content, reasoning, tool_calls = s.model.protocol.parse_assistant_output(
+                        payload.get("raw_text", payload["text"]),
+                        thinking_prefilled=thinking_prefilled,
+                        tools=req.tools,
+                    )
+                    msg: dict[str, Any] = {"role": "assistant", "content": content}
+                    if reasoning is not None:
+                        msg["reasoning_content"] = reasoning
+                    fin_reason = payload["finish_reason"]
+                    if tool_calls:
+                        msg["tool_calls"] = tool_calls
+                        if not content:
+                            msg["content"] = None
+                        if fin_reason == "stop":
+                            fin_reason = "tool_calls"
+                    return JSONResponse({
+                        "id": req_id,
+                        "object": "chat.completion",
+                        "created": created,
+                        "model": req.model or MODEL_ID,
+                        "choices": [{
+                            "index": 0,
+                            "message": msg,
+                            "finish_reason": fin_reason,
+                        }],
+                        "usage": {
+                            "prompt_tokens": len(prompt_ids),
+                            "completion_tokens": payload["completion_tokens"],
+                            "total_tokens": len(prompt_ids) + payload["completion_tokens"],
+                        },
+                    })
+
+        async def _sse():
+            in_think = bool(thinking_prefilled)
+            in_tool = False
+            buf = ""
+            saw_open_think = bool(thinking_prefilled)
+
+            def _mk_chunk(delta_obj: dict[str, Any], fin_reason: str | None = None, usage: dict[str, Any] | None = None) -> str:
+                obj: dict[str, Any] = {
+                    "id": req_id, "object": "chat.completion.chunk",
+                    "created": created, "model": req.model or MODEL_ID,
+                    "choices": [{"index": 0, "delta": delta_obj, "finish_reason": fin_reason}],
+                }
+                if usage is not None:
+                    obj["usage"] = usage
+                return f"data: {json.dumps(obj)}\n\n"
+
+            def _safe_split(text: str, markers: tuple[str, ...]) -> tuple[str, str]:
+                # Hold back the shortest suffix that could be a prefix of any marker
+                hold = 0
+                for m in markers:
+                    max_k = min(len(text), len(m) - 1)
+                    for k in range(max_k, 0, -1):
+                        if text.endswith(m[:k]) and k > hold:
+                            hold = k
+                            break
+                if hold:
+                    return text[:-hold], text[-hold:]
+                return text, ""
+
+            try:
+                while True:
+                    if await raw_request.is_disconnected():
+                        gen.cancelled = True
+                        break
+                    kind, payload = await gen.queue.get()
+                    if kind == "delta":
+                        if in_tool:
+                            continue
+                        buf += payload.replace("<|im_end|>", "").replace("<|endoftext|>", "")
+                        while buf:
+                            if in_think:
+                                if not saw_open_think and buf.lstrip().startswith("<think>"):
+                                    buf = buf.lstrip()[len("<think>"):]
+                                    saw_open_think = True
+                                if "</think>" in buf:
+                                    before, after = buf.split("</think>", 1)
+                                    if before:
+                                        yield _mk_chunk({"reasoning_content": before})
+                                    in_think = False
+                                    buf = after.lstrip("\r\n")
+                                    continue
+                                emit, buf = _safe_split(buf, ("</think>", "<|im_end|>", "<|endoftext|>"))
+                                if emit:
+                                    yield _mk_chunk({"reasoning_content": emit})
+                                break
+                            else:
+                                if "<tool_call>" in buf:
+                                    before, _ = buf.split("<tool_call>", 1)
+                                    if before:
+                                        yield _mk_chunk({"content": before})
+                                    in_tool = True
+                                    buf = ""
+                                    break
+                                if not saw_open_think and "<think>" in buf:
+                                    before, after = buf.split("<think>", 1)
+                                    if before:
+                                        yield _mk_chunk({"content": before})
+                                    in_think = True
+                                    saw_open_think = True
+                                    buf = after
+                                    continue
+                                markers = ("<tool_call>", "<|im_end|>", "<|endoftext|>") if req.tools else ("<tool_call>", "<think>", "<|im_end|>", "<|endoftext|>")
+                                emit, buf = _safe_split(buf, markers)
+                                if emit:
+                                    yield _mk_chunk({"content": emit})
+                                break
+                    elif kind == "done":
+                        fin_reason = payload["finish_reason"]
+                        # Flush any held-back non-tool buffer
+                        if buf and not in_tool:
+                            clean_tail = buf.replace("<|im_end|>", "").replace("<|endoftext|>", "")
+                            if clean_tail:
+                                yield _mk_chunk({"reasoning_content": clean_tail} if in_think else {"content": clean_tail})
+                            buf = ""
+                        raw_text = payload.get("raw_text", payload["text"])
+                        if in_tool or (req.tools and "<tool_call>" in raw_text):
+                            _, _, tool_calls = s.model.protocol.parse_assistant_output(
+                                raw_text,
+                                thinking_prefilled=thinking_prefilled,
+                                tools=req.tools,
+                            )
+                            if tool_calls:
+                                tc_deltas = [
+                                    {"index": idx, "id": tc["id"], "type": "function", "function": tc["function"]}
+                                    for idx, tc in enumerate(tool_calls)
+                                ]
+                                yield _mk_chunk({"tool_calls": tc_deltas})
+                                if fin_reason == "stop":
+                                    fin_reason = "tool_calls"
+                        yield _mk_chunk(
+                            {},
+                            fin_reason=fin_reason,
+                            usage={
+                                "prompt_tokens": len(prompt_ids),
+                                "completion_tokens": payload["completion_tokens"],
+                                "total_tokens": len(prompt_ids) + payload["completion_tokens"],
+                            },
+                        )
+                        yield "data: [DONE]\n\n"
+                        break
+                    elif kind == "error":
+                        yield f"data: {json.dumps({'error': str(payload)})}\n\n"
+                        break
+            finally:
+                gen.cancelled = True
+
+        return StreamingResponse(_sse(), media_type="text/event-stream")
+
+    @app.post("/v1/completions")
+    async def completions(req: CompletionRequest, raw_request: Request):
+        s = sched_box["sched"]
+        assert s is not None and s.model is not None
+        prompt_ids = s.model.protocol.encode(req.prompt)
+        req_id = f"cmpl-{uuid.uuid4().hex[:12]}"
+        created = int(time.time())
+        loop = asyncio.get_running_loop()
+        gen = s.submit(
+            req_id=req_id,
+            prompt_ids=prompt_ids,
+            max_tokens=int(req.max_tokens or 256),
+            temperature=float(req.temperature if req.temperature is not None else 0.7),
+            top_p=float(req.top_p if req.top_p is not None else 0.95),
+            top_k=int(req.top_k if req.top_k is not None else 20),
+            repetition_penalty=float(req.repetition_penalty if req.repetition_penalty is not None else 1.0),
+            stop_seqs=_norm_stop(req.stop),
+            seed=req.seed,
+            loop=loop,
+        )
+
+        if not req.stream:
+            while True:
+                kind, payload = await gen.queue.get()
+                if kind == "error":
+                    return JSONResponse({"error": {"message": str(payload), "type": "server_error"}}, status_code=400)
+                if kind == "done":
+                    return JSONResponse({
+                        "id": req_id, "object": "text_completion", "created": created,
+                        "model": req.model or MODEL_ID,
+                        "choices": [{"text": payload["text"], "index": 0, "finish_reason": payload["finish_reason"]}],
+                        "usage": {
+                            "prompt_tokens": len(prompt_ids),
+                            "completion_tokens": payload["completion_tokens"],
+                            "total_tokens": len(prompt_ids) + payload["completion_tokens"],
+                        },
+                    })
+
+        async def _sse():
+            try:
+                while True:
+                    if await raw_request.is_disconnected():
+                        gen.cancelled = True
+                        break
+                    kind, payload = await gen.queue.get()
+                    if kind == "delta":
+                        chunk = {
+                            "id": req_id, "object": "text_completion",
+                            "created": created, "model": req.model or MODEL_ID,
+                            "choices": [{"text": payload, "index": 0, "finish_reason": None}],
+                        }
+                        yield f"data: {json.dumps(chunk)}\n\n"
+                    elif kind == "done":
+                        fin = {
+                            "id": req_id, "object": "text_completion",
+                            "created": created, "model": req.model or MODEL_ID,
+                            "choices": [{"text": "", "index": 0, "finish_reason": payload["finish_reason"]}],
+                        }
+                        yield f"data: {json.dumps(fin)}\n\n"
+                        yield "data: [DONE]\n\n"
+                        break
+                    elif kind == "error":
+                        yield f"data: {json.dumps({'error': str(payload)})}\n\n"
+                        break
+            finally:
+                gen.cancelled = True
+
+        return StreamingResponse(_sse(), media_type="text/event-stream")
+
+    return app
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--port", type=int, default=8102)
+    ap.add_argument("--model-dir", default="/path/to/xdna-engine/models/Qwen4-35B-A3B-HTR-SO4")
+    ap.add_argument("--repo-root", default="/path/to/htr-xdna-server")
+    ap.add_argument("--max-seq", type=int, default=8192)
+    ap.add_argument("--max-batch", type=int, default=Q4_MAX_SLOTS)
+    ap.add_argument("--ple-cache-mb", type=int, default=2048)
+    ap.add_argument("--prefix-cache-mb", type=int, default=3072)
+    ap.add_argument("--moe-dec-mode", type=int, default=0)
+    ap.add_argument("--lm-mode", type=int, default=2)
+    ap.add_argument("--no-spec", action="store_true", help="Disable speculative decoding")
+    ap.add_argument("--no-mspec", action="store_true", help="Disable B=2..4 multi-slot speculative decoding")
+    ap.add_argument("--no-mtp", action="store_true", help="Disable Native MTP drafting (keep n-gram)")
+    ap.add_argument("--mtp-k", type=int, default=3, help="Native MTP speculative draft depth (1..7)")
+    ap.add_argument("--mtp-min-margin", type=float, default=1.2, help="MTP top1-top2 logit margin early-stop threshold")
+    ap.add_argument("--chunk-prefill-size", type=int, default=512, help="Max prefill tokens per chunk when active decode streams exist (0=disable)")
+    ap.add_argument("--default-thinking", action="store_true", help="Enable Qwen4 thinking (<think>) by default when not specified in request")
+    ap.add_argument("--reasoning-effort", default=None, choices=["xhigh", "high", "low", "off"], help="Default Qwen4 reasoning effort")
+    ap.add_argument("--vision-weights", default=None, help="Optional path to vision_bf16.safetensors (auto-detected in --model-dir)")
+    ap.add_argument("--vision-min-pixels", type=int, default=DEFAULT_MIN_PIXELS, help="Minimum image pixels for Qwen4 vision smart_resize")
+    ap.add_argument("--vision-max-pixels", type=int, default=DEFAULT_MAX_PIXELS, help="Maximum image pixels for Qwen4 vision smart_resize (default 1024x1024 = 1024 tokens)")
+    ap.add_argument("--preload-vision", action="store_true", help="Preload vision_bf16.safetensors at startup instead of lazy-loading on first image")
+    ap.add_argument("--no-vision", action="store_true", help="Disable vision encoder even if vision_bf16.safetensors is present")
+    args = ap.parse_args()
+    app = create_app(args)
+    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+
+
+if __name__ == "__main__":
+    main()
