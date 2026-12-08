@@ -1156,6 +1156,34 @@ def create_app(args: argparse.Namespace) -> FastAPI:
                     })
 
         async def _sse():
+            in_think = bool(thinking_prefilled)
+            in_tool = False
+            buf = ""
+            saw_open_think = bool(thinking_prefilled)
+
+            def _mk_chunk(delta_obj: dict[str, Any], fin_reason: str | None = None, usage: dict[str, Any] | None = None) -> str:
+                obj: dict[str, Any] = {
+                    "id": req_id, "object": "chat.completion.chunk",
+                    "created": created, "model": req.model or MODEL_ID,
+                    "choices": [{"index": 0, "delta": delta_obj, "finish_reason": fin_reason}],
+                }
+                if usage is not None:
+                    obj["usage"] = usage
+                return f"data: {json.dumps(obj)}\n\n"
+
+            def _safe_split(text: str, markers: tuple[str, ...]) -> tuple[str, str]:
+                # Hold back the shortest suffix that could be a prefix of any marker
+                hold = 0
+                for m in markers:
+                    max_k = min(len(text), len(m) - 1)
+                    for k in range(max_k, 0, -1):
+                        if text.endswith(m[:k]) and k > hold:
+                            hold = k
+                            break
+                if hold:
+                    return text[:-hold], text[-hold:]
+                return text, ""
+
             try:
                 while True:
                     if await raw_request.is_disconnected():
@@ -1163,45 +1191,78 @@ def create_app(args: argparse.Namespace) -> FastAPI:
                         break
                     kind, payload = await gen.queue.get()
                     if kind == "delta":
-                        # When tools or thinking are active, emit parsed reasoning/content/tool_calls cleanly at done
-                        if not (thinking_prefilled or req.tools):
-                            chunk = {
-                                "id": req_id, "object": "chat.completion.chunk",
-                                "created": created, "model": req.model or MODEL_ID,
-                                "choices": [{"index": 0, "delta": {"content": payload}, "finish_reason": None}],
-                            }
-                            yield f"data: {json.dumps(chunk)}\n\n"
+                        if in_tool:
+                            continue
+                        buf += payload.replace("<|im_end|>", "").replace("<|endoftext|>", "")
+                        while buf:
+                            if in_think:
+                                if not saw_open_think and buf.lstrip().startswith("<think>"):
+                                    buf = buf.lstrip()[len("<think>"):]
+                                    saw_open_think = True
+                                if "</think>" in buf:
+                                    before, after = buf.split("</think>", 1)
+                                    if before:
+                                        yield _mk_chunk({"reasoning_content": before})
+                                    in_think = False
+                                    buf = after.lstrip("\r\n")
+                                    continue
+                                emit, buf = _safe_split(buf, ("</think>", "<|im_end|>", "<|endoftext|>"))
+                                if emit:
+                                    yield _mk_chunk({"reasoning_content": emit})
+                                break
+                            else:
+                                if "<tool_call>" in buf:
+                                    before, _ = buf.split("<tool_call>", 1)
+                                    if before:
+                                        yield _mk_chunk({"content": before})
+                                    in_tool = True
+                                    buf = ""
+                                    break
+                                if not saw_open_think and "<think>" in buf:
+                                    before, after = buf.split("<think>", 1)
+                                    if before:
+                                        yield _mk_chunk({"content": before})
+                                    in_think = True
+                                    saw_open_think = True
+                                    buf = after
+                                    continue
+                                markers = ("<tool_call>", "<|im_end|>", "<|endoftext|>") if req.tools else ("<tool_call>", "<think>", "<|im_end|>", "<|endoftext|>")
+                                emit, buf = _safe_split(buf, markers)
+                                if emit:
+                                    yield _mk_chunk({"content": emit})
+                                break
                     elif kind == "done":
                         fin_reason = payload["finish_reason"]
-                        if thinking_prefilled or req.tools:
-                            content, reasoning, tool_calls = s.model.protocol.parse_assistant_output(
-                                payload.get("raw_text", payload["text"]),
+                        # Flush any held-back non-tool buffer
+                        if buf and not in_tool:
+                            clean_tail = buf.replace("<|im_end|>", "").replace("<|endoftext|>", "")
+                            if clean_tail:
+                                yield _mk_chunk({"reasoning_content": clean_tail} if in_think else {"content": clean_tail})
+                            buf = ""
+                        raw_text = payload.get("raw_text", payload["text"])
+                        if in_tool or (req.tools and "<tool_call>" in raw_text):
+                            _, _, tool_calls = s.model.protocol.parse_assistant_output(
+                                raw_text,
                                 thinking_prefilled=thinking_prefilled,
                                 tools=req.tools,
                             )
-                            if reasoning:
-                                yield f"data: {json.dumps({'id': req_id, 'object': 'chat.completion.chunk', 'created': created, 'model': req.model or MODEL_ID, 'choices': [{'index': 0, 'delta': {'reasoning_content': reasoning}, 'finish_reason': None}]})}\n\n"
-                            if content:
-                                yield f"data: {json.dumps({'id': req_id, 'object': 'chat.completion.chunk', 'created': created, 'model': req.model or MODEL_ID, 'choices': [{'index': 0, 'delta': {'content': content}, 'finish_reason': None}]})}\n\n"
                             if tool_calls:
                                 tc_deltas = [
                                     {"index": idx, "id": tc["id"], "type": "function", "function": tc["function"]}
                                     for idx, tc in enumerate(tool_calls)
                                 ]
-                                yield f"data: {json.dumps({'id': req_id, 'object': 'chat.completion.chunk', 'created': created, 'model': req.model or MODEL_ID, 'choices': [{'index': 0, 'delta': {'tool_calls': tc_deltas}, 'finish_reason': None}]})}\n\n"
+                                yield _mk_chunk({"tool_calls": tc_deltas})
                                 if fin_reason == "stop":
                                     fin_reason = "tool_calls"
-                        fin = {
-                            "id": req_id, "object": "chat.completion.chunk",
-                            "created": created, "model": req.model or MODEL_ID,
-                            "choices": [{"index": 0, "delta": {}, "finish_reason": fin_reason}],
-                            "usage": {
+                        yield _mk_chunk(
+                            {},
+                            fin_reason=fin_reason,
+                            usage={
                                 "prompt_tokens": len(prompt_ids),
                                 "completion_tokens": payload["completion_tokens"],
                                 "total_tokens": len(prompt_ids) + payload["completion_tokens"],
                             },
-                        }
-                        yield f"data: {json.dumps(fin)}\n\n"
+                        )
                         yield "data: [DONE]\n\n"
                         break
                     elif kind == "error":
