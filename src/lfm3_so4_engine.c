@@ -4149,7 +4149,7 @@ static void so4_run_gqa_ex(so4_engine_t* e, int l, const float* qkv, const float
         _mm512_storeu_ps(dst +  96, _mm512_mul_ps(a6, vis)); _mm512_storeu_ps(dst + 112, _mm512_mul_ps(a7, vis));
       }
     }
-  } else if (use_bf16 && M >= 16 && rep == 4) {
+  } else if (use_bf16 && M >= 1 && rep == 4) {
     __m512 vscale = _mm512_set1_ps(scale);
     int n_m4 = (M + 3) >> 2;
     #pragma omp parallel for collapse(2) schedule(dynamic, 2)
