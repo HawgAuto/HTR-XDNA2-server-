@@ -31,6 +31,7 @@ from pathlib import Path
 import sys
 import threading
 import time
+import traceback
 from typing import Any
 import uuid
 
@@ -281,7 +282,7 @@ class Qwen4Scheduler:
                 break
 
         if added > 0 or (hit_eos and req.dec_anchor < len(req.gen_ids)):
-            tail_text = self.model.protocol.decode(req.gen_ids[req.dec_anchor:])
+            tail_text = self.model.protocol.decode(req.gen_ids[req.dec_anchor:], skip_special=False)
             hold_utf8 = (
                 tail_text.endswith("\ufffd")
                 and (len(req.gen_ids) - req.dec_anchor) < 6
@@ -422,8 +423,9 @@ class Qwen4Scheduler:
                     self.model._put_prefix_snapshot(sn_slot, am, lg if req.need_logits else None)
                 return
             except Exception as exc:
+                traceback.print_exc()
                 self._prefilling.popleft()
-                self._finish_req(req, error=str(exc))
+                self._finish_req(req, error=f"{type(exc).__name__}: {str(exc)[:500]}")
 
     def _admit_pending(self) -> None:
         assert self.model is not None
@@ -463,7 +465,8 @@ class Qwen4Scheduler:
                     self._active.append(req)
                 self.model.flush_deferred_snapshot()
             except Exception as exc:
-                self._finish_req(req, error=str(exc))
+                traceback.print_exc()
+                self._finish_req(req, error=f"{type(exc).__name__}: {str(exc)[:500]}")
             return
 
         # Wave 9 + 42B + 45B: Multi-arrival burst with Burst Shared-Prefix LCP Auto-Split & multi-wave packing!
@@ -595,7 +598,8 @@ class Qwen4Scheduler:
                 else:
                     long_reqs.append((req, matched, splits))
             except Exception as exc:
-                self._finish_req(req, error=str(exc))
+                traceback.print_exc()
+                self._finish_req(req, error=f"{type(exc).__name__}: {str(exc)[:500]}")
 
             # Wave 73C: After running a long prefix split+snapshot, re-drain any concurrent peers that
             # arrived during the prefix forward so they hit the fresh snapshot and join the SAME prefill_batch wave!
@@ -653,8 +657,9 @@ class Qwen4Scheduler:
                     if sn_slot >= 0 and len(self.model._slot_tokens[sn_slot]) >= 32:
                         self.model._put_prefix_snapshot(sn_slot, sn_am, sn_lg)
             except Exception as exc:
+                traceback.print_exc()
                 for req, _, _ in wave:
-                    self._finish_req(req, error=str(exc))
+                    self._finish_req(req, error=f"{type(exc).__name__}: {str(exc)[:500]}")
 
         # Handle any overflow (>512 token) requests: first runs full Layer-Outer if idle, rest interleave!
         for req, matched, splits in long_reqs:
@@ -1197,6 +1202,23 @@ def create_app(args: argparse.Namespace) -> FastAPI:
                     return text[:-hold], text[-hold:]
                 return text, ""
 
+            strip_post_think_nl = False
+            declared_tool_names: set[str] = set()
+            if req.tools:
+                for _t in req.tools:
+                    _fn = _t.get("function", _t) if isinstance(_t, dict) else None
+                    if isinstance(_fn, dict) and _fn.get("name"):
+                        declared_tool_names.add(str(_fn["name"]))
+            bare_fn_markers = tuple(f"<function={n}>" for n in declared_tool_names)
+
+            def _find_tool_start(text: str) -> int:
+                idx = text.find("<tool_call>")
+                for m in bare_fn_markers:
+                    pos = text.find(m)
+                    if pos >= 0 and (idx < 0 or pos < idx):
+                        idx = pos
+                return idx
+
             try:
                 while True:
                     if await raw_request.is_disconnected():
@@ -1206,26 +1228,47 @@ def create_app(args: argparse.Namespace) -> FastAPI:
                     if kind == "delta":
                         if in_tool:
                             continue
-                        buf += payload.replace("<|im_end|>", "").replace("<|endoftext|>", "")
+                        buf = (buf + payload).replace("<|im_end|>", "").replace("<|endoftext|>", "").replace("<|im_start|>", "")
                         while buf:
                             if in_think:
                                 if not saw_open_think and buf.lstrip().startswith("<think>"):
                                     buf = buf.lstrip()[len("<think>"):]
                                     saw_open_think = True
-                                if "</think>" in buf:
-                                    before, after = buf.split("</think>", 1)
+                                end_t = buf.find("</think>")
+                                tc_pos = _find_tool_start(buf) if req.tools else buf.find("<tool_call>")
+                                if end_t >= 0 and (tc_pos < 0 or end_t < tc_pos):
+                                    before = buf[:end_t]
+                                    after = buf[end_t + len("</think>"):]
                                     if before:
                                         yield _mk_chunk({"reasoning_content": before})
                                     in_think = False
+                                    strip_post_think_nl = True
                                     buf = after.lstrip("\r\n")
+                                    if buf:
+                                        strip_post_think_nl = False
                                     continue
-                                emit, buf = _safe_split(buf, ("</think>", "<|im_end|>", "<|endoftext|>"))
+                                if tc_pos >= 0:
+                                    before = buf[:tc_pos]
+                                    if before:
+                                        yield _mk_chunk({"reasoning_content": before})
+                                    in_think = False
+                                    in_tool = True
+                                    buf = ""
+                                    break
+                                t_markers = ("</think>", "<tool_call>", "<|im_end|>", "<|endoftext|>", "<|im_start|>") + bare_fn_markers
+                                emit, buf = _safe_split(buf, t_markers)
                                 if emit:
                                     yield _mk_chunk({"reasoning_content": emit})
                                 break
                             else:
-                                if "<tool_call>" in buf:
-                                    before, _ = buf.split("<tool_call>", 1)
+                                if strip_post_think_nl:
+                                    buf = buf.lstrip("\r\n")
+                                    if not buf:
+                                        break
+                                    strip_post_think_nl = False
+                                tc_pos = _find_tool_start(buf) if req.tools else buf.find("<tool_call>")
+                                if tc_pos >= 0:
+                                    before = buf[:tc_pos]
                                     if before:
                                         yield _mk_chunk({"content": before})
                                     in_tool = True
@@ -1239,7 +1282,8 @@ def create_app(args: argparse.Namespace) -> FastAPI:
                                     saw_open_think = True
                                     buf = after
                                     continue
-                                markers = ("<tool_call>", "<|im_end|>", "<|endoftext|>") if req.tools else ("<tool_call>", "<think>", "<|im_end|>", "<|endoftext|>")
+                                base_m = ("<tool_call>", "<|im_end|>", "<|endoftext|>", "<|im_start|>")
+                                markers = (base_m + bare_fn_markers) if req.tools else (base_m + ("<think>",))
                                 emit, buf = _safe_split(buf, markers)
                                 if emit:
                                     yield _mk_chunk({"content": emit})
@@ -1248,12 +1292,12 @@ def create_app(args: argparse.Namespace) -> FastAPI:
                         fin_reason = payload["finish_reason"]
                         # Flush any held-back non-tool buffer
                         if buf and not in_tool:
-                            clean_tail = buf.replace("<|im_end|>", "").replace("<|endoftext|>", "")
+                            clean_tail = buf.replace("<|im_end|>", "").replace("<|endoftext|>", "").replace("<|im_start|>", "")
                             if clean_tail:
                                 yield _mk_chunk({"reasoning_content": clean_tail} if in_think else {"content": clean_tail})
                             buf = ""
                         raw_text = payload.get("raw_text", payload["text"])
-                        if in_tool or (req.tools and "<tool_call>" in raw_text):
+                        if in_tool or (req.tools and ("<tool_call>" in raw_text or "<function=" in raw_text)):
                             _, _, tool_calls = s.model.protocol.parse_assistant_output(
                                 raw_text,
                                 thinking_prefilled=thinking_prefilled,

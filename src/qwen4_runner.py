@@ -343,7 +343,7 @@ class Qwen4ChatProtocol:
         thinking_prefilled: bool = False,
         tools: list[dict[str, Any]] | None = None,
     ) -> tuple[str, str | None, list[dict[str, Any]] | None]:
-        """Parse Qwen4 </think> reasoning and XML/JSON <tool_call> blocks into OpenAI fields."""
+        """Parse Qwen4 </think> reasoning and XML/JSON <tool_call> (plus bare <function=...>) blocks into OpenAI fields."""
         text = raw_text.replace("<|im_end|>", "").replace("<|endoftext|>", "")
         reasoning: str | None = None
         body = text
@@ -357,71 +357,76 @@ class Qwen4ChatProtocol:
                 reasoning = r_clean
             body = after.lstrip("\r\n")
         elif thinking_prefilled:
-            # Truncated mid-thought before </think>
+            # Truncated mid-thought or model omitted </think> before emitting tool call
             r_clean = text.lstrip()
             if r_clean.startswith("<think>"):
                 r_clean = r_clean[len("<think>"):]
             reasoning = r_clean.strip() or None
             body = ""
 
-        # Build parameter type map from tool schemas (if supplied)
+        # Build declared tool name set & parameter type map from tool schemas (if supplied)
         param_types: dict[str, dict[str, str]] = {}
+        declared_tools: set[str] = set()
         if tools:
             for t in tools:
                 fn = t.get("function", t) if isinstance(t, dict) else None
                 if isinstance(fn, dict) and fn.get("name"):
+                    fname = str(fn["name"])
+                    declared_tools.add(fname)
                     props = (fn.get("parameters") or {}).get("properties") or {}
-                    param_types[str(fn["name"])] = {
+                    param_types[fname] = {
                         str(k): str(v.get("type", "")) for k, v in props.items() if isinstance(v, dict)
                     }
 
-        tool_calls: list[dict[str, Any]] = []
-        if "<tool_call>" in body:
-            def _coerce_val(fn_name: str, p_name: str, raw_v: str) -> Any:
-                v_s = raw_v
-                # Strip single leading/trailing newline added by Qwen4 XML format
-                if v_s.startswith("\n"):
-                    v_s = v_s[1:]
-                if v_s.endswith("\n"):
-                    v_s = v_s[:-1]
-                expected = param_types.get(fn_name, {}).get(p_name, "")
-                if expected == "string":
-                    return v_s
-                st = v_s.strip()
-                if expected in ("integer", "number", "boolean", "array", "object") or (
-                    st and (st[0] in "{[" or st in ("true", "false", "null"))
-                ):
+        def _coerce_val(fn_name: str, p_name: str, raw_v: str) -> Any:
+            v_s = raw_v
+            # Strip single leading/trailing newline added by Qwen4 XML format
+            if v_s.startswith("\n"):
+                v_s = v_s[1:]
+            if v_s.endswith("\n"):
+                v_s = v_s[:-1]
+            expected = param_types.get(fn_name, {}).get(p_name, "")
+            if expected == "string":
+                return v_s
+            st = v_s.strip()
+            if expected in ("integer", "number", "boolean", "array", "object") or (
+                st and (st[0] in "{[" or st in ("true", "false", "null"))
+            ):
+                try:
+                    return json.loads(st)
+                except Exception:
+                    pass
+            if not expected and st:
+                # Also parse clean integer/float literals if schema didn't force string
+                if re.fullmatch(r"-?(?:0|[1-9]\d*)(?:\.\d+)?", st):
                     try:
                         return json.loads(st)
                     except Exception:
                         pass
-                if not expected and st:
-                    # Also parse clean integer/float literals if schema didn't force string
-                    if re.fullmatch(r"-?(?:0|[1-9]\d*)(?:\.\d+)?", st):
-                        try:
-                            return json.loads(st)
-                        except Exception:
-                            pass
-                return v_s
+            return v_s
 
+        def _append_xml_fn(fn_name: str, fn_body: str, out_list: list[dict[str, Any]]) -> None:
+            args: dict[str, Any] = {}
+            for pm in re.finditer(r"<parameter=([^>\r\n]+)>([\s\S]*?)</parameter>", fn_body):
+                pn = pm.group(1).strip()
+                args[pn] = _coerce_val(fn_name, pn, pm.group(2))
+            out_list.append({
+                "id": f"call_{uuid.uuid4().hex[:24]}",
+                "type": "function",
+                "function": {
+                    "name": fn_name,
+                    "arguments": json.dumps(args, ensure_ascii=False),
+                },
+            })
+
+        tool_calls: list[dict[str, Any]] = []
+
+        def _extract_wrapped(src: str) -> str:
             def _extract_tc(match: re.Match[str]) -> str:
                 inner = match.group(1).strip()
                 m_fn = re.search(r"<function=([^>\r\n]+)>([\s\S]*?)</function>", inner)
                 if m_fn:
-                    fn_name = m_fn.group(1).strip()
-                    fn_body = m_fn.group(2)
-                    args: dict[str, Any] = {}
-                    for pm in re.finditer(r"<parameter=([^>\r\n]+)>([\s\S]*?)</parameter>", fn_body):
-                        pn = pm.group(1).strip()
-                        args[pn] = _coerce_val(fn_name, pn, pm.group(2))
-                    tool_calls.append({
-                        "id": f"call_{uuid.uuid4().hex[:24]}",
-                        "type": "function",
-                        "function": {
-                            "name": fn_name,
-                            "arguments": json.dumps(args, ensure_ascii=False),
-                        },
-                    })
+                    _append_xml_fn(m_fn.group(1).strip(), m_fn.group(2), tool_calls)
                     return ""
                 # JSON fallback inside <tool_call>{...}</tool_call>
                 try:
@@ -440,8 +445,36 @@ class Qwen4ChatProtocol:
                 except Exception:
                     pass
                 return match.group(0)
+            return re.sub(r"<tool_call>([\s\S]*?)</tool_call>", _extract_tc, src).strip()
 
-            body = re.sub(r"<tool_call>([\s\S]*?)</tool_call>", _extract_tc, body).strip()
+        def _extract_bare_functions(src: str, require_declared: bool) -> str:
+            def _extract_fn(match: re.Match[str]) -> str:
+                fn_name = match.group(1).strip()
+                if require_declared and fn_name not in declared_tools:
+                    return match.group(0)
+                _append_xml_fn(fn_name, match.group(2), tool_calls)
+                return ""
+            return re.sub(
+                r"<function=([^>\r\n]+)>([\s\S]*?)</function>(?:\s*</tool_call>)?",
+                _extract_fn,
+                src,
+            ).strip()
+
+        # 1. Standard <tool_call>...</tool_call> in body
+        if "<tool_call>" in body:
+            body = _extract_wrapped(body)
+
+        # 2. If model forgot </think> before <tool_call>...</tool_call>, extract from reasoning
+        if not tool_calls and reasoning and "<tool_call>" in reasoning:
+            reasoning = _extract_wrapped(reasoning) or None
+
+        # 3. Bare <function=...>...</function> fallback (without <tool_call> wrapper)
+        if not tool_calls and "<function=" in body:
+            body = _extract_bare_functions(body, require_declared=bool(declared_tools))
+
+        # 4. Bare <function=...>...</function> inside unclosed reasoning when model omitted both </think> and <tool_call>
+        if not tool_calls and declared_tools and reasoning and "<function=" in reasoning:
+            reasoning = _extract_bare_functions(reasoning, require_declared=True) or None
 
         return body, reasoning, (tool_calls if tool_calls else None)
 
@@ -1115,13 +1148,23 @@ class Qwen4NpuModel:
                 self._slot_last_lg[sid] = logits[i].copy() if logits is not None else None
         return out_ams, logits
 
-    def _put_prefix_snapshot(self, slot_id: int, last_am: int = -1, last_lg: np.ndarray | None = None) -> None:
+    def _put_prefix_snapshot(
+        self,
+        slot_id: int,
+        last_am: int = -1,
+        last_lg: np.ndarray | None = None,
+        protect_key: tuple[int, ...] | None = None,
+    ) -> None:
         if self.prefix_cache_max_bytes <= 0:
             return
         toks = self._slot_tokens[slot_id]
         if len(toks) < 24:
             return
         key = tuple(toks)
+        if protect_key is not None and key == protect_key:
+            if key in self._prefix_cache:
+                self._prefix_cache.move_to_end(key)
+            return
         existing = self._prefix_cache.get(key)
         if existing is not None:
             # Upgrade greedy-only snapshot with logits if needed, else just touch LRU
@@ -1137,11 +1180,21 @@ class Qwen4NpuModel:
         if not sn:
             return
         nb = int(self.lib.q4_snapshot_bytes(ctypes.c_void_p(sn)))
-        if nb > self.prefix_cache_max_bytes:
+        prot_bytes = self._prefix_cache[protect_key][1] if (protect_key is not None and protect_key in self._prefix_cache) else 0
+        if nb + prot_bytes > self.prefix_cache_max_bytes:
+            # Cannot fit without evicting the snapshot we are about to restore -> skip caching outgoing slot
             self.lib.q4_snapshot_free_pooled(self.eng, ctypes.c_void_p(sn))
             return
         while self._prefix_cache and (self._prefix_cache_bytes + nb > self.prefix_cache_max_bytes):
-            _, old = self._prefix_cache.popitem(last=False)
+            evict_k = None
+            for k in self._prefix_cache.keys():
+                if k != protect_key:
+                    evict_k = k
+                    break
+            if evict_k is None:
+                self.lib.q4_snapshot_free_pooled(self.eng, ctypes.c_void_p(sn))
+                return
+            old = self._prefix_cache.pop(evict_k)
             self._prefix_cache_bytes -= old[1]
             self.lib.q4_snapshot_free_pooled(self.eng, ctypes.c_void_p(old[0]))
             self.prefix_evictions += 1
@@ -1251,9 +1304,17 @@ class Qwen4NpuModel:
             return slot, best_hot_len, -1, None
         if best_cache_key is not None:
             slot = min(free_slots, key=lambda s: len(self._slot_tokens[s]))
+            if best_cache_key in self._prefix_cache:
+                self._prefix_cache.move_to_end(best_cache_key)
             if len(self._slot_tokens[slot]) >= 64:
-                self._put_prefix_snapshot(slot, self._slot_last_am[slot], self._slot_last_lg[slot])
-            entry = self._prefix_cache[best_cache_key]
+                self._put_prefix_snapshot(
+                    slot, self._slot_last_am[slot], self._slot_last_lg[slot], protect_key=best_cache_key
+                )
+            entry = self._prefix_cache.get(best_cache_key)
+            if entry is None:
+                self.reset(slot)
+                self.prefix_misses += 1
+                return slot, 0, -1, None
             self._prefix_cache.move_to_end(best_cache_key)
             rc = self.lib.q4_slot_restore_snapshot(self.eng, slot, ctypes.c_void_p(entry[0]))
             if rc != 0:
@@ -1343,29 +1404,37 @@ class Qwen4NpuModel:
         elif best_cache_key is not None:
             # Prefer an empty/shortest free slot to preserve other hot conversations
             slot = min(free_slots, key=lambda s: len(self._slot_tokens[s]))
-            # Snapshot evicted hot conversation if valuable
+            if best_cache_key in self._prefix_cache:
+                self._prefix_cache.move_to_end(best_cache_key)
+            # Snapshot evicted hot conversation if valuable (never evicting best_cache_key!)
             if len(self._slot_tokens[slot]) >= 64:
-                self._put_prefix_snapshot(slot, self._slot_last_am[slot], self._slot_last_lg[slot])
-            entry = self._prefix_cache[best_cache_key]
-            self._prefix_cache.move_to_end(best_cache_key)
-            rc = self.lib.q4_slot_restore_snapshot(self.eng, slot, ctypes.c_void_p(entry[0]))
-            if rc != 0:
-                raise RuntimeError(f"q4_slot_restore_snapshot failed rc={rc}")
-            self._slot_tokens[slot] = list(best_cache_key)
-            matched = best_cache_len
-            self.prefix_hits += 1
-            self.prefix_saved_tokens += matched
-            if matched == n:
-                am_c = ctypes.c_int32(0)
-                lg = np.empty(Q4_VOCAB, dtype=np.float32) if return_logits else None
-                rc2 = self.lib.q4_snapshot_get_last(
-                    ctypes.c_void_p(entry[0]), ctypes.byref(am_c), lg.ctypes.data if lg is not None else 0
+                self._put_prefix_snapshot(
+                    slot, self._slot_last_am[slot], self._slot_last_lg[slot], protect_key=best_cache_key
                 )
-                if rc2 != 0:
-                    raise RuntimeError(f"q4_snapshot_get_last failed rc={rc2}")
-                self._slot_last_am[slot] = int(am_c.value)
-                self._slot_last_lg[slot] = lg.copy() if lg is not None else None
-                return slot, int(am_c.value), lg, matched
+            entry = self._prefix_cache.get(best_cache_key)
+            if entry is None:
+                self.reset(slot)
+                matched = 0
+            else:
+                self._prefix_cache.move_to_end(best_cache_key)
+                rc = self.lib.q4_slot_restore_snapshot(self.eng, slot, ctypes.c_void_p(entry[0]))
+                if rc != 0:
+                    raise RuntimeError(f"q4_slot_restore_snapshot failed rc={rc}")
+                self._slot_tokens[slot] = list(best_cache_key)
+                matched = best_cache_len
+                self.prefix_hits += 1
+                self.prefix_saved_tokens += matched
+                if matched == n:
+                    am_c = ctypes.c_int32(0)
+                    lg = np.empty(Q4_VOCAB, dtype=np.float32) if return_logits else None
+                    rc2 = self.lib.q4_snapshot_get_last(
+                        ctypes.c_void_p(entry[0]), ctypes.byref(am_c), lg.ctypes.data if lg is not None else 0
+                    )
+                    if rc2 != 0:
+                        raise RuntimeError(f"q4_snapshot_get_last failed rc={rc2}")
+                    self._slot_last_am[slot] = int(am_c.value)
+                    self._slot_last_lg[slot] = lg.copy() if lg is not None else None
+                    return slot, int(am_c.value), lg, matched
         # Case 3: Cold miss
         else:
             slot = min(free_slots, key=lambda s: len(self._slot_tokens[s]))
