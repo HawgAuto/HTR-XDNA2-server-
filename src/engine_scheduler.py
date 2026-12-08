@@ -833,6 +833,7 @@ class EngineScheduler:
         kv_dtype: str = "int8",
         auto_swap: bool = True,
         enable_spec: bool = True,
+        enable_dspark: bool = True,
         dspark_dir: str | None = None,
         max_resident: int = 1,
         warm_mm: bool = True,
@@ -856,6 +857,7 @@ class EngineScheduler:
             raise ValueError(f"kv_dtype must be 'int8' or 'bf16', got {kv_dtype!r}")
         self.auto_swap = auto_swap
         self.enable_spec = enable_spec
+        self.enable_dspark = bool(enable_dspark)
         self.dspark_dir = os.path.abspath(dspark_dir) if dspark_dir else None
         self.max_resident = max(1, int(max_resident))
         self.warm_mm = bool(warm_mm)
@@ -1123,16 +1125,22 @@ class EngineScheduler:
         self.tokenizer = tok
         self.protocol = proto
         self.d1 = d1
-        if (
-            self.enable_spec
-            and self.dspark_dir
-            and os.path.exists(os.path.join(self.dspark_dir, "manifest_dspark_so4.json"))
-            and bundle.npu.H == 2048
-            and bundle.npu.n_layers == 24
-        ):
-            self._dspark = DsparkDraftEngine(
-                self.dspark_dir, bundle.npu.lib, bundle.npu.eng, bundle.npu.embed, self.max_seq
-            )
+        if self.enable_spec and self.enable_dspark and bundle.npu.H == 2048 and bundle.npu.n_layers == 24:
+            cand_dirs: list[str] = []
+            if self.dspark_dir:
+                cand_dirs.append(self.dspark_dir)
+            mdir = getattr(bundle.npu, "model_dir", None)
+            if mdir:
+                cand_dirs.append(os.path.join(os.path.abspath(mdir), "dspark"))
+                cand_dirs.append(os.path.join(os.path.dirname(os.path.abspath(mdir)), "LFM3-1.7B-DSpark-so4-v2"))
+            cand_dirs.append(os.path.join(self.models_dir, "LFM3-1.7B-HTR-SO4", "dspark"))
+            cand_dirs.append(os.path.join(self.models_dir, "LFM3-1.7B-DSpark-so4-v2"))
+            for cdir in cand_dirs:
+                if os.path.exists(os.path.join(cdir, "manifest_dspark_so4.json")):
+                    self._dspark = DsparkDraftEngine(
+                        cdir, bundle.npu.lib, bundle.npu.eng, bundle.npu.embed, self.max_seq
+                    )
+                    break
         if d1 is not None:
             d1.npu = bundle.npu
         self._free_slot_ids = deque(range(self.max_batch))

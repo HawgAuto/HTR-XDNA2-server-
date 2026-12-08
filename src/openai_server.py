@@ -1005,8 +1005,10 @@ def main() -> None:
             # Auto-detect calibrated LFM3-1.7B-DSpark-so4-v2 sibling checkpoint
             cands = []
             if args.model_dir:
+                cands.append(os.path.join(os.path.abspath(args.model_dir), "dspark"))
                 cands.append(os.path.join(os.path.dirname(os.path.abspath(args.model_dir)), "LFM3-1.7B-DSpark-so4-v2"))
             if args.models_dir:
+                cands.append(os.path.join(os.path.abspath(args.models_dir), "LFM3-1.7B-HTR-SO4", "dspark"))
                 cands.append(os.path.join(os.path.abspath(args.models_dir), "LFM3-1.7B-DSpark-so4-v2"))
             cands.append("/path/to/xdna-engine/models/LFM3-1.7B-DSpark-so4-v2")
             for c in cands:
@@ -1025,6 +1027,7 @@ def main() -> None:
         kv_dtype=args.kv_dtype,
         auto_swap=not args.no_auto_swap,
         enable_spec=not args.no_spec,
+        enable_dspark=not args.no_dspark,
         dspark_dir=dspark_dir,
         max_resident=args.max_resident,
         warm_mm=not args.no_warm_mm,
