@@ -202,7 +202,7 @@ Run:
 ```
 scripts\build_qwen4.ps1        # clang-cl, RC=0, libqwen4_so4.dll 1.5 MiB
 python -u src\qwen4_server.py --host 127.0.0.1 --port 8102 ^
-  --model-dir C:\Users\ai\models\hf\hstolte\Qwen4-35B-A3B-HTR-SO4 ^
+  --model-dir C:\path\to\Qwen4-35B-A3B-HTR-SO4 ^
   --max-seq 8192 --max-batch 1 --ple-cache-mb 1024 --prefix-cache-mb 1024 ^
   --lm-mode 2 --no-vision
 ```

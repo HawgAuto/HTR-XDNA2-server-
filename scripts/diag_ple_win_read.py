@@ -1,7 +1,10 @@
 import ctypes, os, sys
 from ctypes import wintypes
 
-MD = r"C:\Users\ai\models\hf\hstolte\Qwen4-35B-A3B-HTR-SO4"
+if len(sys.argv) < 2:
+    print(f"Usage: {sys.argv[0]} <model_dir>", file=sys.stderr)
+    sys.exit(2)
+MD = sys.argv[1]
 k32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
 GENERIC_READ = 0x80000000

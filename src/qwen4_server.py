@@ -146,12 +146,20 @@ class Qwen4Scheduler:
         self.completed_requests = 0
         self.chunked_prefill_chunks = 0
         self.batch_steps: dict[int, int] = {b: 0 for b in range(1, Q4_MAX_SLOTS + 1)}
+        prev_stack = None
         try:
-            threading.stack_size(64 * 1024 * 1024)
+            prev_stack = threading.stack_size(64 * 1024 * 1024)
         except (ValueError, RuntimeError):
             pass
-        self._thread = threading.Thread(target=self._worker_loop, name="qwen4-engine", daemon=True)
-        self._thread.start()
+        try:
+            self._thread = threading.Thread(target=self._worker_loop, name="qwen4-engine", daemon=True)
+            self._thread.start()
+        finally:
+            if prev_stack is not None:
+                try:
+                    threading.stack_size(prev_stack)
+                except (ValueError, RuntimeError):
+                    pass
 
     def wait_ready(self) -> Qwen4NpuModel:
         self._ready.wait()

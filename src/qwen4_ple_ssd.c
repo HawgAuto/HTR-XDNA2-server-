@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0
 // Qwen4-35B-A3B SSD-Backed PLE Gather + Bounded O(1) Hot-Row LRU Cache for HTR-XDNA NPU Engine.
 // Adapted directly from HawgAuto/HTR-vllm htr_runtime/native-source/ple-gather/ple_gather_v25.c
 // with Strix Halo APU defaults (NOWAIT_MAX=256, SPIN_ITERS=0, MAX_THREADS=16, default 2 GiB hot LRU).
@@ -973,7 +973,7 @@ int qwen4_ple_gather_ids(
   int64_t *miss_ids = ush + u_total;
   ple_file_t *ufd = (ple_file_t *)(miss_ids + u_total);
   ple_file_t *rfds = ufd + u_total;
-  char *ubuf = (char *)(rfds + u_total);
+  char *ubuf = mem + meta_bytes;
 
   int64_t u_miss = 0, nr = 0;
   int err = 0;
