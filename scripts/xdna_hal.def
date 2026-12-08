@@ -19,6 +19,7 @@ so4_engine_set_dec_policy
 so4_engine_set_globals
 so4_engine_set_hybrid_dec
 so4_engine_set_i8_128
+so4_engine_set_k5
 so4_engine_set_kv_int8
 so4_engine_set_layer
 so4_engine_set_layer_i8

@@ -246,8 +246,20 @@ class ModelWeightAssets:
         self.mlp_act = str(self.manifest.get("mlp_act", self.cfg.get("hidden_act", "silu")))
         self.rope_style = str(self.manifest.get("rope_style", "proportional"))
         rr = self.manifest.get("rope_rot") or {}
-        self.rope_rot_sliding = int(rr.get("sliding_attention", self.head_dim))
-        self.rope_rot_full = int(rr.get("full_attention", self.head_dim))
+        def _default_rope_rot(lt: str) -> int:
+            if self.rope_style != "slice":
+                return self.head_dim
+            rp = self.cfg.get("rope_parameters", {})
+            if isinstance(rp, dict) and lt in rp and isinstance(rp[lt], dict):
+                r = rp[lt]
+            elif isinstance(rp, dict) and "rope_theta" in rp:
+                r = rp
+            else:
+                r = {}
+            rd = int(float(r.get("partial_rotary_factor", 1.0)) * self.head_dim)
+            return rd - (rd % 2)
+        self.rope_rot_sliding = int(rr.get("sliding_attention", _default_rope_rot("sliding_attention")))
+        self.rope_rot_full = int(rr.get("full_attention", _default_rope_rot("full_attention")))
 
         self.lut = np.ascontiguousarray(np.fromfile(os.path.join(model_dir, "lut_vldb4x32.bin"), dtype=np.uint8))
         assert self.lut.nbytes == 16384
