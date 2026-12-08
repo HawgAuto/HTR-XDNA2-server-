@@ -18,19 +18,20 @@ class NgramDraftProposer:
     def __init__(self, max_draft: int = 7):
         self.max_draft = max_draft
         self.hist = []
+        self.idx4 = {}
         self.idx3 = {}
         self.idx2 = {}
         self.idx1 = {}
 
     def seed(self, prompt_ids):
         self.hist = list(prompt_ids)
-        self.idx3.clear(); self.idx2.clear(); self.idx1.clear()
+        self.idx4.clear(); self.idx3.clear(); self.idx2.clear(); self.idx1.clear()
         self._index_range(0, len(self.hist))
 
     def append_accepted(self, toks):
         s = len(self.hist)
         self.hist.extend(toks)
-        self._index_range(max(0, s - 3), len(self.hist))
+        self._index_range(max(0, s - 4), len(self.hist))
 
     def _index_range(self, start, end):
         h = self.hist
@@ -40,6 +41,8 @@ class NgramDraftProposer:
                 self.idx2[(h[i], h[i + 1])] = i + 2
             if i + 3 < end:
                 self.idx3[(h[i], h[i + 1], h[i + 2])] = i + 3
+            if i + 4 < end:
+                self.idx4[(h[i], h[i + 1], h[i + 2], h[i + 3])] = i + 4
 
     def harvest_lookahead(self, input_toks, pred_toks):
         # Opportunistically harvest 1-step & 2-step transitions from rejected verify positions!
@@ -49,25 +52,35 @@ class NgramDraftProposer:
                 self.hist.append(a); self.hist.append(b)
                 self.idx1[a] = len(self.hist) - 1
 
-    def propose(self, last_tok):
+    def propose_with_order(self, last_tok):
         h = self.hist
         n = len(h)
         pos = -1
-        if n >= 3:
+        order = 0
+        if n >= 4:
+            k4 = (h[-4], h[-3], h[-2], last_tok)
+            if k4 in self.idx4:
+                pos = self.idx4[k4]; order = 4
+        if pos < 0 and n >= 3:
             k3 = (h[-3], h[-2], last_tok)
-            if k3 in self.idx3: pos = self.idx3[k3]
+            if k3 in self.idx3:
+                pos = self.idx3[k3]; order = 3
         if pos < 0 and n >= 2:
             k2 = (h[-2], last_tok)
-            if k2 in self.idx2: pos = self.idx2[k2]
+            if k2 in self.idx2:
+                pos = self.idx2[k2]; order = 2
         if pos < 0 and last_tok in self.idx1:
-            pos = self.idx1[last_tok]
+            pos = self.idx1[last_tok]; order = 1
         if pos < 0:
-            return []
+            return [], 0
         out = []
         while len(out) < self.max_draft and pos < len(h):
             out.append(h[pos])
             pos += 1
-        return out
+        return out, order
+
+    def propose(self, last_tok):
+        return self.propose_with_order(last_tok)[0]
 
 
 class SharedXdnaRuntime:

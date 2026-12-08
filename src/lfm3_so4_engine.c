@@ -211,12 +211,73 @@ typedef struct {
   double t_conv;
   double t_gqa;
   double t_z5_gemm;
+
+  // DSpark draft-model support: aux hidden-state capture & host-slab VNNI override
+  int aux_enabled;
+  int aux_layers[4];
+  int aux_cap_tokens;
+  int aux_n_tokens;
+  uint16_t* aux_bf16;            // [aux_cap_tokens, 4 * H] BF16
+  const uint8_t* vnni_slab_override;
+  const int* vnni_k5_map_override;
+  const int* vnni_k3_to_k5_override;
 } so4_engine_t;
 
 static inline double so4_now_s(void) {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+void so4_engine_enable_aux_capture(void* handle, int l0, int l1, int l2, int l3) {
+  so4_engine_t* e = (so4_engine_t*)handle;
+  if (!e) return;
+  e->aux_layers[0] = l0; e->aux_layers[1] = l1;
+  e->aux_layers[2] = l2; e->aux_layers[3] = l3;
+  e->aux_enabled = (l0 >= 0) ? 1 : 0;
+}
+
+static inline void so4_aux_ensure_cap(so4_engine_t* e, int n_tokens) {
+  if (!e->aux_enabled || n_tokens <= 0) return;
+  if (n_tokens > e->aux_cap_tokens) {
+    int cap = e->aux_cap_tokens ? e->aux_cap_tokens : 2048;
+    while (cap < n_tokens) cap *= 2;
+    free(e->aux_bf16);
+    size_t bytes = (((size_t)cap * 4 * (size_t)e->H * sizeof(uint16_t) + 63u) & ~63u);
+    e->aux_bf16 = (uint16_t*)aligned_alloc(64, bytes);
+    e->aux_cap_tokens = cap;
+  }
+  e->aux_n_tokens = n_tokens;
+}
+
+static inline void so4_aux_capture_slice(so4_engine_t* e, int l, int tok_off, int n_tok, const float* h_src) {
+  if (!e->aux_enabled || !e->aux_bf16 || n_tok <= 0) return;
+  int slot = -1;
+  if (l == e->aux_layers[0]) slot = 0;
+  else if (l == e->aux_layers[1]) slot = 1;
+  else if (l == e->aux_layers[2]) slot = 2;
+  else if (l == e->aux_layers[3]) slot = 3;
+  if (slot < 0) return;
+  int H = e->H;
+  const __m512i v_round = _mm512_set1_epi32(0x7FFF);
+  const __m512i v_one = _mm512_set1_epi32(1);
+  #pragma omp parallel for schedule(static) if(n_tok >= 64)
+  for (int m = 0; m < n_tok; ++m) {
+    const float* s = h_src + (size_t)m * H;
+    uint16_t* dst = e->aux_bf16 + ((size_t)(tok_off + m) * 4 + (size_t)slot) * H;
+    int i = 0;
+    for (; i + 16 <= H; i += 16) {
+      __m512i u = _mm512_castps_si512(_mm512_loadu_ps(s + i));
+      __m512i lsb = _mm512_and_si512(_mm512_srli_epi32(u, 16), v_one);
+      __m512i r = _mm512_srli_epi32(_mm512_add_epi32(u, _mm512_add_epi32(v_round, lsb)), 16);
+      _mm256_storeu_si256((__m256i*)(dst + i), _mm512_cvtepi32_epi16(r));
+    }
+    for (; i < H; ++i) {
+      uint32_t u; memcpy(&u, s + i, 4);
+      u += 0x7FFFu + ((u >> 16) & 1u);
+      dst[i] = (uint16_t)(u >> 16);
+    }
+  }
 }
 
 static inline uint32_t* so4_kv_k_blk(const so4_engine_t* e, int l, int kv_h, int blk) {
@@ -1185,7 +1246,7 @@ static void so4_precompute_w_sum_range(so4_engine_t* e, so4_lin_t* lin, int np_s
   if (np_start < 0) np_start = 0;
   if (np_start >= n_passes) return;
   if (!lin->w_sum) lin->w_sum = (int32_t*)calloc((size_t)N, sizeof(int32_t));
-  const uint8_t* slab = (const uint8_t*)so4_map_ptr(e->w_slab) + lin->w_off;
+  const uint8_t* slab = (e->vnni_slab_override ? e->vnni_slab_override : (const uint8_t*)so4_map_ptr(e->w_slab)) + lin->w_off;
   const uint32_t* cb = e->cb_u32;
   const uint32_t* cb_lo = e->cb_k5_u32_lo;
   const uint32_t* cb_hi = e->cb_k5_u32_hi;
@@ -1517,6 +1578,7 @@ void so4_engine_destroy(void* handle) {
       free(e->slots);
     }
   }
+  free(e->aux_bf16);
   free(e->h_cur); free(e->h_norm); free(e->h_norm_b); free(e->buf_op_in); free(e->buf_H);
   free(e->buf_I); free(e->buf_2I); free(e->q_rot); free(e->gate_buf); free(e->gate_buf_b);
   free(e);
@@ -1628,12 +1690,12 @@ static void so4_dec_cpu_vnni_range(so4_engine_t* e, const so4_lin_t* lin,
   const __m512i rot1  = _mm512_load_si512((const void*)rot1_arr);
   const __m512i vzero = _mm512_setzero_si512();
   const __m512i v7_64 = _mm512_set1_epi8(7);
-  const uint8_t* slab = (const uint8_t*)so4_map_ptr(e->w_slab) + lin->w_off;
+  const uint8_t* slab = (e->vnni_slab_override ? e->vnni_slab_override : (const uint8_t*)so4_map_ptr(e->w_slab)) + lin->w_off;
   const uint32_t* cb  = e->cb_u32;
   const uint32_t* cb_lo = e->cb_k5_u32_lo;
   const uint32_t* cb_hi = e->cb_k5_u32_hi;
   const int is_k5 = e->is_k5;
-  const int* k5_to_k3 = (K == e->H) ? e->k5_to_k3_H : e->k5_to_k3_I;
+  const int* k5_to_k3 = e->vnni_k5_map_override ? e->vnni_k5_map_override : ((K == e->H) ? e->k5_to_k3_H : e->k5_to_k3_I);
   const __mmask64 klo16 = (__mmask64)0x3333333333333333ULL;
   const __m512i i0e = _mm512_load_si512((const void*)SO4_K5_IDX_0E);
   const __m512i i0o = _mm512_load_si512((const void*)SO4_K5_IDX_0O);
@@ -2578,12 +2640,12 @@ static void so4_deq_full_vnni_omp(so4_engine_t* e, const so4_lin_t* lin, int8_t*
     32,40,48,56, 33,41,49,57, 34,42,50,58, 35,43,51,59,
     36,44,52,60, 37,45,53,61, 38,46,54,62, 39,47,55,63
   };
-  const uint8_t* so4_src = (const uint8_t*)so4_map_ptr(e->w_slab) + lin->w_off;
+  const uint8_t* so4_src = (e->vnni_slab_override ? e->vnni_slab_override : (const uint8_t*)so4_map_ptr(e->w_slab)) + lin->w_off;
   const uint32_t* cb_u32 = e->cb_u32;
   const uint32_t* cb_lo = e->cb_k5_u32_lo;
   const uint32_t* cb_hi = e->cb_k5_u32_hi;
   const int is_k5 = e->is_k5;
-  const int* k3_to_k5 = (lin->K == e->H) ? e->k3_to_k5_H : e->k3_to_k5_I;
+  const int* k3_to_k5 = e->vnni_k3_to_k5_override ? e->vnni_k3_to_k5_override : ((lin->K == e->H) ? e->k3_to_k5_H : e->k3_to_k5_I);
   int n_passes_512 = lin->N / 512;
   int k_tiles = lin->K / 64;
   size_t col_tiles = (size_t)n_passes_512 * (size_t)k_tiles;
@@ -5143,6 +5205,7 @@ static void so4_engine_step_m8_impl(so4_engine_t* e, const float* emb_in, int M,
                                     float* logits_out, int* argmax_out, float* hidden_out) {
   if (M <= 0) return;
   int H = e->H, I = e->I;
+  so4_aux_ensure_cap(e, M);
   memcpy(e->h_cur, emb_in, (size_t)M * H * sizeof(float));
   int start_pos = e->pos;
 
@@ -5195,6 +5258,7 @@ static void so4_engine_step_m8_impl(so4_engine_t* e, const float* emb_in, int M,
       for (int i = 0; i < H; i += 16)
         _mm512_storeu_ps(hm + i, _mm512_add_ps(_mm512_loadu_ps(hm + i), _mm512_loadu_ps(ym + i)));
     }
+    so4_aux_capture_slice(e, l, 0, M, e->h_cur);
     e->t_norm_act += so4_now_s() - tn0;
   }
 
@@ -5256,7 +5320,7 @@ static inline uint64_t so4_pf_chain_step(
 //  - Moves ALL 24 op_out (2048x2048 conv_out + o_proj) OFF NPU onto 9.26 TOP/s Zen 5 6x4 VNNI with FUSED post_op_norm + resid + PrepX(w13)!
 //  - Eliminates 48 NPU dispatches (-18.2 ms NPU!) AND hides 100% of heavy GQA(last_c) + op_out(1) BEHIND w13(0) on NPU!
 //  - Only 3 NPU weight matrices per layer (op_in -> w13 -> w2) ping-ponging across w_i8_buf[w_in] and w_i8_buf[w_in^1]!
-static void so4_pf_run_async_pipe_v5(so4_engine_t* e, int Ms, int n_chunks, int super_pos) {
+static void so4_pf_run_async_pipe_v5(so4_engine_t* e, int Ms, int n_chunks, int super_pos, int aux_tok_off) {
   int H = e->H;
   float sx_a[4][512], sx_b[4][512], sx_w2[4][512], sx_op[4][512];
   int Mc_arr[4];
@@ -5304,6 +5368,7 @@ static void so4_pf_run_async_pipe_v5(so4_engine_t* e, int Ms, int n_chunks, int 
           const so4_layer_t* Lp = &e->layers[l - 1];
           so4_pf_unpack_y_buf(e, &Lp->w2, sx_w2[last_c], Mc_arr[last_c], 1, 1, e->y_pf_slot[fs],
                               bH_arr[last_c], e->use_sandwich ? Lp->post_ffn_norm : NULL, h_arr[last_c]);
+          so4_aux_capture_slice(e, l - 1, aux_tok_off + last_c * 512, Mc_arr[last_c], h_arr[last_c]);
         }
         // Hide L->op_out SO4->W_vnni64 dequant (0.075ms) inside idle op_in(0) window instead of op_in(1)!
         double td0 = so4_now_s();
@@ -5372,6 +5437,7 @@ static void so4_pf_run_async_pipe_v5(so4_engine_t* e, int Ms, int n_chunks, int 
         } else {
           so4_pf_unpack_y_buf(e, &L->w2, sx_w2[cb - 1], Mc_arr[cb - 1], 1, 1, e->y_pf_slot[fs],
                               bH_arr[cb - 1], post_ffn, h_arr[cb - 1]);
+          so4_aux_capture_slice(e, l, aux_tok_off + (cb - 1) * 512, Mc_arr[cb - 1], h_arr[cb - 1]);
           so4_pf_z5_opout_and_prep_w13(e, L, fused_op ? NULL : bH_arr[cb + 1], h_arr[cb + 1], Mc_arr[cb + 1], fs, sp_w13, 0,
                                        fused_op ? xu_op[cb + 1] : NULL, fused_op ? sx_op[cb + 1] : NULL, sx_b[cb + 1]);
         }
@@ -5400,6 +5466,7 @@ static void so4_pf_run_async_pipe_v5(so4_engine_t* e, int Ms, int n_chunks, int 
         int fs = in_s ^ 1;
         so4_pf_unpack_y_buf(e, &L->w2, sx_w2[cb], Mc_arr[cb], 1, 1, e->y_pf_slot[fs],
                             bH_arr[cb], post_ffn, h_arr[cb]);
+        so4_aux_capture_slice(e, l, aux_tok_off + cb * 512, Mc_arr[cb], h_arr[cb]);
         if (!is_last_pair) {
           so4_pf_z5_opout_and_prep_w13(e, L, fused_op ? NULL : bH_arr[cb + 2], h_arr[cb + 2], Mc_arr[cb + 2], fs, sp_w13, 0,
                                        fused_op ? xu_op[cb + 2] : NULL, fused_op ? sx_op[cb + 2] : NULL, sx_b[cb + 2]);
@@ -5415,6 +5482,7 @@ static void so4_pf_run_async_pipe_v5(so4_engine_t* e, int Ms, int n_chunks, int 
           so4_pf_wait_npu(e, sem);
           so4_pf_unpack_y_buf(e, &L->w2, sx_w2[cb + 1], Mc_arr[cb + 1], 1, 1, e->y_pf_slot[in_s],
                               bH_arr[cb + 1], post_ffn, h_arr[cb + 1]);
+          so4_aux_capture_slice(e, l, aux_tok_off + (cb + 1) * 512, Mc_arr[cb + 1], h_arr[cb + 1]);
         }
       }
     }
@@ -5423,9 +5491,9 @@ static void so4_pf_run_async_pipe_v5(so4_engine_t* e, int Ms, int n_chunks, int 
 
 // Zero-Bubble Ping-Pong Async Heterogeneous NPU+Zen5 Split-N + Chained Prefill Pipeline (n_chunks == 2 or 4 -> M=1024, 2048!)
 // Runs 100% of PrepX + UnpY + Conv/GQA + MegaFused w13->x2 + 9.34 TOP/s Zen 5 6x4 VNNI Split-N CONCURRENTLY with 32-core XDNA2 NPU!
-static void so4_pf_run_async_pipe(so4_engine_t* e, int Ms, int n_chunks, int super_pos) {
+static void so4_pf_run_async_pipe(so4_engine_t* e, int Ms, int n_chunks, int super_pos, int aux_tok_off) {
   if (e->pf_opout_cpu && e->has_i8_128 && e->use_i8_128 && e->layers[0].op_out.w_sum != NULL) {
-    so4_pf_run_async_pipe_v5(e, Ms, n_chunks, super_pos);
+    so4_pf_run_async_pipe_v5(e, Ms, n_chunks, super_pos, aux_tok_off);
     return;
   }
   int H = e->H;
@@ -5465,6 +5533,7 @@ static void so4_pf_run_async_pipe(so4_engine_t* e, int Ms, int n_chunks, int sup
         const so4_layer_t* Lp = &e->layers[l - 1];
         so4_pf_unpack_y_buf(e, &Lp->w2, sx_w2[last_c], Mc_arr[last_c], 1, 1, e->y_pf_slot[fs],
                             bH_arr[last_c], e->use_sandwich ? Lp->post_ffn_norm : NULL, h_arr[last_c]);
+        so4_aux_capture_slice(e, l - 1, aux_tok_off + last_c * 512, Mc_arr[last_c], h_arr[last_c]);
       }
       if (c > 0) {
         so4_pf_unpack_y_buf_ex(e, &L->op_in, sx_a[c - 1], Mc_arr[c - 1], 1, 1, e->y_pf_slot[fs],
@@ -5519,9 +5588,11 @@ static void so4_pf_run_async_pipe(so4_engine_t* e, int Ms, int n_chunks, int sup
         if (cb == 0)
           so4_pf_unpack_y_buf_ex(e, &L->op_out, sx_b[last_c], Mc_arr[last_c], 1, 1, e->y_pf_slot[fs],
                                  sp_out ? e->y_cpu_slot[fs] : NULL, bH_arr[last_c], post_op, h_arr[last_c]);
-        else
+        else {
           so4_pf_unpack_y_buf(e, &L->w2, sx_w2[cb - 1], Mc_arr[cb - 1], 1, 1, e->y_pf_slot[fs],
                               bH_arr[cb - 1], post_ffn, h_arr[cb - 1]);
+          so4_aux_capture_slice(e, l, aux_tok_off + (cb - 1) * 512, Mc_arr[cb - 1], h_arr[cb - 1]);
+        }
         so4_pf_prep_x_slot(e, h_arr[cb + 1], L->ffn_norm, L->w13.su, Mc_arr[cb + 1], H, 1, 1, fs, sp_w13, sx_a[cb + 1]);
         sem = so4_pf_chain_step(e, sem, &L->w13, in_s, 0, Mc_arr[cb], &L->w13, fs, 0, 0, NULL, 0);
         in_s = fs;
@@ -5548,6 +5619,7 @@ static void so4_pf_run_async_pipe(so4_engine_t* e, int Ms, int n_chunks, int sup
         int fs = in_s ^ 1;
         so4_pf_unpack_y_buf(e, &L->w2, sx_w2[cb], Mc_arr[cb], 1, 1, e->y_pf_slot[fs],
                             bH_arr[cb], post_ffn, h_arr[cb]);
+        so4_aux_capture_slice(e, l, aux_tok_off + cb * 512, Mc_arr[cb], h_arr[cb]);
         if (!is_last_pair) {
           so4_pf_prep_x_slot(e, h_arr[cb + 2], L->ffn_norm, L->w13.su, Mc_arr[cb + 2], H, 1, 1, fs, sp_w13, sx_a[cb + 2]);
           sem = so4_pf_chain_step(e, sem, &L->w2, in_s, 1, Mc_arr[cb + 1], &L->w13, fs, 0, 0, NULL, 0);
@@ -5561,6 +5633,7 @@ static void so4_pf_run_async_pipe(so4_engine_t* e, int Ms, int n_chunks, int sup
           so4_pf_wait_npu(e, sem);
           so4_pf_unpack_y_buf(e, &L->w2, sx_w2[cb + 1], Mc_arr[cb + 1], 1, 1, e->y_pf_slot[in_s],
                               bH_arr[cb + 1], post_ffn, h_arr[cb + 1]);
+          so4_aux_capture_slice(e, l, aux_tok_off + (cb + 1) * 512, Mc_arr[cb + 1], h_arr[cb + 1]);
         }
       }
     }
@@ -5592,6 +5665,7 @@ static void so4_engine_prefill_impl(so4_engine_t* e, const float* emb_in, int M,
   int use_i8_super = (use_512 && e->has_i8_pf512 && e->turbo_i8_enabled) ? 1 : 0;
   // Layer-Outer super-batching (up to 2048 tokens = 4 x 512 chunks) in Turbo INT8 mode:
   // Each weight matrix is dequantized ONCE per layer and reused across all chunks (up to 4x less dequant + 0.0ms DeqWait)!
+  so4_aux_ensure_cap(e, M);
   int super_max = use_i8_super ? SO4_PF_MAX : (use_512 ? 512 : 256);
   for (int m_super = 0; m_super < M; m_super += super_max) {
     int Ms = M - m_super; if (Ms > super_max) Ms = super_max;
@@ -5604,7 +5678,7 @@ static void so4_engine_prefill_impl(so4_engine_t* e, const float* emb_in, int M,
     int super_pos = e->pos;
 
     if (c_i8 && (n_chunks == 2 || n_chunks == 4)) {
-      so4_pf_run_async_pipe(e, Ms, n_chunks, super_pos);
+      so4_pf_run_async_pipe(e, Ms, n_chunks, super_pos, m_super);
     } else {
       float sx[512];
       if (c_i8) {
@@ -5668,6 +5742,7 @@ static void so4_engine_prefill_impl(so4_engine_t* e, const float* emb_in, int M,
                                      (c == n_chunks - 1) ? next_l_op_in : NULL,
                                      h_c, bH_c);
         }
+        so4_aux_capture_slice(e, l, m_super, Ms, e->h_cur);
       }
     }
     e->pos += Ms;
@@ -6181,6 +6256,7 @@ void so4_engine_step_batch(void* handle, const int* slot_ids, const float* emb_i
   so4_engine_t* e = (so4_engine_t*)handle;
   if (!e || !e->paged_enabled || !slot_ids || B <= 0 || B > 8) return;
   int H = e->H, I = e->I;
+  if (B == 1) so4_aux_ensure_cap(e, 1);
   memcpy(e->h_cur, emb_in, (size_t)B * H * sizeof(float));
 
   for (int l = 0; l < e->n_layers; ++l) {
@@ -6232,6 +6308,7 @@ void so4_engine_step_batch(void* handle, const int* slot_ids, const float* emb_i
       for (int i = 0; i < H; i += 16)
         _mm512_storeu_ps(hm + i, _mm512_add_ps(_mm512_loadu_ps(hm + i), _mm512_loadu_ps(ym + i)));
     }
+    if (B == 1) so4_aux_capture_slice(e, l, 0, 1, e->h_cur);
     e->t_norm_act += so4_now_s() - tn0;
   }
 

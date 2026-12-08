@@ -973,6 +973,8 @@ def main() -> None:
     ap.add_argument("--no-warm-mm", action="store_true", help="Unload inactive Omni multimodal towers on swap to minimize CPU RAM")
     ap.add_argument("--preload-all", action="store_true", help="Pre-warm all available models at startup for fast first hot-swap")
     ap.add_argument("--no-spec", action="store_true", help="Disable single-sequence lossless M=8 speculative decode")
+    ap.add_argument("--dspark-dir", default=None, help="Path to LFM3-1.7B-DSpark SO4-K5 draft checkpoint (auto-detected if present)")
+    ap.add_argument("--no-dspark", action="store_true", help="Disable DSpark neural drafter (keep n-gram spec decode only)")
     ap.add_argument("--models", default=None, help="Comma-separated allowlist of models to serve (e.g. LFM3-Omni-2B,LFM3-1.7B)")
     ap.add_argument("--exclude-models", default=None, help="Comma-separated models to exclude (e.g. d1-Omni-2B)")
     ap.add_argument("--decisions-mode", choices=["combined", "split"], default="combined", help="Host d1-Omni-2B in-process ('combined') or on a separate server instance ('split')")
@@ -995,6 +997,23 @@ def main() -> None:
         base = allowed_models if allowed_models is not None else [s.canonical_id for s in MODEL_SPECS]
         allowed_models = [m for m in base if resolve_model_spec(m).canonical_id != "d1-Omni-2B"]
 
+    dspark_dir = None
+    if not args.no_spec and not args.no_dspark:
+        if args.dspark_dir:
+            dspark_dir = args.dspark_dir
+        else:
+            # Auto-detect calibrated LFM3-1.7B-DSpark-so4-v2 sibling checkpoint
+            cands = []
+            if args.model_dir:
+                cands.append(os.path.join(os.path.dirname(os.path.abspath(args.model_dir)), "LFM3-1.7B-DSpark-so4-v2"))
+            if args.models_dir:
+                cands.append(os.path.join(os.path.abspath(args.models_dir), "LFM3-1.7B-DSpark-so4-v2"))
+            cands.append("/path/to/xdna-engine/models/LFM3-1.7B-DSpark-so4-v2")
+            for c in cands:
+                if os.path.exists(os.path.join(c, "manifest_dspark_so4.json")):
+                    dspark_dir = c
+                    break
+
     sched = EngineScheduler(
         repo_root=args.repo_root,
         models_dir=args.models_dir,
@@ -1006,6 +1025,7 @@ def main() -> None:
         kv_dtype=args.kv_dtype,
         auto_swap=not args.no_auto_swap,
         enable_spec=not args.no_spec,
+        dspark_dir=dspark_dir,
         max_resident=args.max_resident,
         warm_mm=not args.no_warm_mm,
         preload_all=args.preload_all,

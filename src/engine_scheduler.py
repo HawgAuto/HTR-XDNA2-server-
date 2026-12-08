@@ -37,6 +37,7 @@ from chat_protocol import (
 from d1_decision_runtime import D1DecisionRuntime
 from omni_runtime import OmniRuntime
 from so4_runner import ModelWeightAssets, NgramDraftProposer, SharedXdnaRuntime, So4NpuModel
+from dspark_runner import DsparkDraftEngine
 
 
 KV_BLOCK_SIZE = 16
@@ -832,6 +833,7 @@ class EngineScheduler:
         kv_dtype: str = "int8",
         auto_swap: bool = True,
         enable_spec: bool = True,
+        dspark_dir: str | None = None,
         max_resident: int = 1,
         warm_mm: bool = True,
         preload_all: bool = False,
@@ -854,6 +856,7 @@ class EngineScheduler:
             raise ValueError(f"kv_dtype must be 'int8' or 'bf16', got {kv_dtype!r}")
         self.auto_swap = auto_swap
         self.enable_spec = enable_spec
+        self.dspark_dir = os.path.abspath(dspark_dir) if dspark_dir else None
         self.max_resident = max(1, int(max_resident))
         self.warm_mm = bool(warm_mm)
         self.preload_all = bool(preload_all)
@@ -895,6 +898,14 @@ class EngineScheduler:
         self._spec_attempts = 0
         self._spec_drafted = 0
         self._spec_accepted = 0
+        self._dspark: DsparkDraftEngine | None = None
+        self._dspark_slot_id: int = -1
+        self._dspark_attempts = 0
+        self._dspark_drafted = 0
+        self._dspark_accepted = 0
+        self._ngram_attempts = 0
+        self._ngram_drafted = 0
+        self._ngram_accepted = 0
         self._total_swaps = 0
         self._last_swap_ms: float = 0.0
         self._last_swap_mode: str = "init"
@@ -983,6 +994,19 @@ class EngineScheduler:
                 "spec_drafted": self._spec_drafted,
                 "spec_accepted": self._spec_accepted,
                 "spec_accept_rate": round(self._spec_accepted / max(1, self._spec_drafted), 4),
+                "dspark_enabled": self._dspark is not None,
+                "dspark_attempts": self._dspark_attempts,
+                "dspark_drafted": self._dspark_drafted,
+                "dspark_accepted": self._dspark_accepted,
+                "dspark_accept_rate": round(self._dspark_accepted / max(1, self._dspark_drafted), 4),
+                "dspark_mean_accept_len": round(
+                    (self._dspark_accepted + self._dspark_attempts) / max(1, self._dspark_attempts), 3
+                ) if self._dspark_attempts > 0 else 0.0,
+                "dspark_timing": self._dspark.timing() if self._dspark is not None else None,
+                "ngram_attempts": self._ngram_attempts,
+                "ngram_drafted": self._ngram_drafted,
+                "ngram_accepted": self._ngram_accepted,
+                "ngram_accept_rate": round(self._ngram_accepted / max(1, self._ngram_drafted), 4),
                 "model_swaps": self._total_swaps,
                 "last_swap_ms": self._last_swap_ms,
                 "last_swap_mode": self._last_swap_mode,
@@ -993,6 +1017,13 @@ class EngineScheduler:
             }
 
     def _shutdown_all(self) -> None:
+        if self._dspark is not None:
+            try:
+                self._dspark.close()
+            except Exception as exc:
+                print(f"[SCHED] Warning closing DSpark draft engine: {exc}", flush=True)
+            self._dspark = None
+            self._dspark_slot_id = -1
         for b in list(self._resident.values()):
             try:
                 b.npu.close()
@@ -1080,6 +1111,10 @@ class EngineScheduler:
         return RadixPrefixCache(self.num_kv_blocks, _zero_blk, max_conv_snapshots=128)
 
     def _activate_bundle(self, bundle: _ResidentEngine, omni: OmniRuntime, tok: Tokenizer, proto: ChatProtocol, d1: D1DecisionRuntime | None) -> None:
+        if self._dspark is not None:
+            self._dspark.close()
+            self._dspark = None
+            self._dspark_slot_id = -1
         self.active_spec = bundle.spec
         self.npu = bundle.npu
         self.cache = bundle.cache
@@ -1088,6 +1123,16 @@ class EngineScheduler:
         self.tokenizer = tok
         self.protocol = proto
         self.d1 = d1
+        if (
+            self.enable_spec
+            and self.dspark_dir
+            and os.path.exists(os.path.join(self.dspark_dir, "manifest_dspark_so4.json"))
+            and bundle.npu.H == 2048
+            and bundle.npu.n_layers == 24
+        ):
+            self._dspark = DsparkDraftEngine(
+                self.dspark_dir, bundle.npu.lib, bundle.npu.eng, bundle.npu.embed, self.max_seq
+            )
         if d1 is not None:
             d1.npu = bundle.npu
         self._free_slot_ids = deque(range(self.max_batch))
@@ -1279,15 +1324,23 @@ class EngineScheduler:
         slot_id: int,
         emb: np.ndarray,
         need_outputs: bool = False,
+        dspark_pos: int | None = None,
+        dspark_tokens: list[int] | None = None,
     ) -> tuple[np.ndarray | None, np.ndarray | None]:
         """
         Optimal threshold dispatcher for slot prefill:
-          - M <= 24: uses fast M=8 decode path (`so4_engine_step_slot_m8`, ~15-22ms per 8 tokens!)
+          - M <= 32: uses fast M=8 decode path (`so4_engine_step_slot_m8`, ~15-22ms per 8 tokens!)
                      -> 3x-4.5x faster TTFT on prefix-cache hits and short chat prompts!
-          - M >  24: uses 32-core XDNA2 turbo prefill (`so4_engine_prefill_slot`, up to 7,290 tok/s!)
+          - M >  32: uses 32-core XDNA2 turbo prefill (`so4_engine_prefill_slot`, up to 7,290 tok/s!)
         """
         M = emb.shape[0]
         emb_c = np.ascontiguousarray(emb, dtype=np.float32)
+        do_dspark = (
+            self._dspark is not None
+            and dspark_pos is not None
+            and dspark_tokens is not None
+            and len(dspark_tokens) == M
+        )
         if M <= 32:
             logits_out = None
             hidden_out = None
@@ -1309,6 +1362,8 @@ class EngineScheduler:
                     self.npu.lib.so4_engine_step_slot_m8(
                         self.npu.eng, slot_id, chunk.ctypes.data, cM, 0, 0, 0
                     )
+                if do_dspark:
+                    self._dspark.ingest(dspark_pos + off, dspark_tokens[off : off + cM])
             return logits_out, hidden_out
 
         if need_outputs:
@@ -1319,8 +1374,12 @@ class EngineScheduler:
                 self.npu.eng, slot_id, emb_c.ctypes.data, M,
                 logits_pad.ctypes.data, ctypes.byref(argmax), hidden.ctypes.data,
             )
+            if do_dspark:
+                self._dspark.ingest(dspark_pos, dspark_tokens)
             return logits_pad[: self.npu.vocab_size].copy(), hidden
         self.npu.lib.so4_engine_prefill_slot(self.npu.eng, slot_id, emb_c.ctypes.data, M, 0, 0, 0)
+        if do_dspark:
+            self._dspark.ingest(dspark_pos, dspark_tokens)
         return None, None
 
     def _admit_request(self, req: GenerationRequest, slot_id: int) -> _ActiveSlot | None:
@@ -1386,6 +1445,23 @@ class EngineScheduler:
             matched_blks, _, conv_in, cached_tokens = self.cache.match_prefix(
                 prep.token_ids, prep.block_media_tags
             )
+            # If DSpark is active and a small (<=512 tok) foreign cache hit doesn't match DSpark's KV,
+            # pay ~10-15ms once to prefill fresh so DSpark accelerates the entire decode turn!
+            if (
+                self._dspark is not None
+                and len(self._active_slots) == 0
+                and output_mode == "text"
+                and prep.inputs_embeds is None
+                and 0 < cached_tokens <= 512
+                and not (
+                    cached_tokens <= len(self._dspark.ctx_tokens)
+                    and self._dspark.ctx_tokens[:cached_tokens] == prep.token_ids[:cached_tokens]
+                )
+            ):
+                self.cache.release_blocks(matched_blks)
+                matched_blks = []
+                conv_in = None
+                cached_tokens = 0
             need_blks = (prompt_len + KV_BLOCK_SIZE - 1) // KV_BLOCK_SIZE
             extra_blks = self.cache.alloc_blocks(max(0, need_blks - len(matched_blks)))
             block_table = matched_blks + extra_blks
@@ -1403,6 +1479,28 @@ class EngineScheduler:
             else:
                 full_emb = None
 
+            # Sync DSpark draft context KV (supports zero-cost prefix-cache rollbacks across turns & problems!)
+            dspark_sync = False
+            if self._dspark is not None:
+                if len(self._active_slots) == 0 and output_mode == "text" and full_emb is None:
+                    if cached_tokens == 0:
+                        self._dspark.reset()
+                        dspark_sync = True
+                        self._dspark_slot_id = slot_id
+                    elif (
+                        cached_tokens <= len(self._dspark.ctx_tokens)
+                        and self._dspark.ctx_tokens[:cached_tokens] == prep.token_ids[:cached_tokens]
+                    ):
+                        self._dspark.rollback(cached_tokens)
+                        dspark_sync = True
+                        self._dspark_slot_id = slot_id
+                    else:
+                        self._dspark.invalidate()
+                        self._dspark_slot_id = -1
+                else:
+                    self._dspark.invalidate()
+                    self._dspark_slot_id = -1
+
             checkpoints = self._compute_checkpoints(prep.token_ids, cached_tokens)
             cur = cached_tokens
 
@@ -1415,7 +1513,13 @@ class EngineScheduler:
                     if full_emb is not None
                     else self.npu.embed(prep.token_ids[cur:cp])
                 )
-                self._prefill_segment(slot_id, seg_emb, need_outputs=False)
+                self._prefill_segment(
+                    slot_id,
+                    seg_emb,
+                    need_outputs=False,
+                    dspark_pos=cur if dspark_sync else None,
+                    dspark_tokens=prep.token_ids[cur:cp] if dspark_sync else None,
+                )
                 cur = cp
                 cs_snap = self._snapshot_conv(slot_id)
                 block_table = self.cache.insert_blocks(
@@ -1432,7 +1536,13 @@ class EngineScheduler:
                 if full_emb is not None
                 else self.npu.embed(prep.token_ids[cur:prompt_len])
             )
-            logits, hidden = self._prefill_segment(slot_id, tail_emb, need_outputs=True)
+            logits, hidden = self._prefill_segment(
+                slot_id,
+                tail_emb,
+                need_outputs=True,
+                dspark_pos=cur if dspark_sync else None,
+                dspark_tokens=prep.token_ids[cur:prompt_len] if dspark_sync else None,
+            )
 
             # If prompt ended right on a 16-token boundary, cache that final full block too!
             if prompt_len % KV_BLOCK_SIZE == 0:
@@ -1720,23 +1830,47 @@ class EngineScheduler:
 
     def _step_single_spec(self, slot: _ActiveSlot) -> bool:
         """
-        Lossless M=8 prompt-lookup speculative decode on a single paged slot!
+        Lossless M=8 hybrid speculative decode (stacked M=8 n-gram + DSpark-SO4-K5) on a single paged slot!
         Supports both pure greedy (zero-copy argmax fast path) and arbitrary sampling params
         (temperature, top_p, top_k, min_p, repetition/frequency/presence penalties, stop) via
         exact lossless speculative rejection sampling.
         """
-        draft = slot.proposer.propose(slot.last_token_id)
-        if not draft:
-            return False
         sp = slot.req.sampling
         rem_tok = min(sp.max_tokens, self.max_seq - slot.prompt_tokens - 1) - len(slot.gen_tokens)
-        if len(draft) >= rem_tok:
-            draft = draft[: max(1, rem_tok - 1)]
+        max_d = min(7, rem_tok - 1)
+        if max_d <= 0:
+            return False
 
         cur = slot.last_token_id
+        pos_before = self.npu.lib.so4_engine_slot_get_pos(self.npu.eng, slot.slot_id)
+        dspark_ok = (
+            self._dspark is not None
+            and self._dspark_slot_id == slot.slot_id
+            and self._dspark.synced
+            and len(self._dspark.ctx_tokens) == pos_before
+            and pos_before > 0
+            and pos_before + 7 <= self.max_seq
+        )
+
+        # Stacked proposer: only preempt DSpark when n-gram finds a high-confidence >=4-gram verbatim match!
+        ngram_draft, ngram_order = slot.proposer.propose_with_order(cur)
+        if ngram_order >= 4 and len(ngram_draft) >= 4:
+            draft = ngram_draft[:max_d]
+            proposer_kind = "ngram"
+        elif dspark_ok and slot.next_embed is not None:
+            draft = self._dspark.draft(slot.next_embed, pos_before, cur, max_d)
+            proposer_kind = "dspark"
+        elif ngram_draft:
+            draft = ngram_draft[:max_d]
+            proposer_kind = "ngram"
+        else:
+            return False
+
+        if not draft:
+            return False
+
         batch_toks = [cur] + draft
         M = len(batch_toks)
-        pos_before = self.npu.lib.so4_engine_slot_get_pos(self.npu.eng, slot.slot_id)
         self._ensure_slot_blocks(slot, pos_before + M + 1)
 
         assert self.protocol is not None
@@ -1825,6 +1959,14 @@ class EngineScheduler:
         self._spec_attempts += 1
         self._spec_drafted += len(draft)
         self._spec_accepted += n_acc
+        if proposer_kind == "dspark":
+            self._dspark_attempts += 1
+            self._dspark_drafted += len(draft)
+            self._dspark_accepted += n_acc
+        else:
+            self._ngram_attempts += 1
+            self._ngram_drafted += len(draft)
+            self._ngram_accepted += n_acc
 
         accepted_in = [cur] + draft[:n_acc]
         if n_acc < len(draft):
@@ -1838,21 +1980,30 @@ class EngineScheduler:
         for idx_e, t in enumerate(emitted_seq):
             if t in eos_ids:
                 # Roll back any extra accepted tokens after EOS so KV stays exact if prefix-cached
+                n_keep = 1 + min(idx_e, n_acc)
                 if idx_e < n_acc:
                     self.npu.lib.so4_engine_slot_rollback_to_step(
-                        self.npu.eng, slot.slot_id, saved_pos, 1 + idx_e
+                        self.npu.eng, slot.slot_id, saved_pos, n_keep
                     )
+                if dspark_ok:
+                    self._dspark.ingest(pos_before, accepted_in[:n_keep])
                 slot.finished = True
                 slot.finish_reason = "stop"
                 return True
             slot.all_token_ids.append(t)
             self._emit_text_token(slot, t)
             if slot.finished:
+                n_keep = 1 + min(idx_e, n_acc)
                 if idx_e < n_acc:
                     self.npu.lib.so4_engine_slot_rollback_to_step(
-                        self.npu.eng, slot.slot_id, saved_pos, 1 + idx_e
+                        self.npu.eng, slot.slot_id, saved_pos, n_keep
                     )
+                if dspark_ok:
+                    self._dspark.ingest(pos_before, accepted_in[:n_keep])
                 return True
+
+        if dspark_ok:
+            self._dspark.ingest(pos_before, accepted_in)
 
         # Check if we crossed a 16-token block boundary cleanly right at pos!
         pos_now = self.npu.lib.so4_engine_slot_get_pos(self.npu.eng, slot.slot_id)
@@ -1899,6 +2050,8 @@ class EngineScheduler:
         need_hidden = any(s.output_mode != "text" for s in slots)
         hidden_batch = np.empty((B, self.npu.H), dtype=np.float32) if need_hidden else None
 
+        pos_b0 = self.npu.lib.so4_engine_slot_get_pos(self.npu.eng, slots[0].slot_id) if B == 1 else -1
+
         # ONE batched NPU + Zen 5 VNNI pass for ALL B concurrent sequences!
         self.npu.lib.so4_engine_step_batch(
             self.npu.eng,
@@ -1909,6 +2062,20 @@ class EngineScheduler:
             argmax_batch,
             hidden_batch.ctypes.data if hidden_batch is not None else 0,
         )
+
+        # Keep DSpark draft KV locked in step on M=1 fallback, or invalidate on B > 1
+        if self._dspark is not None:
+            if (
+                B == 1
+                and self._dspark_slot_id == slots[0].slot_id
+                and self._dspark.synced
+                and len(self._dspark.ctx_tokens) == pos_b0
+                and slots[0].last_token_id >= 0
+            ):
+                self._dspark.ingest(pos_b0, [slots[0].last_token_id])
+            elif B > 1:
+                self._dspark.invalidate()
+                self._dspark_slot_id = -1
 
         # Snapshot ConvState at any 16-token block boundary crossed during text decode!
         for i, s in enumerate(slots):

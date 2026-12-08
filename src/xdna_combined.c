@@ -9,3 +9,4 @@
 
 #include "xdna_hal.c"
 #include "lfm3_so4_engine.c"
+#include "lfm3_dspark_engine.c"
