@@ -548,6 +548,146 @@ def sample_next_token(
     chosen = int(g.choice(len(probs), p=probs))
     return int(idx[chosen]) if idx is not None else chosen
 
+def _build_target_dist(
+    logits_f32: np.ndarray,
+    temperature: float = 0.0,
+    top_p: float = 1.0,
+    top_k: int = 0,
+    min_p: float = 0.0,
+    repetition_penalty: float = 1.0,
+    frequency_penalty: float = 0.0,
+    presence_penalty: float = 0.0,
+    rep_history: list[int] | None = None,
+    gen_counts: dict[int, int] | None = None,
+    suppress_ids: list[int] | None = None,
+) -> tuple[np.ndarray | None, np.ndarray, int]:
+    """Build exact post-penalty, post-filter target distribution (cand_ids, cand_probs, argmax_id).
+
+    For greedy (temperature <= 1e-6), returns (None, empty, argmax_id).
+    """
+    scores = logits_f32.astype(np.float32, copy=True)
+
+    if repetition_penalty != 1.0 and rep_history:
+        uniq = np.unique(np.asarray(rep_history, dtype=np.int64))
+        vals = scores[uniq]
+        scores[uniq] = np.where(vals < 0.0, vals * repetition_penalty, vals / repetition_penalty)
+
+    if gen_counts and (frequency_penalty != 0.0 or presence_penalty != 0.0):
+        toks = np.fromiter(gen_counts.keys(), dtype=np.int64)
+        cnts = np.fromiter(gen_counts.values(), dtype=np.float32)
+        scores[toks] -= frequency_penalty * cnts + presence_penalty
+
+    if suppress_ids:
+        scores[suppress_ids] = -1e30
+
+    if temperature <= 1e-6:
+        return None, np.empty(0, dtype=np.float64), int(np.argmax(scores))
+
+    scores /= float(temperature)
+    v_len = scores.shape[0]
+    if top_k and 0 < top_k < v_len:
+        k = int(top_k)
+        idx = np.argpartition(scores, v_len - k)[v_len - k:]
+        sub = scores[idx]
+    else:
+        idx = None
+        sub = scores
+
+    m = float(np.max(sub))
+    probs = np.exp((sub - m).astype(np.float64))
+    probs_sum = probs.sum()
+    if not np.isfinite(probs_sum) or probs_sum <= 0.0:
+        best = int(idx[np.argmax(sub)] if idx is not None else np.argmax(sub))
+        return None, np.empty(0, dtype=np.float64), best
+    probs /= probs_sum
+
+    if min_p and min_p > 0.0:
+        p_max = float(np.max(probs))
+        mask = probs >= (min_p * p_max)
+        if mask.any():
+            probs = np.where(mask, probs, 0.0)
+            probs /= probs.sum()
+
+    if top_p < 1.0:
+        order = np.argsort(probs)[::-1]
+        sorted_p = probs[order]
+        csum = np.cumsum(sorted_p)
+        cutoff = int(np.searchsorted(csum, top_p, side="right")) + 1
+        cutoff = max(1, min(cutoff, len(order)))
+        keep = order[:cutoff]
+        keep_p = probs[keep]
+        keep_p /= keep_p.sum()
+        cand_ids = idx[keep] if idx is not None else keep
+        return cand_ids, keep_p, int(cand_ids[0])
+
+    return idx, probs, int(idx[np.argmax(probs)] if idx is not None else np.argmax(probs))
+
+
+def verify_draft_token(
+    logits_f32: np.ndarray,
+    draft_tok: int,
+    temperature: float = 0.0,
+    top_p: float = 1.0,
+    top_k: int = 0,
+    min_p: float = 0.0,
+    repetition_penalty: float = 1.0,
+    frequency_penalty: float = 0.0,
+    presence_penalty: float = 0.0,
+    rep_history: list[int] | None = None,
+    gen_counts: dict[int, int] | None = None,
+    suppress_ids: list[int] | None = None,
+    rng: np.random.Generator | None = None,
+) -> tuple[bool, int]:
+    """Lossless speculative verification for a deterministic draft token under arbitrary sampling.
+
+    Because the n-gram proposer proposes draft_tok with q(d)=1, accepting with probability p(d)
+    and otherwise resampling from normalize(p with p(d)=0) preserves the exact target distribution p.
+    """
+    cand_ids, probs, argmax_id = _build_target_dist(
+        logits_f32,
+        temperature=temperature,
+        top_p=top_p,
+        top_k=top_k,
+        min_p=min_p,
+        repetition_penalty=repetition_penalty,
+        frequency_penalty=frequency_penalty,
+        presence_penalty=presence_penalty,
+        rep_history=rep_history,
+        gen_counts=gen_counts,
+        suppress_ids=suppress_ids,
+    )
+    if probs.size == 0:
+        return (draft_tok == argmax_id), argmax_id
+
+    g = rng if rng is not None else np.random.default_rng()
+    if cand_ids is None:
+        p_d = float(probs[draft_tok]) if 0 <= draft_tok < probs.size else 0.0
+        pos_d = draft_tok if 0 <= draft_tok < probs.size else -1
+    else:
+        matches = np.nonzero(cand_ids == draft_tok)[0]
+        if matches.size > 0:
+            pos_d = int(matches[0])
+            p_d = float(probs[pos_d])
+        else:
+            pos_d = -1
+            p_d = 0.0
+
+    if p_d > 0.0 and float(g.random()) < p_d:
+        return True, draft_tok
+
+    # Rejected: resample from exact residual distribution (p with draft_tok removed)
+    res_p = probs.copy()
+    if pos_d >= 0:
+        res_p[pos_d] = 0.0
+    rem = float(res_p.sum())
+    if not np.isfinite(rem) or rem <= 0.0:
+        return True, draft_tok
+    res_p /= rem
+    pick = int(g.choice(len(res_p), p=res_p))
+    tok = int(cand_ids[pick]) if cand_ids is not None else pick
+    return False, tok
+
+
 
 # ---------------------------------------------------------------------------
 # 4. Request & Event Types
@@ -752,6 +892,9 @@ class EngineScheduler:
         self._total_requests = 0
         self._total_decisions = 0
         self._total_generated_tokens = 0
+        self._spec_attempts = 0
+        self._spec_drafted = 0
+        self._spec_accepted = 0
         self._total_swaps = 0
         self._last_swap_ms: float = 0.0
         self._last_swap_mode: str = "init"
@@ -836,6 +979,10 @@ class EngineScheduler:
                 "total_requests": self._total_requests,
                 "total_decisions": self._total_decisions,
                 "total_generated_tokens": self._total_generated_tokens,
+                "spec_attempts": self._spec_attempts,
+                "spec_drafted": self._spec_drafted,
+                "spec_accepted": self._spec_accepted,
+                "spec_accept_rate": round(self._spec_accepted / max(1, self._spec_drafted), 4),
                 "model_swaps": self._total_swaps,
                 "last_swap_ms": self._last_swap_ms,
                 "last_swap_mode": self._last_swap_mode,
@@ -1565,18 +1712,18 @@ class EngineScheduler:
     def _can_use_spec(self, slot: _ActiveSlot) -> bool:
         if not self.enable_spec or slot.output_mode != "text":
             return False
-        sp = slot.req.sampling
-        if sp.stop or sp.temperature > 1e-6 or sp.repetition_penalty != 1.0 or sp.frequency_penalty != 0.0 or sp.presence_penalty != 0.0:
-            return False
         if slot.last_token_id < 0:
             return False
+        sp = slot.req.sampling
         rem_tok = min(sp.max_tokens, self.max_seq - slot.prompt_tokens - 1) - len(slot.gen_tokens)
         return rem_tok >= 3
 
     def _step_single_spec(self, slot: _ActiveSlot) -> bool:
         """
         Lossless M=8 prompt-lookup speculative decode on a single paged slot!
-        Returns True if a spec step ran, False to fall back to standard M=1 step.
+        Supports both pure greedy (zero-copy argmax fast path) and arbitrary sampling params
+        (temperature, top_p, top_k, min_p, repetition/frequency/presence penalties, stop) via
+        exact lossless speculative rejection sampling.
         """
         draft = slot.proposer.propose(slot.last_token_id)
         if not draft:
@@ -1592,31 +1739,94 @@ class EngineScheduler:
         pos_before = self.npu.lib.so4_engine_slot_get_pos(self.npu.eng, slot.slot_id)
         self._ensure_slot_blocks(slot, pos_before + M + 1)
 
+        assert self.protocol is not None
+        suppress = self.protocol.suppress_ids_for_mode("text", is_omni=self.active_spec.is_omni) or None
+        is_pure_greedy = (
+            sp.temperature <= 1e-6
+            and sp.repetition_penalty == 1.0
+            and sp.frequency_penalty == 0.0
+            and sp.presence_penalty == 0.0
+            and not suppress
+        )
+
         saved_pos = self.npu.lib.so4_engine_slot_save_state(self.npu.eng, slot.slot_id)
         emb_m = self.npu.embed(batch_toks)
-        am_arr = (ctypes.c_int * M)()
-        self.npu.lib.so4_engine_step_slot_m8(
-            self.npu.eng, slot.slot_id, emb_m.ctypes.data, M, 0, am_arr, 0
-        )
-        preds = [int(am_arr[i]) for i in range(M)]
 
-        # On Omni models, suppress mode/placeholder tokens by verifying none appeared
-        assert self.protocol is not None
-        if self.active_spec.is_omni:
-            bad = set(self.protocol.suppress_ids_for_mode("text", is_omni=True))
-            if any(p in bad for p in preds):
-                self.npu.lib.so4_engine_slot_rollback_to_step(self.npu.eng, slot.slot_id, saved_pos, 0)
-                return False
+        if is_pure_greedy:
+            am_arr = (ctypes.c_int * M)()
+            self.npu.lib.so4_engine_step_slot_m8(
+                self.npu.eng, slot.slot_id, emb_m.ctypes.data, M, 0, am_arr, 0
+            )
+            preds = [int(am_arr[i]) for i in range(M)]
+            n_acc = 0
+            for j in range(len(draft)):
+                if preds[j] == draft[j]:
+                    n_acc += 1
+                else:
+                    break
+            bonus_tok = preds[n_acc]
+        else:
+            logits_m = np.empty((M, self.npu.vocab_pad), dtype=np.float32)
+            self.npu.lib.so4_engine_step_slot_m8(
+                self.npu.eng, slot.slot_id, emb_m.ctypes.data, M, logits_m.ctypes.data, 0, 0
+            )
+            v_len = int(self.npu.vocab_size)
+            need_rep = sp.repetition_penalty != 1.0
+            need_cnt = sp.frequency_penalty != 0.0 or sp.presence_penalty != 0.0
+            run_hist = list(slot.all_token_ids[-256:]) if need_rep else None
+            run_counts = dict(slot.gen_counts) if need_cnt else None
 
-        n_acc = 0
-        for j in range(len(draft)):
-            if preds[j] == draft[j]:
-                n_acc += 1
-            else:
-                break
+            n_acc = 0
+            bonus_tok = -1
+            for j, d_tok in enumerate(draft):
+                ok, tok = verify_draft_token(
+                    logits_m[j, :v_len],
+                    d_tok,
+                    temperature=sp.temperature,
+                    top_p=sp.top_p,
+                    top_k=sp.top_k,
+                    min_p=sp.min_p,
+                    repetition_penalty=sp.repetition_penalty,
+                    frequency_penalty=sp.frequency_penalty,
+                    presence_penalty=sp.presence_penalty,
+                    rep_history=run_hist,
+                    gen_counts=run_counts,
+                    suppress_ids=suppress,
+                    rng=slot.rng,
+                )
+                if ok:
+                    n_acc += 1
+                    if run_hist is not None:
+                        run_hist.append(d_tok)
+                        if len(run_hist) > 256:
+                            run_hist = run_hist[-256:]
+                    if run_counts is not None:
+                        run_counts[d_tok] = run_counts.get(d_tok, 0) + 1
+                else:
+                    bonus_tok = tok
+                    break
+
+            if bonus_tok < 0:
+                bonus_tok = sample_next_token(
+                    logits_m[len(draft), :v_len],
+                    temperature=sp.temperature,
+                    top_p=sp.top_p,
+                    top_k=sp.top_k,
+                    min_p=sp.min_p,
+                    repetition_penalty=sp.repetition_penalty,
+                    frequency_penalty=sp.frequency_penalty,
+                    presence_penalty=sp.presence_penalty,
+                    rep_history=run_hist,
+                    gen_counts=run_counts,
+                    suppress_ids=suppress,
+                    rng=slot.rng,
+                )
+
+        self._spec_attempts += 1
+        self._spec_drafted += len(draft)
+        self._spec_accepted += n_acc
 
         accepted_in = [cur] + draft[:n_acc]
-        bonus_tok = preds[n_acc]
         if n_acc < len(draft):
             self.npu.lib.so4_engine_slot_rollback_to_step(
                 self.npu.eng, slot.slot_id, saved_pos, len(accepted_in)
@@ -1625,14 +1835,23 @@ class EngineScheduler:
 
         eos_ids = self.protocol.stop_ids_for_mode("text")
         emitted_seq = draft[:n_acc] + [bonus_tok]
-        for t in emitted_seq:
+        for idx_e, t in enumerate(emitted_seq):
             if t in eos_ids:
+                # Roll back any extra accepted tokens after EOS so KV stays exact if prefix-cached
+                if idx_e < n_acc:
+                    self.npu.lib.so4_engine_slot_rollback_to_step(
+                        self.npu.eng, slot.slot_id, saved_pos, 1 + idx_e
+                    )
                 slot.finished = True
                 slot.finish_reason = "stop"
                 return True
             slot.all_token_ids.append(t)
             self._emit_text_token(slot, t)
             if slot.finished:
+                if idx_e < n_acc:
+                    self.npu.lib.so4_engine_slot_rollback_to_step(
+                        self.npu.eng, slot.slot_id, saved_pos, 1 + idx_e
+                    )
                 return True
 
         # Check if we crossed a 16-token block boundary cleanly right at pos!
