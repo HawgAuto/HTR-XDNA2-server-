@@ -2033,7 +2033,7 @@ class EngineScheduler:
             return
 
         # Single-sequence lossless M=8 spec fast path when queue is empty!
-        if len(slots) == 1 and not self._pending_reqs and self._req_queue.empty():
+        if len(slots) == 1 and (self.max_batch == 1 or (not self._pending_reqs and self._req_queue.empty())):
             s0 = slots[0]
             if self._can_use_spec(s0):
                 if self._step_single_spec(s0):
