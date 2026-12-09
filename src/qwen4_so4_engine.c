@@ -2939,6 +2939,8 @@ typedef struct {
   float* ple_conv_state;
   float* gdn_conv_state;
   float* gdn_ssm_state;
+  int    gdn_rep_n;
+  void*  gdn_rep; // q4_gdn_rep_slot_t, lazily allocated for bit-exact deferred GDN replay
   int8_t*  qsa_k_q;
   float*   qsa_k_sc;
   int32_t* qsa_k_sum;
@@ -3278,6 +3280,7 @@ typedef struct q4_engine {
   int spec_bak_comp_nb;
   float* spec_bak_ple_conv;
   float* spec_bak_gdn_conv;
+  int    gdn_def_rep_enabled;
   float* spec_bak_gdn_ssm;
   float* spec_bak_idx_raw;
   uint16_t* spec_bak_idx_comp; // [Q4_N_QSA][4][Q4_IDX_D]
@@ -9716,6 +9719,137 @@ static inline void q4_gdn_step_kv_ex(
   _mm512_store_ps(o_head +  32, o2); _mm512_store_ps(o_head +  48, o3);
   _mm512_store_ps(o_head +  64, o4); _mm512_store_ps(o_head +  80, o5);
   _mm512_store_ps(o_head +  96, o6); _mm512_store_ps(o_head + 112, o7);
+}
+
+#define Q4_GDN_REP_MAX 10
+
+typedef struct {
+  float k[Q4_N_GDN][Q4_GDN_NV / 2][Q4_GDN_REP_MAX][Q4_GDN_D];
+  float v[Q4_N_GDN][Q4_GDN_NV][Q4_GDN_REP_MAX][Q4_GDN_D];
+  float a[Q4_N_GDN][Q4_GDN_NV][Q4_GDN_REP_MAX];
+  float b[Q4_N_GDN][Q4_GDN_NV][Q4_GDN_REP_MAX];
+} __attribute__((aligned(64))) q4_gdn_rep_slot_t;
+
+static inline void q4_slot_ensure_gdn_rep(q4_slot_t* sl) {
+  if (!sl->gdn_rep) {
+    size_t sz = sizeof(q4_gdn_rep_slot_t);
+    sl->gdn_rep = q4_alloc_huge(sz);
+    memset(sl->gdn_rep, 0, sz);
+  }
+}
+
+// 100% bit-exact GDN SSM state-update-only step (NO output o_head) with fused sk_next lookahead!
+// Exact same FMA sequence and k=0..127 summation order as q4_gdn_step_kv_ex -> 0.000000 ULP diff!
+static inline void q4_gdn_step_kv_replay_only(
+    float* S, const float* k_norm, const float* v_raw,
+    float decay, float beta, int has_sk_in, float* sk_io, const float* k_next
+) {
+  __m512 sk0, sk1, sk2, sk3, sk4, sk5, sk6, sk7;
+  if (has_sk_in) {
+    sk0 = _mm512_load_ps(sk_io +   0); sk1 = _mm512_load_ps(sk_io +  16);
+    sk2 = _mm512_load_ps(sk_io +  32); sk3 = _mm512_load_ps(sk_io +  48);
+    sk4 = _mm512_load_ps(sk_io +  64); sk5 = _mm512_load_ps(sk_io +  80);
+    sk6 = _mm512_load_ps(sk_io +  96); sk7 = _mm512_load_ps(sk_io + 112);
+  } else {
+    sk0=_mm512_setzero_ps(); sk1=_mm512_setzero_ps(); sk2=_mm512_setzero_ps(); sk3=_mm512_setzero_ps();
+    sk4=_mm512_setzero_ps(); sk5=_mm512_setzero_ps(); sk6=_mm512_setzero_ps(); sk7=_mm512_setzero_ps();
+    for (int k = 0; k < 128; ++k) {
+      const float* Sr = S + (size_t)k * 128;
+      if (k + 4 < 128) _mm_prefetch((const char*)(Sr + 512), _MM_HINT_T0);
+      __m512 vk = _mm512_set1_ps(k_norm[k]);
+      sk0 = _mm512_fmadd_ps(vk, _mm512_loadu_ps(Sr +   0), sk0);
+      sk1 = _mm512_fmadd_ps(vk, _mm512_loadu_ps(Sr +  16), sk1);
+      sk2 = _mm512_fmadd_ps(vk, _mm512_loadu_ps(Sr +  32), sk2);
+      sk3 = _mm512_fmadd_ps(vk, _mm512_loadu_ps(Sr +  48), sk3);
+      sk4 = _mm512_fmadd_ps(vk, _mm512_loadu_ps(Sr +  64), sk4);
+      sk5 = _mm512_fmadd_ps(vk, _mm512_loadu_ps(Sr +  80), sk5);
+      sk6 = _mm512_fmadd_ps(vk, _mm512_loadu_ps(Sr +  96), sk6);
+      sk7 = _mm512_fmadd_ps(vk, _mm512_loadu_ps(Sr + 112), sk7);
+    }
+  }
+  __m512 vdec = _mm512_set1_ps(decay);
+  __m512 vbet = _mm512_set1_ps(beta);
+  __m512 u0 = _mm512_mul_ps(vbet, _mm512_fnmadd_ps(vdec, sk0, _mm512_loadu_ps(v_raw +   0)));
+  __m512 u1 = _mm512_mul_ps(vbet, _mm512_fnmadd_ps(vdec, sk1, _mm512_loadu_ps(v_raw +  16)));
+  __m512 u2 = _mm512_mul_ps(vbet, _mm512_fnmadd_ps(vdec, sk2, _mm512_loadu_ps(v_raw +  32)));
+  __m512 u3 = _mm512_mul_ps(vbet, _mm512_fnmadd_ps(vdec, sk3, _mm512_loadu_ps(v_raw +  48)));
+  __m512 u4 = _mm512_mul_ps(vbet, _mm512_fnmadd_ps(vdec, sk4, _mm512_loadu_ps(v_raw +  64)));
+  __m512 u5 = _mm512_mul_ps(vbet, _mm512_fnmadd_ps(vdec, sk5, _mm512_loadu_ps(v_raw +  80)));
+  __m512 u6 = _mm512_mul_ps(vbet, _mm512_fnmadd_ps(vdec, sk6, _mm512_loadu_ps(v_raw +  96)));
+  __m512 u7 = _mm512_mul_ps(vbet, _mm512_fnmadd_ps(vdec, sk7, _mm512_loadu_ps(v_raw + 112)));
+  if (k_next) {
+    __m512 n0=_mm512_setzero_ps(), n1=_mm512_setzero_ps(), n2=_mm512_setzero_ps(), n3=_mm512_setzero_ps();
+    __m512 n4=_mm512_setzero_ps(), n5=_mm512_setzero_ps(), n6=_mm512_setzero_ps(), n7=_mm512_setzero_ps();
+    for (int k = 0; k < 128; ++k) {
+      float* Sr = S + (size_t)k * 128;
+      __m512 vk = _mm512_set1_ps(k_norm[k]), vn = _mm512_set1_ps(k_next[k]);
+      __m512 s;
+      s = _mm512_fmadd_ps(vk, u0, _mm512_mul_ps(vdec, _mm512_loadu_ps(Sr +   0))); _mm512_storeu_ps(Sr +   0, s); n0 = _mm512_fmadd_ps(vn, s, n0);
+      s = _mm512_fmadd_ps(vk, u1, _mm512_mul_ps(vdec, _mm512_loadu_ps(Sr +  16))); _mm512_storeu_ps(Sr +  16, s); n1 = _mm512_fmadd_ps(vn, s, n1);
+      s = _mm512_fmadd_ps(vk, u2, _mm512_mul_ps(vdec, _mm512_loadu_ps(Sr +  32))); _mm512_storeu_ps(Sr +  32, s); n2 = _mm512_fmadd_ps(vn, s, n2);
+      s = _mm512_fmadd_ps(vk, u3, _mm512_mul_ps(vdec, _mm512_loadu_ps(Sr +  48))); _mm512_storeu_ps(Sr +  48, s); n3 = _mm512_fmadd_ps(vn, s, n3);
+      s = _mm512_fmadd_ps(vk, u4, _mm512_mul_ps(vdec, _mm512_loadu_ps(Sr +  64))); _mm512_storeu_ps(Sr +  64, s); n4 = _mm512_fmadd_ps(vn, s, n4);
+      s = _mm512_fmadd_ps(vk, u5, _mm512_mul_ps(vdec, _mm512_loadu_ps(Sr +  80))); _mm512_storeu_ps(Sr +  80, s); n5 = _mm512_fmadd_ps(vn, s, n5);
+      s = _mm512_fmadd_ps(vk, u6, _mm512_mul_ps(vdec, _mm512_loadu_ps(Sr +  96))); _mm512_storeu_ps(Sr +  96, s); n6 = _mm512_fmadd_ps(vn, s, n6);
+      s = _mm512_fmadd_ps(vk, u7, _mm512_mul_ps(vdec, _mm512_loadu_ps(Sr + 112))); _mm512_storeu_ps(Sr + 112, s); n7 = _mm512_fmadd_ps(vn, s, n7);
+    }
+    _mm512_store_ps(sk_io +   0, n0); _mm512_store_ps(sk_io +  16, n1);
+    _mm512_store_ps(sk_io +  32, n2); _mm512_store_ps(sk_io +  48, n3);
+    _mm512_store_ps(sk_io +  64, n4); _mm512_store_ps(sk_io +  80, n5);
+    _mm512_store_ps(sk_io +  96, n6); _mm512_store_ps(sk_io + 112, n7);
+  } else {
+    for (int k = 0; k < 128; ++k) {
+      float* Sr = S + (size_t)k * 128;
+      __m512 vk = _mm512_set1_ps(k_norm[k]);
+      __m512 s;
+      s = _mm512_fmadd_ps(vk, u0, _mm512_mul_ps(vdec, _mm512_loadu_ps(Sr +   0))); _mm512_storeu_ps(Sr +   0, s);
+      s = _mm512_fmadd_ps(vk, u1, _mm512_mul_ps(vdec, _mm512_loadu_ps(Sr +  16))); _mm512_storeu_ps(Sr +  16, s);
+      s = _mm512_fmadd_ps(vk, u2, _mm512_mul_ps(vdec, _mm512_loadu_ps(Sr +  32))); _mm512_storeu_ps(Sr +  32, s);
+      s = _mm512_fmadd_ps(vk, u3, _mm512_mul_ps(vdec, _mm512_loadu_ps(Sr +  48))); _mm512_storeu_ps(Sr +  48, s);
+      s = _mm512_fmadd_ps(vk, u4, _mm512_mul_ps(vdec, _mm512_loadu_ps(Sr +  64))); _mm512_storeu_ps(Sr +  64, s);
+      s = _mm512_fmadd_ps(vk, u5, _mm512_mul_ps(vdec, _mm512_loadu_ps(Sr +  80))); _mm512_storeu_ps(Sr +  80, s);
+      s = _mm512_fmadd_ps(vk, u6, _mm512_mul_ps(vdec, _mm512_loadu_ps(Sr +  96))); _mm512_storeu_ps(Sr +  96, s);
+      s = _mm512_fmadd_ps(vk, u7, _mm512_mul_ps(vdec, _mm512_loadu_ps(Sr + 112))); _mm512_storeu_ps(Sr + 112, s);
+    }
+  }
+}
+
+static void q4_gdn_flush_rep(q4_engine_t* e, q4_slot_t* sl) {
+  (void)e;
+  if (!sl || sl->gdn_rep_n <= 0 || !sl->gdn_rep || !sl->gdn_ssm_state) return;
+  const int P = sl->gdn_rep_n;
+  const q4_gdn_rep_slot_t* rep = (const q4_gdn_rep_slot_t*)sl->gdn_rep;
+  #pragma omp parallel for schedule(static) num_threads(16)
+  for (int gh = 0; gh < Q4_N_GDN * Q4_GDN_NV; ++gh) {
+    int gi = gh / Q4_GDN_NV;
+    int hv = gh % Q4_GDN_NV;
+    int hk = hv >> 1;
+    float* S = sl->gdn_ssm_state + (size_t)gh * Q4_GDN_D * Q4_GDN_D;
+    float sk_pipe[Q4_GDN_D] __attribute__((aligned(64))) = {0};
+    for (int r = 0; r < P; ++r) {
+      q4_gdn_step_kv_replay_only(
+          S, rep->k[gi][hk][r], rep->v[gi][hv][r], rep->a[gi][hv][r], rep->b[gi][hv][r],
+          (r > 0), sk_pipe, (r + 1 < P) ? rep->k[gi][hk][r + 1] : NULL);
+    }
+  }
+  sl->gdn_rep_n = 0;
+}
+
+static inline void q4_gdn_commit_conv_shift(
+    float* cst, const float* cst_bak, const float* raw_qkv, int b0, int nc
+) {
+  const size_t row_b = (size_t)Q4_GDN_QKV * sizeof(float);
+  if (nc == 1) {
+    memcpy(cst, cst_bak, 3u * row_b);
+  } else if (nc == 2) {
+    memcpy(cst + 0 * Q4_GDN_QKV, cst_bak + 1 * Q4_GDN_QKV, 2u * row_b);
+    memcpy(cst + 2 * Q4_GDN_QKV, raw_qkv + (size_t)(b0 + 1) * Q4_GDN_QKV, row_b);
+  } else if (nc == 3) {
+    memcpy(cst + 0 * Q4_GDN_QKV, cst_bak + 2 * Q4_GDN_QKV, row_b);
+    memcpy(cst + 1 * Q4_GDN_QKV, raw_qkv + (size_t)(b0 + 1) * Q4_GDN_QKV, 2u * row_b);
+  } else {
+    memcpy(cst, raw_qkv + (size_t)(b0 + nc - 3) * Q4_GDN_QKV, 3u * row_b);
+  }
 }
 
 // Wave 73A: Vectorized AVX-512 softplus: log1p(exp(x)) = max(x, 0) + log1p(exp(-|x|)) (< 1e-6 err, ZERO libm!)
@@ -16177,6 +16311,11 @@ q4_engine_t* q4_engine_create(
   e->lm_mode = 2; // Silicon-verified: pure Zen 5 VNNI + 2MB hugepage dense_cpu = 2.17ms (47.3 tok/s B=1!)
   e->hybrid_dec_m1 = 1;
   e->hc_int8 = 1;
+  e->gdn_def_rep_enabled = 1;
+  {
+    const char* ev = getenv("HTR_GDN_DEF_REP");
+    if (ev && *ev && atoi(ev) == 0) e->gdn_def_rep_enabled = 0;
+  }
   e->use_so4_pf = 0; // Silicon-verified: i8_pf512_128 beats so4_pf512 v2 1.5x (741 vs 592 tok/s)!
 
   e->ctx = xdna_open("xdna://0?columns=8");
@@ -17752,6 +17891,7 @@ int q4_slot_reset(q4_engine_t* e, int slot_id) {
   memset(sl->ple_conv_state, 0, (size_t)Q4_PLE_STATE_LEN * Q4_HC_H * sizeof(float));
   q4_parallel_zero_nt(sl->gdn_conv_state, (size_t)Q4_N_GDN * 3 * Q4_GDN_QKV * sizeof(float));
   q4_parallel_zero_nt(sl->gdn_ssm_state,  (size_t)Q4_N_GDN * Q4_GDN_NV * Q4_GDN_D * Q4_GDN_D * sizeof(float));
+  sl->gdn_rep_n = 0;
   memset(sl->idx_raw_k,      0, (size_t)Q4_N_QSA * Q4_IDX_COMP * Q4_IDX_D * sizeof(float));
   sl->mtp_kv_len = 0;
   sl->mtp_pend_n = 0;
@@ -17971,6 +18111,7 @@ q4_snapshot_t* q4_slot_save_snapshot(
 
   memcpy(sn->ple_conv_state, sl->ple_conv_state, ple_b);
   q4_parallel_memcpy_nt(sn->gdn_conv_state, sl->gdn_conv_state, gconv_b);
+  if (sl->gdn_rep_n > 0) q4_gdn_flush_rep(e, (q4_slot_t*)sl);
   q4_parallel_memcpy_nt(sn->gdn_ssm_state,  sl->gdn_ssm_state,  gssm_b);
   memcpy(sn->idx_raw_k, sl->idx_raw_k, idx_raw_b);
   if (last_logits) memcpy(sn->last_logits, last_logits, lg_b);
@@ -18068,6 +18209,7 @@ int q4_slot_restore_snapshot(q4_engine_t* e, int slot_id, const q4_snapshot_t* s
   memcpy(sl->ple_conv_state, sn->ple_conv_state, ple_b);
   q4_parallel_memcpy_nt(sl->gdn_conv_state, sn->gdn_conv_state, gconv_b);
   q4_parallel_memcpy_nt(sl->gdn_ssm_state,  sn->gdn_ssm_state,  gssm_b);
+  sl->gdn_rep_n = 0;
   memcpy(sl->idx_raw_k, sn->idx_raw_k, idx_raw_b);
 
   const size_t comp_slot_stride = (size_t)(e->max_seq / Q4_IDX_COMP + 2) * Q4_IDX_D;
@@ -20124,6 +20266,7 @@ int q4_engine_forward(
   q4_slot_t* sl = &e->slots[slot_id];
   if (!sl->active) q4_slot_reset(e, slot_id);
   if (sl->seq_len + num_tokens > e->max_seq) return -2;
+  if (sl->gdn_rep_n > 0) q4_gdn_flush_rep(e, sl);
   e->sp_pack_layer = -1; e->sp_pack_blks = 0; e->sp_pack_slot = NULL;
   e->dense_pack_layer = -1; e->dense_pack_kv = 0; e->dense_pack_slot = NULL;
 
@@ -22652,6 +22795,8 @@ static int q4_decode_batch_fused(
                 _mm512_store_ps(k_norm[b] + i * 16, _mm512_mul_ps(kv[i], vk_inv));
               }
             }
+            q4_gdn_rep_slot_t* rep0 = (e->gdn_def_rep_enabled) ? (q4_gdn_rep_slot_t*)slots_b[0]->gdn_rep : NULL;
+            const int P_rep0 = rep0 ? slots_b[0]->gdn_rep_n : 0;
             for (int d = 0; d < 2; ++d) {
               int hv = hk * 2 + d;
               float* S = slots_b[0]->gdn_ssm_state + ssm_off + (size_t)hv * Q4_GDN_D * Q4_GDN_D;
@@ -22659,6 +22804,14 @@ static int q4_decode_batch_fused(
               float A = expf(L->gdn_A_log[hv]), dt_b = L->gdn_dt_bias[hv];
               const float* su_h = L->out_proj.su + (size_t)hv * Q4_GDN_D;
               float sk_pipe[Q4_GDN_D] __attribute__((aligned(64)));
+              if (P_rep0 > 0) {
+                for (int r = 0; r < P_rep0; ++r) {
+                  q4_gdn_step_kv_replay_only(
+                      S, rep0->k[L->gdn_idx][hk][r], rep0->v[L->gdn_idx][hv][r],
+                      rep0->a[L->gdn_idx][hv][r], rep0->b[L->gdn_idx][hv][r],
+                      (r > 0), sk_pipe, (r + 1 < P_rep0) ? rep0->k[L->gdn_idx][hk][r + 1] : k_norm[0]);
+                }
+              }
               for (int b = 0; b < B; ++b) {
                 const float* qkv = e->sc_qkvz + (size_t)b * Q4_GDN_QKVZ;
                 const float* v_raw = qkv + 4096 + hv * Q4_GDN_D;
@@ -22667,9 +22820,14 @@ static int q4_decode_batch_fused(
                 float sp = (ax > 20.0f) ? ax : log1pf(expf(ax));
                 float decay = expf(-A * sp);
                 float beta = 1.0f / (1.0f + expf(-ab_buf[b * (2 * Q4_GDN_NV) + Q4_GDN_NV + hv]));
+                if (rep0 && b > 0 && b + 1 < B) {
+                  memcpy(rep0->v[L->gdn_idx][hv][b - 1], v_raw, Q4_GDN_D * sizeof(float));
+                  rep0->a[L->gdn_idx][hv][b - 1] = decay;
+                  rep0->b[L->gdn_idx][hv][b - 1] = beta;
+                }
                 float o_head[Q4_GDN_D] __attribute__((aligned(64)));
                 q4_gdn_step_kv_ex(S, (b == 0) ? S_bak : NULL, q_norm[b], k_norm[b], v_raw, decay, beta, o_head,
-                                  (b > 0), sk_pipe, (b + 1 < B) ? k_norm[b + 1] : NULL);
+                                  (b > 0 || P_rep0 > 0), sk_pipe, (b + 1 < B) ? k_norm[b + 1] : NULL);
                 __m512 vsum = _mm512_setzero_ps(), ox[8];
                 for (int i = 0; i < 8; ++i) { ox[i] = _mm512_load_ps(o_head + i * 16); vsum = _mm512_fmadd_ps(ox[i], ox[i], vsum); }
                 __m512 vrs = _mm512_set1_ps(1.0f / sqrtf(_mm512_reduce_add_ps(vsum) / (float)Q4_GDN_D + Q4_RMS_EPS));
@@ -22687,6 +22845,10 @@ static int q4_decode_batch_fused(
                 }
                 head_amax[b][hv] = _mm512_reduce_max_ps(vmax);
               }
+            }
+            if (rep0 && B > 2) {
+              for (int b = 1; b + 1 < B; ++b)
+                memcpy(rep0->k[L->gdn_idx][hk][b - 1], k_norm[b], Q4_GDN_D * sizeof(float));
             }
           } else if (is_spec == 2) {
             if (tid == 0 && ms_step > 2)
@@ -22743,13 +22905,24 @@ static int q4_decode_batch_fused(
                 }
               }
               float* ssm_bak_base = (s == 0) ? e->spec_bak_gdn_ssm : e->mspec_bak_gdn_ssm[s];
+              q4_slot_t* sl_s = slots_b[s * ms_step];
+              q4_gdn_rep_slot_t* rep_s = (e->gdn_def_rep_enabled) ? (q4_gdn_rep_slot_t*)sl_s->gdn_rep : NULL;
+              const int P_rep_s = rep_s ? sl_s->gdn_rep_n : 0;
               for (int d = 0; d < 2; ++d) {
                 int hv = hk * 2 + d;
-                float* S = slots_b[s * ms_step]->gdn_ssm_state + ssm_off + (size_t)hv * Q4_GDN_D * Q4_GDN_D;
+                float* S = sl_s->gdn_ssm_state + ssm_off + (size_t)hv * Q4_GDN_D * Q4_GDN_D;
                 float* S_bak = ssm_bak_base + ssm_off + (size_t)hv * Q4_GDN_D * Q4_GDN_D;
                 float A = expf(L->gdn_A_log[hv]), dt_b = L->gdn_dt_bias[hv];
                 const float* su_h = L->out_proj.su + (size_t)hv * Q4_GDN_D;
                 float sk_pipe[Q4_GDN_D] __attribute__((aligned(64)));
+                if (P_rep_s > 0) {
+                  for (int r = 0; r < P_rep_s; ++r) {
+                    q4_gdn_step_kv_replay_only(
+                        S, rep_s->k[L->gdn_idx][hk][r], rep_s->v[L->gdn_idx][hv][r],
+                        rep_s->a[L->gdn_idx][hv][r], rep_s->b[L->gdn_idx][hv][r],
+                        (r > 0), sk_pipe, (r + 1 < P_rep_s) ? rep_s->k[L->gdn_idx][hk][r + 1] : k_norm[0]);
+                  }
+                }
                 for (int j = 0; j < ms_step; ++j) {
                   int b = s * ms_step + j;
                   const float* qkv = e->sc_qkvz + (size_t)b * Q4_GDN_QKVZ;
@@ -22759,9 +22932,14 @@ static int q4_decode_batch_fused(
                   float sp = (ax > 20.0f) ? ax : log1pf(expf(ax));
                   float decay = expf(-A * sp);
                   float beta = 1.0f / (1.0f + expf(-ab_buf[b * (2 * Q4_GDN_NV) + Q4_GDN_NV + hv]));
+                  if (rep_s && j > 0 && j + 1 < ms_step) {
+                    memcpy(rep_s->v[L->gdn_idx][hv][j - 1], v_raw, Q4_GDN_D * sizeof(float));
+                    rep_s->a[L->gdn_idx][hv][j - 1] = decay;
+                    rep_s->b[L->gdn_idx][hv][j - 1] = beta;
+                  }
                   float o_head[Q4_GDN_D] __attribute__((aligned(64)));
                   q4_gdn_step_kv_ex(S, (j == 0) ? S_bak : NULL, q_norm[j], k_norm[j], v_raw, decay, beta, o_head,
-                                    (j > 0), sk_pipe, (j + 1 < ms_step) ? k_norm[j + 1] : NULL);
+                                    (j > 0 || P_rep_s > 0), sk_pipe, (j + 1 < ms_step) ? k_norm[j + 1] : NULL);
                   __m512 vsum = _mm512_setzero_ps(), ox[8];
                   for (int i = 0; i < 8; ++i) { ox[i] = _mm512_load_ps(o_head + i * 16); vsum = _mm512_fmadd_ps(ox[i], ox[i], vsum); }
                   __m512 vrs = _mm512_set1_ps(1.0f / sqrtf(_mm512_reduce_add_ps(vsum) / (float)Q4_GDN_D + Q4_RMS_EPS));
@@ -22779,6 +22957,10 @@ static int q4_decode_batch_fused(
                   }
                   head_amax[b][hv] = _mm512_reduce_max_ps(vmax);
                 }
+              }
+              if (rep_s && ms_step > 2) {
+                for (int j = 1; j + 1 < ms_step; ++j)
+                  memcpy(rep_s->k[L->gdn_idx][hk][j - 1], k_norm[j], Q4_GDN_D * sizeof(float));
               }
             }
           } else {
@@ -24201,6 +24383,7 @@ int q4_engine_decode_batch(
     q4_slot_t* sl = &e->slots[sid];
     if (!sl->active) q4_slot_reset(e, sid);
     if (sl->seq_len + 1 > e->max_seq) return -2;
+    if (sl->gdn_rep_n > 0) q4_gdn_flush_rep(e, sl);
     slots_b[b] = sl;
   }
 
@@ -25195,6 +25378,7 @@ int q4_engine_prefill_batch(
     q4_slot_t* sl = &e->slots[sid];
     if (!sl->active) q4_slot_reset(e, sid);
     if (sl->seq_len + lb > e->max_seq) return -2;
+    if (sl->gdn_rep_n > 0) q4_gdn_flush_rep(e, sl);
     slots_b[b] = sl;
     offs[b] = total_M;
     total_M += lb;
@@ -25374,11 +25558,13 @@ int q4_engine_spec_verify(
       e->final_hc.down_i8 && e->final_hc.up_i8 && omp_get_max_threads() == 16) {
     q4_slot_t* slots_b[Q4_MAX_SLOTS];
     for (int m = 0; m < M; ++m) slots_b[m] = sl;
+    if (e->gdn_def_rep_enabled) q4_slot_ensure_gdn_rep(sl);
     e->spec_bak_after_m0 = 1;
     return q4_decode_batch_fused(e, slots_b, token_ids, M, logits_out, argmax_out, 1);
   }
 
   q4_ple_pre_cancel(e);
+  if (sl->gdn_rep_n > 0) q4_gdn_flush_rep(e, sl);
   e->spec_bak_after_m0 = 0;
   q4_parallel_memcpy_nt(e->spec_bak_gdn_conv, sl->gdn_conv_state, gconv_b);
   q4_parallel_memcpy_nt(e->spec_bak_gdn_ssm,  sl->gdn_ssm_state,  gssm_b);
@@ -25443,6 +25629,7 @@ int q4_engine_spec_commit(q4_engine_t* e, int slot_id, int n_commit) {
   e->total_decode_tokens += (uint64_t)n_commit;
   q4_slot_t* sl = &e->slots[slot_id];
   if (n_commit == e->spec_M) {
+    sl->gdn_rep_n = 0;
     if (e->mtp_loaded && e->mtp_enabled && e->mtp_spec_valid && n_commit > 0) {
       q4_mtp_push_target_states(e, sl, e->spec_tokens, e->mtp_spec_h, n_commit);
     }
@@ -25523,6 +25710,17 @@ int q4_engine_spec_commit(q4_engine_t* e, int slot_id, int n_commit) {
     sl->gdn_ssm_state = e->spec_bak_gdn_ssm;
     e->spec_bak_gdn_ssm = tmp_ssm;
   }
+  if (e->gdn_def_rep_enabled && e->spec_bak_after_m0) {
+    sl->gdn_rep_n = n_commit - 1;
+    #pragma omp parallel for schedule(static) num_threads(16)
+    for (int gi = 0; gi < Q4_N_GDN; ++gi) {
+      const size_t cst_off = (size_t)gi * 3 * Q4_GDN_QKV;
+      const float* raw_qkv = e->spec_gdn_qkv + (size_t)gi * Q4_MAX_VERIFY_M * Q4_GDN_QKV;
+      q4_gdn_commit_conv_shift(sl->gdn_conv_state + cst_off, e->spec_bak_gdn_conv + cst_off, raw_qkv, 0, n_commit);
+    }
+    return 0;
+  }
+  sl->gdn_rep_n = 0;
   if (n_commit == 1 && e->spec_bak_after_m0) {
     #pragma omp parallel for schedule(static) num_threads(16)
     for (int gi = 0; gi < Q4_N_GDN; ++gi) {
@@ -25691,6 +25889,7 @@ int q4_engine_spec_verify_multi_ex(
   e->mspec_step    = ms_step;
   for (int s = 0; s < B_slots; ++s) {
     q4_slot_t* sl = slots_b[s * ms_step];
+    if (e->gdn_def_rep_enabled) q4_slot_ensure_gdn_rep(sl);
     e->mspec_slot_ids[s]         = slot_ids[s];
     e->mspec_start_pos[s]        = sl->seq_len;
     for (int j = 0; j < ms_step; ++j)
@@ -25747,6 +25946,7 @@ int q4_engine_spec_commit_multi(
     const int nc = n_commits[s];
     e->total_decode_tokens += (uint64_t)nc;
     if (nc == ms_step) {
+      sl->gdn_rep_n = 0;
       if (e->mtp_loaded && e->mtp_enabled && e->mtp_spec_valid)
         q4_mtp_push_target_states(e, sl, e->mspec_tokens[s], e->mtp_spec_h + (size_t)(s * ms_step) * Q4_HC_H, ms_step);
       continue;
@@ -25821,7 +26021,12 @@ int q4_engine_spec_commit_multi(
 
     need_conv_fix[s] = nc;
     any_conv_fix = 1;
-    if (nc > 1) any_ssm_replay = 1;
+    if (e->gdn_def_rep_enabled) {
+      sl->gdn_rep_n = nc - 1;
+    } else {
+      sl->gdn_rep_n = 0;
+      if (nc > 1) any_ssm_replay = 1;
+    }
   }
 
   e->mtp_spec_valid = 0;
@@ -25832,11 +26037,13 @@ int q4_engine_spec_commit_multi(
     #pragma omp parallel for schedule(static) num_threads(16)
     for (int gi = 0; gi < Q4_N_GDN; ++gi) {
       const size_t cst_off = (size_t)gi * 3 * Q4_GDN_QKV;
+      const float* raw_qkv = e->spec_gdn_qkv + (size_t)gi * Q4_MAX_VERIFY_M * Q4_GDN_QKV;
       for (int s = 0; s < B_slots; ++s) {
-        if (!need_conv_fix[s]) continue;
+        const int nc = need_conv_fix[s];
+        if (!nc) continue;
         q4_slot_t* sl = &e->slots[slot_ids[s]];
         const float* cst_bak = ((s == 0) ? e->spec_bak_gdn_conv : e->mspec_bak_gdn_conv[s]) + cst_off;
-        memcpy(sl->gdn_conv_state + cst_off, cst_bak, (size_t)3 * Q4_GDN_QKV * sizeof(float));
+        q4_gdn_commit_conv_shift(sl->gdn_conv_state + cst_off, cst_bak, raw_qkv, s * ms_step, nc);
       }
     }
   } else if (any_ssm_replay) {
@@ -30298,6 +30505,7 @@ void q4_engine_destroy(q4_engine_t* e) {
     free(e->slots[i].ple_conv_state);
     free(e->slots[i].gdn_conv_state);
     free(e->slots[i].gdn_ssm_state);
+    free(e->slots[i].gdn_rep);
     free(e->slots[i].qsa_k_q);
     free(e->slots[i].qsa_k_sc);
     free(e->slots[i].qsa_k_sum);
