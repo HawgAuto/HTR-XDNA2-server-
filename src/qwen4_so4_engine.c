@@ -27008,6 +27008,25 @@ int q4_engine_mspec_draft_verify_k(
 
   int eff_K = K_per_slot;
 
+  // Overlap async NVMe PLE LRU-cache warming with mspec batched sync_kv + MTP drafting!
+  q4_ple_pre_cancel(e);
+  const int ms_ple_warm = (max_need_k > 0 && e->ple_ssd && e->ple_thr_alive);
+  int64_t ms_ple_p2[Q4_MSPEC_MAX_SLOTS][2];
+  int ms_ple_inflight = 0, ms_ple_sub = 0;
+  if (ms_ple_warm) {
+    for (int s = 0; s < B_slots; ++s) {
+      q4_slot_t* sl = &e->slots[slot_ids[s]];
+      ms_ple_p2[s][0] = sl->ple_prev2[0];
+      ms_ple_p2[s][1] = sl->ple_prev2[1];
+      qwen4_ple_compute_ngram_ids(&last_toks[s], 1, ms_ple_p2[s], Q4_EOS_ID,
+                                  e->ple_mults, e->ple_sizes, e->ple_offsets, e->ple_async_ids + (size_t)s * 16);
+      ms_ple_p2[s][0] = ms_ple_p2[s][1];
+      ms_ple_p2[s][1] = last_toks[s];
+    }
+    q4_ple_async_start(e, (int64_t)B_slots * 16, e->sc_ple_bf16 + (size_t)8 * Q4_PLE_DIM);
+    ms_ple_inflight = 1;
+  }
+
   // 2. Batched KV-only sync of ALL pending [0..P-2] target states across all MTP slots!
   if (max_need_k > 0) {
     for (;;) {
@@ -27061,12 +27080,27 @@ int q4_engine_mspec_draft_verify_k(
     int bak_valid[Q4_MSPEC_MAX_SLOTS] = {0, 0, 0, 0};
 
     float cum_p_b[Q4_MSPEC_MAX_SLOTS];
+    float sc_cum_s_b[Q4_MSPEC_MAX_SLOTS];
+    float sc_exp_tok_b[Q4_MSPEC_MAX_SLOTS];
+    int   n_pre_b[Q4_MSPEC_MAX_SLOTS];
     for (int s = 0; s < B_slots; ++s) {
       q4_slot_t* sl = &e->slots[slot_ids[s]];
-      base_pos[s] = sl->seq_len - 1;
-      tok_cur[s]  = last_toks[s];
-      h_cur[s]    = sl->mtp_pend_h;
-      cum_p_b[s]  = 1.0f;
+      base_pos[s]     = sl->seq_len - 1;
+      tok_cur[s]      = last_toks[s];
+      h_cur[s]        = sl->mtp_pend_h;
+      cum_p_b[s]      = 1.0f;
+      sc_cum_s_b[s]   = 1.0f;
+      sc_exp_tok_b[s] = 1.0f;
+      n_pre_b[s]      = 0;
+    }
+    const int use_pav_ms = (e->mtp_conf_mode == 2 && e->spec_cost_loaded);
+    float t_mspec = e->sc_t_g * 0.75f;
+    {
+      const char* env_t = getenv("HTR_MSPEC_T_RATIO");
+      if (env_t && *env_t) {
+        float tv = strtof(env_t, NULL);
+        if (tv > 0.5f && tv < 50.0f) t_mspec = tv;
+      }
     }
 
     for (int k = 0; k < max_need_k; ++k) {
@@ -27133,36 +27167,112 @@ int q4_engine_mspec_draft_verify_k(
         }
       }
 
-      int drop_k = 0;
-      for (int a = 0; a < n_act; ++a) {
-        int s = act_s[a];
-        if (draft_io[s * K_per_slot + k] < 0) {
-          if (e->mtp_conf_mode == 1) cum_p_b[s] *= margins[a];
-          float eff_conf = (e->mtp_conf_mode == 1) ? cum_p_b[s] : margins[a];
-          if (k > 0 && min_margin > 0.0f && eff_conf < min_margin) drop_k = 1;
+      if (use_pav_ms) {
+        int slot_to_a[Q4_MSPEC_MAX_SLOTS] = {-1, -1, -1, -1};
+        for (int a = 0; a < n_act; ++a) slot_to_a[act_s[a]] = a;
+        int stop_early = 0;
+        for (int s = 0; s < B_slots; ++s) {
+          int a = slot_to_a[s];
+          if (a >= 0 && draft_io[s * K_per_slot + k] < 0) {
+            draft_io[s * K_per_slot + k] = (int64_t)preds[a];
+            if (used_mtp_out) used_mtp_out[s]++;
+            if (preds[a] == 248046 || preds[a] == 248044) stop_early = 1;
+            int bin = (int)(margins[a] * 50.0f);
+            if (bin < 0) bin = 0; else if (bin > 49) bin = 49;
+            int st1 = (k - n_pre_b[s]) + 1;
+            if (st1 > 7) st1 = 7;
+            float p_hat = e->sc_cal_g[bin];
+            if (e->sc_abar_g[1] > 1e-6f) {
+              p_hat *= (e->sc_abar_g[st1] / e->sc_abar_g[1]);
+              if (p_hat > 1.0f) p_hat = 1.0f;
+              if (p_hat < 0.0f) p_hat = 0.0f;
+            }
+            sc_cum_s_b[s]   *= p_hat;
+            sc_exp_tok_b[s] += sc_cum_s_b[s];
+          } else {
+            n_pre_b[s]++;
+            sc_exp_tok_b[s] += sc_cum_s_b[s];
+            int64_t pt = draft_io[s * K_per_slot + k];
+            if (pt == 248046 || pt == 248044) stop_early = 1;
+          }
+          tok_cur[s] = draft_io[s * K_per_slot + k];
+        }
+        if (!stop_early && k + 1 < K_per_slot) {
+          float e_cur = 0.0f, de_nxt = 0.0f;
+          for (int s = 0; s < B_slots; ++s) {
+            e_cur += sc_exp_tok_b[s];
+            if (draft_io[s * K_per_slot + (k + 1)] >= 0) {
+              de_nxt += sc_cum_s_b[s];
+            } else {
+              int nxt_st = (k - n_pre_b[s]) + 2;
+              if (nxt_st > 7) nxt_st = 7;
+              de_nxt += sc_cum_s_b[s] * e->sc_abar_g[nxt_st];
+            }
+          }
+          float cur_rate = e_cur / (t_mspec + (float)(k + 1));
+          float nxt_rate = (e_cur + de_nxt) / (t_mspec + (float)(k + 2));
+          if (nxt_rate <= cur_rate) stop_early = 1;
+        }
+        if (stop_early) {
+          eff_K = k + 1;
+          break;
+        }
+      } else {
+        const float mm_eff = (e->mtp_conf_mode >= 1 && min_margin > 1.0f) ? 0.0f : min_margin;
+        int drop_k = 0;
+        for (int a = 0; a < n_act; ++a) {
+          int s = act_s[a];
+          if (draft_io[s * K_per_slot + k] < 0) {
+            if (e->mtp_conf_mode >= 1) cum_p_b[s] *= margins[a];
+            float eff_conf = (e->mtp_conf_mode >= 1) ? cum_p_b[s] : margins[a];
+            if (k > 0 && mm_eff > 0.0f && eff_conf < mm_eff) drop_k = 1;
+          }
+        }
+        if (drop_k) {
+          eff_K = k;
+          break;
+        }
+        int stop_early = 0;
+        for (int a = 0; a < n_act; ++a) {
+          int s = act_s[a];
+          if (draft_io[s * K_per_slot + k] < 0) {
+            draft_io[s * K_per_slot + k] = (int64_t)preds[a];
+            if (used_mtp_out) used_mtp_out[s]++;
+            float eff_conf = (e->mtp_conf_mode >= 1) ? cum_p_b[s] : margins[a];
+            if (k + 1 < K_per_slot && (preds[a] == 248046 || preds[a] == 248044 ||
+                (mm_eff > 0.0f && eff_conf < mm_eff)))
+              stop_early = 1;
+          }
+          tok_cur[s] = draft_io[s * K_per_slot + k];
+        }
+        if (stop_early) {
+          eff_K = k + 1;
+          break;
         }
       }
-      if (drop_k) {
-        eff_K = k;
-        break;
-      }
-      int stop_early = 0;
-      for (int a = 0; a < n_act; ++a) {
-        int s = act_s[a];
-        if (draft_io[s * K_per_slot + k] < 0) {
-          draft_io[s * K_per_slot + k] = (int64_t)preds[a];
-          if (used_mtp_out) used_mtp_out[s]++;
-          float eff_conf = (e->mtp_conf_mode == 1) ? cum_p_b[s] : margins[a];
-          if (k + 1 < K_per_slot && (preds[a] == 248046 || preds[a] == 248044 ||
-              (min_margin > 0.0f && eff_conf < min_margin)))
-            stop_early = 1;
+      // Non-blocking async PLE LRU warm for newly drafted step [ms_ple_sub..k] tokens across all slots
+      if (ms_ple_warm && k + 1 < max_need_k && (!ms_ple_inflight || q4_ple_async_is_idle(e))) {
+        if (ms_ple_inflight) q4_ple_async_wait(e);
+        int n_w = 0;
+        for (int s = 0; s < B_slots; ++s) {
+          for (int kk = ms_ple_sub; kk <= k; ++kk) {
+            int64_t tk = draft_io[s * K_per_slot + kk];
+            qwen4_ple_compute_ngram_ids(&tk, 1, ms_ple_p2[s], Q4_EOS_ID,
+                                        e->ple_mults, e->ple_sizes, e->ple_offsets, e->ple_async_ids + (size_t)n_w * 16);
+            ms_ple_p2[s][0] = ms_ple_p2[s][1];
+            ms_ple_p2[s][1] = tk;
+            n_w++;
+          }
         }
-        tok_cur[s] = draft_io[s * K_per_slot + k];
+        q4_ple_async_start(e, (int64_t)n_w * 16, e->sc_ple_bf16 + (size_t)8 * Q4_PLE_DIM);
+        ms_ple_inflight = 1;
+        ms_ple_sub = k + 1;
       }
-      if (stop_early) {
-        eff_K = k + 1;
-        break;
-      }
+    }
+
+    if (ms_ple_inflight) {
+      q4_ple_async_wait(e);
+      ms_ple_inflight = 0;
     }
 
     // Restore indexer for k>=1 and commit k=0 KV!
