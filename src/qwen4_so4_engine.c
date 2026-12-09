@@ -29834,7 +29834,7 @@ int q4_engine_mspec_draft_verify_ragged(
     int cap_seq = e->max_seq - sl->seq_len - 1;
     if (cap_seq < 0) return -2;
     if (mk > cap_seq) mk = cap_seq;
-    int cap_m = Q4_MAX_VERIFY_M - B_slots;
+    int cap_m = (B_slots == 2) ? 5 : (Q4_MAX_VERIFY_M - B_slots);
     if (mk > cap_m) mk = cap_m;
     max_k[s] = mk;
     if (mk > max_k_any) max_k_any = mk;
@@ -29940,7 +29940,7 @@ int q4_engine_mspec_draft_verify_ragged(
     const int use_cal = (e->mtp_conf_mode == 2 && e->spec_cost_loaded);
     const float* cal_ms  = is_sampled_ms ? e->sc_cal_s  : e->sc_cal_g;
     const float* abar_ms = is_sampled_ms ? e->sc_abar_s : e->sc_abar_g;
-    const float samp_disc = is_sampled_ms ? 0.90f : 1.0f;
+    const float samp_disc = is_sampled_ms ? 0.97f : 1.0f;
 
     for (int s = 0; s < B_slots; ++s) {
       q4_slot_t* sl = &e->slots[slot_ids[s]];
@@ -30155,7 +30155,7 @@ int q4_engine_mspec_draft_verify_ragged(
           // Post-draft pruning: NEVER drop k==0; for k>=1 only drop truly hopeless tails (<0.14)
           // so we don't discard already-drafted tokens while still freeing M<=12 budget for confident peers!
           (void)cur_batch_rate;
-          int drop_slot = (k >= 1 && new_cum < 0.14f);
+          int drop_slot = (k >= 1 && new_cum < ((B_slots == 2) ? 0.10f : 0.14f));
           if (drop_slot) {
             slot_active[s] = 0;
             continue;

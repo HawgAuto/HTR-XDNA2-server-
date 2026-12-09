@@ -793,7 +793,7 @@ class Qwen4Scheduler:
             if max(rooms) >= 2:
                 use_mtp = self.mtp_enable and self.model.mtp_enabled and self.mtp_k > 0
                 # Per-slot asymmetric K_s cap within M<=12 water-filling budget (e.g. B=4 -> K_s<=6, sum(1+K_s)<=12!)
-                k_lim_b = min(self.mtp_k, 12 - B) if use_mtp else min(3 if B == 2 else 1, 12 - B)
+                k_lim_b = min(self.mtp_k, 5 if B == 2 else (12 - B)) if use_mtp else min(3 if B == 2 else 1, 12 - B)
                 max_k_slots = [max(0, min(k_lim_b, rm - 1)) for rm in rooms]
                 k_mspec = max(max_k_slots)
                 mm_mspec = self.mtp_min_margin if (k_mspec >= 2 and use_mtp) else 0.0
