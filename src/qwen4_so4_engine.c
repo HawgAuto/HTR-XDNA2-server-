@@ -1813,6 +1813,96 @@ static inline void q4_z5_hc_up_6x4_u4(
   );
 }
 
+// Sprint 2D: Single-Pass 5x4 Inline-ASM HC Up VNNI (eliminates 2x weight read at M=5 / M=10 / M=11!)
+static inline void q4_z5_hc_up_5x4_u4(
+    const uint32_t* xp, const int8_t* wp, const int32_t* ws, int32_t* y_out
+) {
+  size_t k16_cnt = 16; // 64 k4-steps / 4 unroll
+  __asm__ __volatile__ (
+    "vpxord %%zmm8,  %%zmm8,  %%zmm8\n\t"  "vpxord %%zmm9,  %%zmm9,  %%zmm9\n\t"
+    "vpxord %%zmm10, %%zmm10, %%zmm10\n\t" "vpxord %%zmm11, %%zmm11, %%zmm11\n\t"
+    "vpxord %%zmm12, %%zmm12, %%zmm12\n\t" "vpxord %%zmm13, %%zmm13, %%zmm13\n\t"
+    "vpxord %%zmm14, %%zmm14, %%zmm14\n\t" "vpxord %%zmm15, %%zmm15, %%zmm15\n\t"
+    "vpxord %%zmm16, %%zmm16, %%zmm16\n\t" "vpxord %%zmm17, %%zmm17, %%zmm17\n\t"
+    "vpxord %%zmm18, %%zmm18, %%zmm18\n\t" "vpxord %%zmm19, %%zmm19, %%zmm19\n\t"
+    "vpxord %%zmm20, %%zmm20, %%zmm20\n\t" "vpxord %%zmm21, %%zmm21, %%zmm21\n\t"
+    "vpxord %%zmm22, %%zmm22, %%zmm22\n\t" "vpxord %%zmm23, %%zmm23, %%zmm23\n\t"
+    "vpxord %%zmm24, %%zmm24, %%zmm24\n\t" "vpxord %%zmm25, %%zmm25, %%zmm25\n\t"
+    "vpxord %%zmm26, %%zmm26, %%zmm26\n\t" "vpxord %%zmm27, %%zmm27, %%zmm27\n\t"
+    ".p2align 5\n\t"
+    "1:\n\t"
+    "vmovdqa64   0(%[wp]), %%zmm4\n\t" "vmovdqa64  64(%[wp]), %%zmm5\n\t"
+    "vmovdqa64 128(%[wp]), %%zmm6\n\t" "vmovdqa64 192(%[wp]), %%zmm7\n\t"
+    "vpbroadcastd    0(%[xp]), %%zmm0\n\t" "vpbroadcastd  256(%[xp]), %%zmm1\n\t" "vpbroadcastd  512(%[xp]), %%zmm2\n\t"
+    "vpdpbusd %%zmm4, %%zmm0, %%zmm8\n\t"  "vpdpbusd %%zmm5, %%zmm0, %%zmm9\n\t"  "vpdpbusd %%zmm6, %%zmm0, %%zmm10\n\t" "vpdpbusd %%zmm7, %%zmm0, %%zmm11\n\t"
+    "vpdpbusd %%zmm4, %%zmm1, %%zmm12\n\t" "vpdpbusd %%zmm5, %%zmm1, %%zmm13\n\t" "vpdpbusd %%zmm6, %%zmm1, %%zmm14\n\t" "vpdpbusd %%zmm7, %%zmm1, %%zmm15\n\t"
+    "vpdpbusd %%zmm4, %%zmm2, %%zmm16\n\t" "vpdpbusd %%zmm5, %%zmm2, %%zmm17\n\t" "vpdpbusd %%zmm6, %%zmm2, %%zmm18\n\t" "vpdpbusd %%zmm7, %%zmm2, %%zmm19\n\t"
+    "vpbroadcastd  768(%[xp]), %%zmm0\n\t" "vpbroadcastd 1024(%[xp]), %%zmm1\n\t"
+    "vpdpbusd %%zmm4, %%zmm0, %%zmm20\n\t" "vpdpbusd %%zmm5, %%zmm0, %%zmm21\n\t" "vpdpbusd %%zmm6, %%zmm0, %%zmm22\n\t" "vpdpbusd %%zmm7, %%zmm0, %%zmm23\n\t"
+    "vpdpbusd %%zmm4, %%zmm1, %%zmm24\n\t" "vpdpbusd %%zmm5, %%zmm1, %%zmm25\n\t" "vpdpbusd %%zmm6, %%zmm1, %%zmm26\n\t" "vpdpbusd %%zmm7, %%zmm1, %%zmm27\n\t"
+    "vmovdqa64 256(%[wp]), %%zmm4\n\t" "vmovdqa64 320(%[wp]), %%zmm5\n\t"
+    "vmovdqa64 384(%[wp]), %%zmm6\n\t" "vmovdqa64 448(%[wp]), %%zmm7\n\t"
+    "vpbroadcastd    4(%[xp]), %%zmm0\n\t" "vpbroadcastd  260(%[xp]), %%zmm1\n\t" "vpbroadcastd  516(%[xp]), %%zmm2\n\t"
+    "vpdpbusd %%zmm4, %%zmm0, %%zmm8\n\t"  "vpdpbusd %%zmm5, %%zmm0, %%zmm9\n\t"  "vpdpbusd %%zmm6, %%zmm0, %%zmm10\n\t" "vpdpbusd %%zmm7, %%zmm0, %%zmm11\n\t"
+    "vpdpbusd %%zmm4, %%zmm1, %%zmm12\n\t" "vpdpbusd %%zmm5, %%zmm1, %%zmm13\n\t" "vpdpbusd %%zmm6, %%zmm1, %%zmm14\n\t" "vpdpbusd %%zmm7, %%zmm1, %%zmm15\n\t"
+    "vpdpbusd %%zmm4, %%zmm2, %%zmm16\n\t" "vpdpbusd %%zmm5, %%zmm2, %%zmm17\n\t" "vpdpbusd %%zmm6, %%zmm2, %%zmm18\n\t" "vpdpbusd %%zmm7, %%zmm2, %%zmm19\n\t"
+    "vpbroadcastd  772(%[xp]), %%zmm0\n\t" "vpbroadcastd 1028(%[xp]), %%zmm1\n\t"
+    "vpdpbusd %%zmm4, %%zmm0, %%zmm20\n\t" "vpdpbusd %%zmm5, %%zmm0, %%zmm21\n\t" "vpdpbusd %%zmm6, %%zmm0, %%zmm22\n\t" "vpdpbusd %%zmm7, %%zmm0, %%zmm23\n\t"
+    "vpdpbusd %%zmm4, %%zmm1, %%zmm24\n\t" "vpdpbusd %%zmm5, %%zmm1, %%zmm25\n\t" "vpdpbusd %%zmm6, %%zmm1, %%zmm26\n\t" "vpdpbusd %%zmm7, %%zmm1, %%zmm27\n\t"
+    "vmovdqa64 512(%[wp]), %%zmm4\n\t" "vmovdqa64 576(%[wp]), %%zmm5\n\t"
+    "vmovdqa64 640(%[wp]), %%zmm6\n\t" "vmovdqa64 704(%[wp]), %%zmm7\n\t"
+    "vpbroadcastd    8(%[xp]), %%zmm0\n\t" "vpbroadcastd  264(%[xp]), %%zmm1\n\t" "vpbroadcastd  520(%[xp]), %%zmm2\n\t"
+    "vpdpbusd %%zmm4, %%zmm0, %%zmm8\n\t"  "vpdpbusd %%zmm5, %%zmm0, %%zmm9\n\t"  "vpdpbusd %%zmm6, %%zmm0, %%zmm10\n\t" "vpdpbusd %%zmm7, %%zmm0, %%zmm11\n\t"
+    "vpdpbusd %%zmm4, %%zmm1, %%zmm12\n\t" "vpdpbusd %%zmm5, %%zmm1, %%zmm13\n\t" "vpdpbusd %%zmm6, %%zmm1, %%zmm14\n\t" "vpdpbusd %%zmm7, %%zmm1, %%zmm15\n\t"
+    "vpdpbusd %%zmm4, %%zmm2, %%zmm16\n\t" "vpdpbusd %%zmm5, %%zmm2, %%zmm17\n\t" "vpdpbusd %%zmm6, %%zmm2, %%zmm18\n\t" "vpdpbusd %%zmm7, %%zmm2, %%zmm19\n\t"
+    "vpbroadcastd  776(%[xp]), %%zmm0\n\t" "vpbroadcastd 1032(%[xp]), %%zmm1\n\t"
+    "vpdpbusd %%zmm4, %%zmm0, %%zmm20\n\t" "vpdpbusd %%zmm5, %%zmm0, %%zmm21\n\t" "vpdpbusd %%zmm6, %%zmm0, %%zmm22\n\t" "vpdpbusd %%zmm7, %%zmm0, %%zmm23\n\t"
+    "vpdpbusd %%zmm4, %%zmm1, %%zmm24\n\t" "vpdpbusd %%zmm5, %%zmm1, %%zmm25\n\t" "vpdpbusd %%zmm6, %%zmm1, %%zmm26\n\t" "vpdpbusd %%zmm7, %%zmm1, %%zmm27\n\t"
+    "vmovdqa64 768(%[wp]), %%zmm4\n\t" "vmovdqa64 832(%[wp]), %%zmm5\n\t"
+    "vmovdqa64 896(%[wp]), %%zmm6\n\t" "vmovdqa64 960(%[wp]), %%zmm7\n\t"
+    "vpbroadcastd   12(%[xp]), %%zmm0\n\t" "vpbroadcastd  268(%[xp]), %%zmm1\n\t" "vpbroadcastd  524(%[xp]), %%zmm2\n\t"
+    "vpdpbusd %%zmm4, %%zmm0, %%zmm8\n\t"  "vpdpbusd %%zmm5, %%zmm0, %%zmm9\n\t"  "vpdpbusd %%zmm6, %%zmm0, %%zmm10\n\t" "vpdpbusd %%zmm7, %%zmm0, %%zmm11\n\t"
+    "vpdpbusd %%zmm4, %%zmm1, %%zmm12\n\t" "vpdpbusd %%zmm5, %%zmm1, %%zmm13\n\t" "vpdpbusd %%zmm6, %%zmm1, %%zmm14\n\t" "vpdpbusd %%zmm7, %%zmm1, %%zmm15\n\t"
+    "vpdpbusd %%zmm4, %%zmm2, %%zmm16\n\t" "vpdpbusd %%zmm5, %%zmm2, %%zmm17\n\t" "vpdpbusd %%zmm6, %%zmm2, %%zmm18\n\t" "vpdpbusd %%zmm7, %%zmm2, %%zmm19\n\t"
+    "vpbroadcastd  780(%[xp]), %%zmm0\n\t" "vpbroadcastd 1036(%[xp]), %%zmm1\n\t"
+    "vpdpbusd %%zmm4, %%zmm0, %%zmm20\n\t" "vpdpbusd %%zmm5, %%zmm0, %%zmm21\n\t" "vpdpbusd %%zmm6, %%zmm0, %%zmm22\n\t" "vpdpbusd %%zmm7, %%zmm0, %%zmm23\n\t"
+    "vpdpbusd %%zmm4, %%zmm1, %%zmm24\n\t" "vpdpbusd %%zmm5, %%zmm1, %%zmm25\n\t" "vpdpbusd %%zmm6, %%zmm1, %%zmm26\n\t" "vpdpbusd %%zmm7, %%zmm1, %%zmm27\n\t"
+    "add $1024, %[wp]\n\t"
+    "add $16, %[xp]\n\t"
+    "dec %[kc]\n\t"
+    "jnz 1b\n\t"
+    "vpslld $7,   0(%[ws]), %%zmm4\n\t" "vpslld $7,  64(%[ws]), %%zmm5\n\t"
+    "vpslld $7, 128(%[ws]), %%zmm6\n\t" "vpslld $7, 192(%[ws]), %%zmm7\n\t"
+    "vpsubd %%zmm4, %%zmm8,  %%zmm8\n\t"  "vmovdqa32 %%zmm8,     0(%[y])\n\t"
+    "vpsubd %%zmm5, %%zmm9,  %%zmm9\n\t"  "vmovdqa32 %%zmm9,    64(%[y])\n\t"
+    "vpsubd %%zmm6, %%zmm10, %%zmm10\n\t" "vmovdqa32 %%zmm10,  128(%[y])\n\t"
+    "vpsubd %%zmm7, %%zmm11, %%zmm11\n\t" "vmovdqa32 %%zmm11,  192(%[y])\n\t"
+    "vpsubd %%zmm4, %%zmm12, %%zmm12\n\t" "vmovdqa32 %%zmm12,  256(%[y])\n\t"
+    "vpsubd %%zmm5, %%zmm13, %%zmm13\n\t" "vmovdqa32 %%zmm13,  320(%[y])\n\t"
+    "vpsubd %%zmm6, %%zmm14, %%zmm14\n\t" "vmovdqa32 %%zmm14,  384(%[y])\n\t"
+    "vpsubd %%zmm7, %%zmm15, %%zmm15\n\t" "vmovdqa32 %%zmm15,  448(%[y])\n\t"
+    "vpsubd %%zmm4, %%zmm16, %%zmm16\n\t" "vmovdqa32 %%zmm16,  512(%[y])\n\t"
+    "vpsubd %%zmm5, %%zmm17, %%zmm17\n\t" "vmovdqa32 %%zmm17,  576(%[y])\n\t"
+    "vpsubd %%zmm6, %%zmm18, %%zmm18\n\t" "vmovdqa32 %%zmm18,  640(%[y])\n\t"
+    "vpsubd %%zmm7, %%zmm19, %%zmm19\n\t" "vmovdqa32 %%zmm19,  704(%[y])\n\t"
+    "vpsubd %%zmm4, %%zmm20, %%zmm20\n\t" "vmovdqa32 %%zmm20,  768(%[y])\n\t"
+    "vpsubd %%zmm5, %%zmm21, %%zmm21\n\t" "vmovdqa32 %%zmm21,  832(%[y])\n\t"
+    "vpsubd %%zmm6, %%zmm22, %%zmm22\n\t" "vmovdqa32 %%zmm22,  896(%[y])\n\t"
+    "vpsubd %%zmm7, %%zmm23, %%zmm23\n\t" "vmovdqa32 %%zmm23,  960(%[y])\n\t"
+    "vpsubd %%zmm4, %%zmm24, %%zmm24\n\t" "vmovdqa32 %%zmm24, 1024(%[y])\n\t"
+    "vpsubd %%zmm5, %%zmm25, %%zmm25\n\t" "vmovdqa32 %%zmm25, 1088(%[y])\n\t"
+    "vpsubd %%zmm6, %%zmm26, %%zmm26\n\t" "vmovdqa32 %%zmm26, 1152(%[y])\n\t"
+    "vpsubd %%zmm7, %%zmm27, %%zmm27\n\t" "vmovdqa32 %%zmm27, 1216(%[y])\n\t"
+    : [xp]"+r"(xp), [wp]"+r"(wp), [kc]"+r"(k16_cnt)
+    : [ws]"r"(ws), [y]"r"(y_out)
+    : "zmm0","zmm1","zmm2","zmm4","zmm5","zmm6","zmm7",
+      "zmm8","zmm9","zmm10","zmm11","zmm12","zmm13","zmm14","zmm15",
+      "zmm16","zmm17","zmm18","zmm19","zmm20","zmm21","zmm22","zmm23",
+      "zmm24","zmm25","zmm26","zmm27",
+      "cc","memory"
+  );
+}
+
 static inline void q4_z5_hc_up_4x4_u4(
     const uint32_t* xp, const int8_t* wp, const int32_t* ws, int32_t* y_out
 ) {
@@ -1991,6 +2081,96 @@ static inline void q4_z5_hc_down_6x4_u4(
       "zmm8","zmm9","zmm10","zmm11","zmm12","zmm13","zmm14","zmm15",
       "zmm16","zmm17","zmm18","zmm19","zmm20","zmm21","zmm22","zmm23",
       "zmm24","zmm25","zmm26","zmm27","zmm28","zmm29","zmm30","zmm31",
+      "cc","memory"
+  );
+}
+
+// Sprint 2D: Single-Pass 5x4 Inline-ASM HC Down VNNI (eliminates 2x 128 KiB weight read at M=5 / M=10 / M=11!)
+static inline void q4_z5_hc_down_5x4_u4(
+    const uint8_t* xp, const int8_t* wp, const int32_t* ws, int32_t* y_out
+) {
+  size_t k16_cnt = 128; // 512 k4-steps / 4 unroll
+  __asm__ __volatile__ (
+    "vpxord %%zmm8,  %%zmm8,  %%zmm8\n\t"  "vpxord %%zmm9,  %%zmm9,  %%zmm9\n\t"
+    "vpxord %%zmm10, %%zmm10, %%zmm10\n\t" "vpxord %%zmm11, %%zmm11, %%zmm11\n\t"
+    "vpxord %%zmm12, %%zmm12, %%zmm12\n\t" "vpxord %%zmm13, %%zmm13, %%zmm13\n\t"
+    "vpxord %%zmm14, %%zmm14, %%zmm14\n\t" "vpxord %%zmm15, %%zmm15, %%zmm15\n\t"
+    "vpxord %%zmm16, %%zmm16, %%zmm16\n\t" "vpxord %%zmm17, %%zmm17, %%zmm17\n\t"
+    "vpxord %%zmm18, %%zmm18, %%zmm18\n\t" "vpxord %%zmm19, %%zmm19, %%zmm19\n\t"
+    "vpxord %%zmm20, %%zmm20, %%zmm20\n\t" "vpxord %%zmm21, %%zmm21, %%zmm21\n\t"
+    "vpxord %%zmm22, %%zmm22, %%zmm22\n\t" "vpxord %%zmm23, %%zmm23, %%zmm23\n\t"
+    "vpxord %%zmm24, %%zmm24, %%zmm24\n\t" "vpxord %%zmm25, %%zmm25, %%zmm25\n\t"
+    "vpxord %%zmm26, %%zmm26, %%zmm26\n\t" "vpxord %%zmm27, %%zmm27, %%zmm27\n\t"
+    ".p2align 5\n\t"
+    "1:\n\t"
+    "vmovdqa64   0(%[wp]), %%zmm4\n\t" "vmovdqa64  64(%[wp]), %%zmm5\n\t"
+    "vmovdqa64 128(%[wp]), %%zmm6\n\t" "vmovdqa64 192(%[wp]), %%zmm7\n\t"
+    "vpbroadcastd     0(%[xp]), %%zmm0\n\t" "vpbroadcastd  2112(%[xp]), %%zmm1\n\t" "vpbroadcastd  4224(%[xp]), %%zmm2\n\t"
+    "vpdpbusd %%zmm4, %%zmm0, %%zmm8\n\t"  "vpdpbusd %%zmm5, %%zmm0, %%zmm9\n\t"  "vpdpbusd %%zmm6, %%zmm0, %%zmm10\n\t" "vpdpbusd %%zmm7, %%zmm0, %%zmm11\n\t"
+    "vpdpbusd %%zmm4, %%zmm1, %%zmm12\n\t" "vpdpbusd %%zmm5, %%zmm1, %%zmm13\n\t" "vpdpbusd %%zmm6, %%zmm1, %%zmm14\n\t" "vpdpbusd %%zmm7, %%zmm1, %%zmm15\n\t"
+    "vpdpbusd %%zmm4, %%zmm2, %%zmm16\n\t" "vpdpbusd %%zmm5, %%zmm2, %%zmm17\n\t" "vpdpbusd %%zmm6, %%zmm2, %%zmm18\n\t" "vpdpbusd %%zmm7, %%zmm2, %%zmm19\n\t"
+    "vpbroadcastd  6336(%[xp]), %%zmm0\n\t" "vpbroadcastd  8448(%[xp]), %%zmm1\n\t"
+    "vpdpbusd %%zmm4, %%zmm0, %%zmm20\n\t" "vpdpbusd %%zmm5, %%zmm0, %%zmm21\n\t" "vpdpbusd %%zmm6, %%zmm0, %%zmm22\n\t" "vpdpbusd %%zmm7, %%zmm0, %%zmm23\n\t"
+    "vpdpbusd %%zmm4, %%zmm1, %%zmm24\n\t" "vpdpbusd %%zmm5, %%zmm1, %%zmm25\n\t" "vpdpbusd %%zmm6, %%zmm1, %%zmm26\n\t" "vpdpbusd %%zmm7, %%zmm1, %%zmm27\n\t"
+    "vmovdqa64 256(%[wp]), %%zmm4\n\t" "vmovdqa64 320(%[wp]), %%zmm5\n\t"
+    "vmovdqa64 384(%[wp]), %%zmm6\n\t" "vmovdqa64 448(%[wp]), %%zmm7\n\t"
+    "vpbroadcastd     4(%[xp]), %%zmm0\n\t" "vpbroadcastd  2116(%[xp]), %%zmm1\n\t" "vpbroadcastd  4228(%[xp]), %%zmm2\n\t"
+    "vpdpbusd %%zmm4, %%zmm0, %%zmm8\n\t"  "vpdpbusd %%zmm5, %%zmm0, %%zmm9\n\t"  "vpdpbusd %%zmm6, %%zmm0, %%zmm10\n\t" "vpdpbusd %%zmm7, %%zmm0, %%zmm11\n\t"
+    "vpdpbusd %%zmm4, %%zmm1, %%zmm12\n\t" "vpdpbusd %%zmm5, %%zmm1, %%zmm13\n\t" "vpdpbusd %%zmm6, %%zmm1, %%zmm14\n\t" "vpdpbusd %%zmm7, %%zmm1, %%zmm15\n\t"
+    "vpdpbusd %%zmm4, %%zmm2, %%zmm16\n\t" "vpdpbusd %%zmm5, %%zmm2, %%zmm17\n\t" "vpdpbusd %%zmm6, %%zmm2, %%zmm18\n\t" "vpdpbusd %%zmm7, %%zmm2, %%zmm19\n\t"
+    "vpbroadcastd  6340(%[xp]), %%zmm0\n\t" "vpbroadcastd  8452(%[xp]), %%zmm1\n\t"
+    "vpdpbusd %%zmm4, %%zmm0, %%zmm20\n\t" "vpdpbusd %%zmm5, %%zmm0, %%zmm21\n\t" "vpdpbusd %%zmm6, %%zmm0, %%zmm22\n\t" "vpdpbusd %%zmm7, %%zmm0, %%zmm23\n\t"
+    "vpdpbusd %%zmm4, %%zmm1, %%zmm24\n\t" "vpdpbusd %%zmm5, %%zmm1, %%zmm25\n\t" "vpdpbusd %%zmm6, %%zmm1, %%zmm26\n\t" "vpdpbusd %%zmm7, %%zmm1, %%zmm27\n\t"
+    "vmovdqa64 512(%[wp]), %%zmm4\n\t" "vmovdqa64 576(%[wp]), %%zmm5\n\t"
+    "vmovdqa64 640(%[wp]), %%zmm6\n\t" "vmovdqa64 704(%[wp]), %%zmm7\n\t"
+    "vpbroadcastd     8(%[xp]), %%zmm0\n\t" "vpbroadcastd  2120(%[xp]), %%zmm1\n\t" "vpbroadcastd  4232(%[xp]), %%zmm2\n\t"
+    "vpdpbusd %%zmm4, %%zmm0, %%zmm8\n\t"  "vpdpbusd %%zmm5, %%zmm0, %%zmm9\n\t"  "vpdpbusd %%zmm6, %%zmm0, %%zmm10\n\t" "vpdpbusd %%zmm7, %%zmm0, %%zmm11\n\t"
+    "vpdpbusd %%zmm4, %%zmm1, %%zmm12\n\t" "vpdpbusd %%zmm5, %%zmm1, %%zmm13\n\t" "vpdpbusd %%zmm6, %%zmm1, %%zmm14\n\t" "vpdpbusd %%zmm7, %%zmm1, %%zmm15\n\t"
+    "vpdpbusd %%zmm4, %%zmm2, %%zmm16\n\t" "vpdpbusd %%zmm5, %%zmm2, %%zmm17\n\t" "vpdpbusd %%zmm6, %%zmm2, %%zmm18\n\t" "vpdpbusd %%zmm7, %%zmm2, %%zmm19\n\t"
+    "vpbroadcastd  6344(%[xp]), %%zmm0\n\t" "vpbroadcastd  8456(%[xp]), %%zmm1\n\t"
+    "vpdpbusd %%zmm4, %%zmm0, %%zmm20\n\t" "vpdpbusd %%zmm5, %%zmm0, %%zmm21\n\t" "vpdpbusd %%zmm6, %%zmm0, %%zmm22\n\t" "vpdpbusd %%zmm7, %%zmm0, %%zmm23\n\t"
+    "vpdpbusd %%zmm4, %%zmm1, %%zmm24\n\t" "vpdpbusd %%zmm5, %%zmm1, %%zmm25\n\t" "vpdpbusd %%zmm6, %%zmm1, %%zmm26\n\t" "vpdpbusd %%zmm7, %%zmm1, %%zmm27\n\t"
+    "vmovdqa64 768(%[wp]), %%zmm4\n\t" "vmovdqa64 832(%[wp]), %%zmm5\n\t"
+    "vmovdqa64 896(%[wp]), %%zmm6\n\t" "vmovdqa64 960(%[wp]), %%zmm7\n\t"
+    "vpbroadcastd    12(%[xp]), %%zmm0\n\t" "vpbroadcastd  2124(%[xp]), %%zmm1\n\t" "vpbroadcastd  4236(%[xp]), %%zmm2\n\t"
+    "vpdpbusd %%zmm4, %%zmm0, %%zmm8\n\t"  "vpdpbusd %%zmm5, %%zmm0, %%zmm9\n\t"  "vpdpbusd %%zmm6, %%zmm0, %%zmm10\n\t" "vpdpbusd %%zmm7, %%zmm0, %%zmm11\n\t"
+    "vpdpbusd %%zmm4, %%zmm1, %%zmm12\n\t" "vpdpbusd %%zmm5, %%zmm1, %%zmm13\n\t" "vpdpbusd %%zmm6, %%zmm1, %%zmm14\n\t" "vpdpbusd %%zmm7, %%zmm1, %%zmm15\n\t"
+    "vpdpbusd %%zmm4, %%zmm2, %%zmm16\n\t" "vpdpbusd %%zmm5, %%zmm2, %%zmm17\n\t" "vpdpbusd %%zmm6, %%zmm2, %%zmm18\n\t" "vpdpbusd %%zmm7, %%zmm2, %%zmm19\n\t"
+    "vpbroadcastd  6348(%[xp]), %%zmm0\n\t" "vpbroadcastd  8460(%[xp]), %%zmm1\n\t"
+    "vpdpbusd %%zmm4, %%zmm0, %%zmm20\n\t" "vpdpbusd %%zmm5, %%zmm0, %%zmm21\n\t" "vpdpbusd %%zmm6, %%zmm0, %%zmm22\n\t" "vpdpbusd %%zmm7, %%zmm0, %%zmm23\n\t"
+    "vpdpbusd %%zmm4, %%zmm1, %%zmm24\n\t" "vpdpbusd %%zmm5, %%zmm1, %%zmm25\n\t" "vpdpbusd %%zmm6, %%zmm1, %%zmm26\n\t" "vpdpbusd %%zmm7, %%zmm1, %%zmm27\n\t"
+    "add $1024, %[wp]\n\t"
+    "add $16, %[xp]\n\t"
+    "dec %[kc]\n\t"
+    "jnz 1b\n\t"
+    "vpslld $7,   0(%[ws]), %%zmm4\n\t" "vpslld $7,  64(%[ws]), %%zmm5\n\t"
+    "vpslld $7, 128(%[ws]), %%zmm6\n\t" "vpslld $7, 192(%[ws]), %%zmm7\n\t"
+    "vpsubd %%zmm4, %%zmm8,  %%zmm8\n\t"  "vmovdqa32 %%zmm8,     0(%[y])\n\t"
+    "vpsubd %%zmm5, %%zmm9,  %%zmm9\n\t"  "vmovdqa32 %%zmm9,    64(%[y])\n\t"
+    "vpsubd %%zmm6, %%zmm10, %%zmm10\n\t" "vmovdqa32 %%zmm10,  128(%[y])\n\t"
+    "vpsubd %%zmm7, %%zmm11, %%zmm11\n\t" "vmovdqa32 %%zmm11,  192(%[y])\n\t"
+    "vpsubd %%zmm4, %%zmm12, %%zmm12\n\t" "vmovdqa32 %%zmm12,  256(%[y])\n\t"
+    "vpsubd %%zmm5, %%zmm13, %%zmm13\n\t" "vmovdqa32 %%zmm13,  320(%[y])\n\t"
+    "vpsubd %%zmm6, %%zmm14, %%zmm14\n\t" "vmovdqa32 %%zmm14,  384(%[y])\n\t"
+    "vpsubd %%zmm7, %%zmm15, %%zmm15\n\t" "vmovdqa32 %%zmm15,  448(%[y])\n\t"
+    "vpsubd %%zmm4, %%zmm16, %%zmm16\n\t" "vmovdqa32 %%zmm16,  512(%[y])\n\t"
+    "vpsubd %%zmm5, %%zmm17, %%zmm17\n\t" "vmovdqa32 %%zmm17,  576(%[y])\n\t"
+    "vpsubd %%zmm6, %%zmm18, %%zmm18\n\t" "vmovdqa32 %%zmm18,  640(%[y])\n\t"
+    "vpsubd %%zmm7, %%zmm19, %%zmm19\n\t" "vmovdqa32 %%zmm19,  704(%[y])\n\t"
+    "vpsubd %%zmm4, %%zmm20, %%zmm20\n\t" "vmovdqa32 %%zmm20,  768(%[y])\n\t"
+    "vpsubd %%zmm5, %%zmm21, %%zmm21\n\t" "vmovdqa32 %%zmm21,  832(%[y])\n\t"
+    "vpsubd %%zmm6, %%zmm22, %%zmm22\n\t" "vmovdqa32 %%zmm22,  896(%[y])\n\t"
+    "vpsubd %%zmm7, %%zmm23, %%zmm23\n\t" "vmovdqa32 %%zmm23,  960(%[y])\n\t"
+    "vpsubd %%zmm4, %%zmm24, %%zmm24\n\t" "vmovdqa32 %%zmm24, 1024(%[y])\n\t"
+    "vpsubd %%zmm5, %%zmm25, %%zmm25\n\t" "vmovdqa32 %%zmm25, 1088(%[y])\n\t"
+    "vpsubd %%zmm6, %%zmm26, %%zmm26\n\t" "vmovdqa32 %%zmm26, 1152(%[y])\n\t"
+    "vpsubd %%zmm7, %%zmm27, %%zmm27\n\t" "vmovdqa32 %%zmm27, 1216(%[y])\n\t"
+    : [xp]"+r"(xp), [wp]"+r"(wp), [kc]"+r"(k16_cnt)
+    : [ws]"r"(ws), [y]"r"(y_out)
+    : "zmm0","zmm1","zmm2","zmm4","zmm5","zmm6","zmm7",
+      "zmm8","zmm9","zmm10","zmm11","zmm12","zmm13","zmm14","zmm15",
+      "zmm16","zmm17","zmm18","zmm19","zmm20","zmm21","zmm22","zmm23",
+      "zmm24","zmm25","zmm26","zmm27",
       "cc","memory"
   );
 }
@@ -2346,9 +2526,12 @@ static inline void q4_i8_hc_down4_mc_c(
   for (int dm0 = 0; dm0 < mc; ) {
     int rem = mc - dm0;
     int step;
-    if (rem >= 6 && rem != 8) {
+    if (rem >= 6 && rem != 8 && rem != 9 && rem != 10) {
       q4_z5_hc_down_6x4_u4(xc_u8_pad + (size_t)dm0 * Q4_HC_XU8_S, wp, ws, &tmp[0][0][0]);
       step = 6;
+    } else if (rem == 5 || rem == 9 || rem == 10) {
+      q4_z5_hc_down_5x4_u4(xc_u8_pad + (size_t)dm0 * Q4_HC_XU8_S, wp, ws, &tmp[0][0][0]);
+      step = 5;
     } else if (rem >= 4) {
       q4_z5_hc_down_4x4_u4(xc_u8_pad + (size_t)dm0 * Q4_HC_XU8_S, wp, ws, &tmp[0][0][0]);
       step = 4;
@@ -2990,6 +3173,7 @@ typedef struct q4_engine {
   float*   lm_scr_sx;        // [Q4_MAX_VERIFY_M * 16]
   int32_t* lm_scr_xsum;      // [Q4_MAX_VERIFY_M * 16]
   float*   lm_scr_bmax;      // [Q4_MAX_VERIFY_M * Q4_LM_SCR_NBLK]
+  float*   lm_scr_bsum;      // [Q4_MAX_VERIFY_M * Q4_LM_SCR_NBLK] per-block exp(z - bmax) sum for MTP p1
   uint64_t lm_scr_hmask[32]; // 2048-bit block selection mask
   uint16_t lm_scr_hlist[Q4_LM_SCR_NBLK];
   int      lm_scr_nhit;
@@ -3000,6 +3184,8 @@ typedef struct q4_engine {
   float    lm_scr_min_gap;
   int      lm_scr_unif;
   int      lm_scr_tail_coarse;
+  int      mtp_lm_scr_enabled; // Reuse 2-bit lm_scr_data for MTP draft LM head (HTR_MTP_LM_SCREEN=1, 0 B extra RAM)
+  int      mtp_lm_scr_k;       // Top-K exact 5-bit blocks per draft token (default 8 -> 1,024 rows)
   uint64_t lm_scr_calls;
   uint64_t lm_scr_fallbacks;
   uint64_t lm_scr_blocks_sum;
@@ -7884,14 +8070,14 @@ static inline void q4_hc_up_mix_blk_ex(
   const __m512 wsc2 = _mm512_loadu_ps(hc->up_sc + (nb * Q4_HC + 2) * 16);
   const __m512 wsc3 = _mm512_loadu_ps(hc->up_sc + (nb * Q4_HC + 3) * 16);
   const int8_t* w_next = ((nb & 7) != 7) ? (w_base + (size_t)Q4_HC * (size_t)k4_cnt * 64) : NULL;
-  for (; m0 + 6 <= cnt && (cnt - m0) != 8; m0 += 6) {
+  for (; m0 + 6 <= cnt && (cnt - m0) != 8 && (cnt - m0) != 9 && (cnt - m0) != 10; m0 += 6) {
     int32_t y_tmp[6][4][16] __attribute__((aligned(64)));
     q4_z5_hc_up_6x4_u4(D_u32 + (size_t)m0 * k4_cnt, w_base, ws_base, &y_tmp[0][0][0]);
     const int pf_this = (w_next && (m0 + 6 >= cnt));
     for (int t = 0; t < 6; ++t) {
       if (pf_this && t < 4) {
         const char* pfn = (const char*)(w_next + (size_t)t * 4096);
-        if (cnt <= 12) {
+        if (cnt <= 6) {
           for (int off = 0; off < 4096; off += 64) _mm_prefetch(pfn + off, _MM_HINT_NTA);
         } else {
           for (int off = 0; off < 4096; off += 64) _mm_prefetch(pfn + off, _MM_HINT_T0);
@@ -7911,6 +8097,33 @@ static inline void q4_hc_up_mix_blk_ex(
       Q4_HC_STORE(mi, acc);
     }
   }
+  for (; (cnt - m0) == 5 || (cnt - m0) == 9 || (cnt - m0) == 10; m0 += 5) {
+    int32_t y_tmp[5][4][16] __attribute__((aligned(64)));
+    q4_z5_hc_up_5x4_u4(D_u32 + (size_t)m0 * k4_cnt, w_base, ws_base, &y_tmp[0][0][0]);
+    const int pf_this = (w_next && (m0 + 5 >= cnt));
+    for (int t = 0; t < 5; ++t) {
+      if (pf_this && t < 4) {
+        const char* pfn = (const char*)(w_next + (size_t)t * 4096);
+        if (cnt <= 6) {
+          for (int off = 0; off < 4096; off += 64) _mm_prefetch(pfn + off, _MM_HINT_NTA);
+        } else {
+          for (int off = 0; off < 4096; off += 64) _mm_prefetch(pfn + off, _MM_HINT_T0);
+        }
+      }
+      int mi = m0 + t;
+      __m512 vsx = _mm512_set1_ps(sx_d[mi]);
+      const float* hnm = Hn_base + (size_t)mi * Q4_HC_H + i0;
+      __m512 sg0 = q4_fast_sigmoid_avx512(_mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_load_si512(y_tmp[t][0])), _mm512_mul_ps(wsc0, vsx)));
+      __m512 sg1 = q4_fast_sigmoid_avx512(_mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_load_si512(y_tmp[t][1])), _mm512_mul_ps(wsc1, vsx)));
+      __m512 sg2 = q4_fast_sigmoid_avx512(_mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_load_si512(y_tmp[t][2])), _mm512_mul_ps(wsc2, vsx)));
+      __m512 sg3 = q4_fast_sigmoid_avx512(_mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_load_si512(y_tmp[t][3])), _mm512_mul_ps(wsc3, vsx)));
+      __m512 acc = _mm512_mul_ps(sg0, _mm512_loadu_ps(hnm + 0 * Q4_H));
+      acc = _mm512_fmadd_ps(sg1, _mm512_loadu_ps(hnm + 1 * Q4_H), acc);
+      acc = _mm512_fmadd_ps(sg2, _mm512_loadu_ps(hnm + 2 * Q4_H), acc);
+      acc = _mm512_fmadd_ps(sg3, _mm512_loadu_ps(hnm + 3 * Q4_H), acc);
+      Q4_HC_STORE(mi, acc);
+    }
+  }
   for (; m0 + 4 <= cnt; m0 += 4) {
     int32_t y_tmp[4][4][16] __attribute__((aligned(64)));
     q4_z5_hc_up_4x4_u4(D_u32 + (size_t)m0 * k4_cnt, w_base, ws_base, &y_tmp[0][0][0]);
@@ -7918,7 +8131,7 @@ static inline void q4_hc_up_mix_blk_ex(
     for (int t = 0; t < 4; ++t) {
       if (pf_this) {
         const char* pfn = (const char*)(w_next + (size_t)t * 4096);
-        if (cnt <= 12) {
+        if (cnt <= 6) {
           for (int off = 0; off < 4096; off += 64) _mm_prefetch(pfn + off, _MM_HINT_NTA);
         } else {
           for (int off = 0; off < 4096; off += 64) _mm_prefetch(pfn + off, _MM_HINT_T0);
@@ -16295,9 +16508,9 @@ int q4_engine_enable_k5_dense(
   }
   e->dense_bpw = 5;
   e->res_dec_enabled = (e->res_dec_k5bb_moe_exec != NULL && e->has_bo_moe) ? 1 : 0;
-  // Wave 66A: K5bb B=1 silicon-optimal NPU||CPU crossover (6,4,1,128,moe=1,0 -> -1.9+ ms/tok on K5bb B=1!)
-  e->res_gdn_in_np = 6;
-  e->res_qsa_in_np = 4;
+  // Sprint 2D: Silicon-tuned K5bb M=1 NPU||CPU crossover (4,3 -> -3.0 ms/tok vs 6,4!)
+  e->res_gdn_in_np = 4;
+  e->res_qsa_in_np = 3;
   e->res_moe_w13_n = 1;
   // Wave 71C: Keep mtp_lm_np=0 (auto) so K5bb uses 40 on B=1 (M1K3) & 44 on B>=4 (M4K1)!
   return 0;
@@ -16505,6 +16718,8 @@ static void q4_init_lm_screen(q4_engine_t* e) {
   e->lm_scr_min_gap     = 3.5f;
   e->lm_scr_unif        = 0;
   e->lm_scr_tail_coarse = 0;
+  e->mtp_lm_scr_enabled = 1;
+  e->mtp_lm_scr_k       = 8;
   {
     const char* s;
     if ((s = getenv("HTR_TGT_LM_SCREEN_KG")) && atoi(s) > 0) e->lm_scr_k_greedy = atoi(s);
@@ -16512,8 +16727,11 @@ static void q4_init_lm_screen(q4_engine_t* e) {
     if ((s = getenv("HTR_TGT_LM_SCREEN_GAP"))) e->lm_scr_min_gap = (float)atof(s);
     if ((s = getenv("HTR_TGT_LM_SCREEN_UNIF")) && atoi(s) > 0) e->lm_scr_unif = 1;
     if ((s = getenv("HTR_TGT_LM_SCREEN_TAIL")) && atoi(s) > 0) e->lm_scr_tail_coarse = 1;
+    if ((s = getenv("HTR_MTP_LM_SCREEN"))) e->mtp_lm_scr_enabled = (atoi(s) > 0) ? 1 : 0;
+    if ((s = getenv("HTR_MTP_LM_SCREEN_K")) && atoi(s) > 0) e->mtp_lm_scr_k = atoi(s);
     if (e->lm_scr_k_greedy > 256) e->lm_scr_k_greedy = 256;
     if (e->lm_scr_k_sampled > 256) e->lm_scr_k_sampled = 256;
+    if (e->mtp_lm_scr_k > 64) e->mtp_lm_scr_k = 64;
   }
 
   const size_t data_bytes = (size_t)Q4_LM_SCR_R16 * Q4_LM_SCR_R16_B;
@@ -16522,6 +16740,7 @@ static void q4_init_lm_screen(q4_engine_t* e) {
   e->lm_scr_sx   = (float*)q4_alloc_huge((size_t)Q4_MAX_VERIFY_M * 16 * sizeof(float));
   e->lm_scr_xsum = (int32_t*)q4_alloc_huge((size_t)Q4_MAX_VERIFY_M * 16 * sizeof(int32_t));
   e->lm_scr_bmax = (float*)q4_alloc_huge((size_t)Q4_MAX_VERIFY_M * Q4_LM_SCR_NBLK * sizeof(float));
+  e->lm_scr_bsum = (float*)q4_alloc_huge((size_t)Q4_MAX_VERIFY_M * Q4_LM_SCR_NBLK * sizeof(float));
 
   double t0 = q4_now_s();
   uint64_t hdr_expected[4] = {
@@ -21149,19 +21368,19 @@ static int q4_decode_batch_fused(
   const int use_res = (B <= Q4_MAX_VERIFY_M && e->res_sem != 0);
   const int b0_npu  = (B > 8) ? 8 : B;
   const int b1_npu  = (B > 8) ? (B - 8) : 0;
-  // Silicon-verified K5bb & K3 optimal batch NPU||CPU splits (B > 8 uses 2 back-to-back NPU X-slots!)
+  // Sprint 2D: Silicon-tuned K5bb & K3 optimal batch NPU||CPU splits (B > 8 uses 2 back-to-back NPU X-slots!)
   const int auto_b_gdn_np = (B > 8)
-      ? 5
+      ? ((e->dense_bpw == 5) ? 4 : 5)
       : ((e->dense_bpw == 5)
-          ? ((B >= 6) ? 8 : ((B >= 4) ? 6 : 5))
+          ? 5
           : ((is_spec == 0 && B >= 4) ? 8 : ((is_spec == 1 || (is_spec == 0 && B <= 3)) ? 6 : 8)));
   const int auto_b_qsa_np = (B > 8)
-      ? 4
+      ? ((e->dense_bpw == 5) ? 3 : 4)
       : ((e->dense_bpw == 5)
-          ? ((B >= 6) ? 6 : ((is_spec == 1) ? 4 : 5))
+          ? 4
           : ((is_spec == 0 && B >= 4) ? 6 : ((is_spec == 1) ? 4 : ((is_spec == 0 && B <= 3) ? 5 : 6))));
   const int auto_b_out_np = (e->dense_bpw == 5)
-      ? ((B >= 4 && (is_spec != 0 || B >= 6)) ? 1 : 0)
+      ? 0
       : ((is_spec == 2 && B >= 8) ? 1 : 0);
   const int res_b_gdn_np = use_res ? ((e->res_b_gdn_np > 0) ? e->res_b_gdn_np : auto_b_gdn_np) : 0;
   const int res_b_qsa_np = use_res ? ((e->res_b_qsa_np > 0) ? e->res_b_qsa_np : auto_b_qsa_np) : 0;
@@ -21523,7 +21742,11 @@ static int q4_decode_batch_fused(
       } \
       { \
         const int8_t* _up0 = _hc->up_i8 + (size_t)(tid * 8) * (size_t)(Q4_HC_LR / 4) * 256; \
-        for (int _pf = 0; _pf < 8192; _pf += 64) _mm_prefetch((const char*)(_up0 + _pf), _MM_HINT_NTA); \
+        if (B <= 6) { \
+          for (int _pf = 0; _pf < 8192; _pf += 64) _mm_prefetch((const char*)(_up0 + _pf), _MM_HINT_NTA); \
+        } else { \
+          for (int _pf = 0; _pf < 8192; _pf += 64) _mm_prefetch((const char*)(_up0 + _pf), _MM_HINT_T0); \
+        } \
       } \
       Q4_MB_HC_BARRIER(); \
       { \
@@ -21536,7 +21759,11 @@ static int q4_decode_batch_fused(
             hc_sxd_sh[tid] = q4_hc_down_reduce_silu_u8(hc_down_part[0] + tid * Q4_HC_LR, hc_down_part[1] + tid * Q4_HC_LR, hc_down_part[2] + tid * Q4_HC_LR, hc_down_part[3] + tid * Q4_HC_LR, hc_sxc[tid], _hc->down_sc, hc_dloc_sh + tid * Q4_HC_LR); \
           } else { \
             const int8_t* _up1 = _hc->up_i8 + (size_t)(tid * 8) * (size_t)(Q4_HC_LR / 4) * 256 + 8192; \
-            for (int _pf = 0; _pf < 8192; _pf += 64) _mm_prefetch((const char*)(_up1 + _pf), _MM_HINT_NTA); \
+            if (B <= 6) { \
+              for (int _pf = 0; _pf < 8192; _pf += 64) _mm_prefetch((const char*)(_up1 + _pf), _MM_HINT_NTA); \
+            } else { \
+              for (int _pf = 0; _pf < 8192; _pf += 64) _mm_prefetch((const char*)(_up1 + _pf), _MM_HINT_T0); \
+            } \
           } \
           Q4_MB_HC_BARRIER(); \
           _du32 = (const uint32_t*)hc_dloc_sh; \
@@ -21618,7 +21845,11 @@ static int q4_decode_batch_fused(
       } \
       { \
         const int8_t* _up0 = _nhc->up_i8 + (size_t)(tid * 8) * (size_t)(Q4_HC_LR / 4) * 256; \
-        for (int _pf = 0; _pf < 8192; _pf += 64) _mm_prefetch((const char*)(_up0 + _pf), _MM_HINT_NTA); \
+        if (B <= 6) { \
+          for (int _pf = 0; _pf < 8192; _pf += 64) _mm_prefetch((const char*)(_up0 + _pf), _MM_HINT_NTA); \
+        } else { \
+          for (int _pf = 0; _pf < 8192; _pf += 64) _mm_prefetch((const char*)(_up0 + _pf), _MM_HINT_T0); \
+        } \
       } \
       Q4_MB_HC_BARRIER(); \
       { \
@@ -21631,7 +21862,11 @@ static int q4_decode_batch_fused(
             hc_sxd_sh[tid] = q4_hc_down_reduce_silu_u8(hc_down_part[0] + tid * Q4_HC_LR, hc_down_part[1] + tid * Q4_HC_LR, hc_down_part[2] + tid * Q4_HC_LR, hc_down_part[3] + tid * Q4_HC_LR, hc_sxc[tid], _nhc->down_sc, hc_dloc_sh + tid * Q4_HC_LR); \
           } else { \
             const int8_t* _up1 = _nhc->up_i8 + (size_t)(tid * 8) * (size_t)(Q4_HC_LR / 4) * 256 + 8192; \
-            for (int _pf = 0; _pf < 8192; _pf += 64) _mm_prefetch((const char*)(_up1 + _pf), _MM_HINT_NTA); \
+            if (B <= 6) { \
+              for (int _pf = 0; _pf < 8192; _pf += 64) _mm_prefetch((const char*)(_up1 + _pf), _MM_HINT_NTA); \
+            } else { \
+              for (int _pf = 0; _pf < 8192; _pf += 64) _mm_prefetch((const char*)(_up1 + _pf), _MM_HINT_T0); \
+            } \
           } \
           Q4_MB_HC_BARRIER(); \
           _du32 = (const uint32_t*)hc_dloc_sh; \
@@ -22948,7 +23183,7 @@ static int q4_decode_batch_fused(
       {
         const uint8_t* sh_w13_slab = dense_src + L->sh_w13.w_off;
         const uint8_t* sh_w2_slab  = dense_src + L->sh_w2.w_off;
-        const int sh_only_w13 = (!e->has_bo_moe || e->res_b_w13_cost > 34.0f);
+        const int sh_only_w13 = (!e->has_bo_moe || e->res_b_w13_cost > 500.0f);
         // Phase 1a: router (1 blk/core) + sh_gate (tid<B) + 16-core 1-pass sh_w13 quant & NPU slot-0 pack!
         q4_bf16_nb16_tile_blk(L->router_w_nb16, e->sc_xbf16, Q4_H, router_logits, Q4_N_EXPERTS, B, tid, Q4_H);
         if (tid < B)
@@ -23081,12 +23316,12 @@ static int q4_decode_batch_fused(
               cpu13 += 7.8f + 0.65f * (float)ex_cnt[ei];
               cpu2  += 3.8f + 0.65f * (float)ex_cnt[ei];
             }
-            // All routed experts are 3.0 BPW K3 (only sh_w13/sh_w2 is K5); 20.0/16.0 maximizes NPU||CPU balance on K5bb!
+            // Sprint 2D: Silicon-tuned K5bb NPU||CPU MoE balance (38/28 @ M<=5 & M=9..12, 50/36 @ M=6..8 -> -3.5 to -12.9 ms/step!)
             float auto_w13_c = (e->dense_bpw == 5)
-                ? 20.0f
+                ? ((B >= 6 && B <= 8) ? 50.0f : 38.0f)
                 : ((is_spec == 1) ? 26.0f : ((B >= 4) ? 24.0f : 20.0f));
             float auto_w2_c  = (e->dense_bpw == 5)
-                ? 16.0f
+                ? ((B >= 6 && B <= 8) ? 36.0f : 28.0f)
                 : ((is_spec == 1) ? 22.0f : ((B >= 4) ? 22.0f : 19.0f));
             float w13_c = (env_w13_c > 0.0f) ? env_w13_c : ((e->res_b_w13_cost > 0.0f) ? e->res_b_w13_cost : auto_w13_c);
             float w2_c  = (env_w2_c  > 0.0f) ? env_w2_c  : ((e->res_b_w2_cost  > 0.0f) ? e->res_b_w2_cost  : auto_w2_c);
@@ -25795,6 +26030,358 @@ static inline void q4_online_softmax_upd128(
   *lsum += bsum;
 }
 
+// Sprint 2D: 2-Bit g=128+H128 Coarse MTP Draft LM Screen (reuses e->lm_scr_data, 0 B extra weight RAM, exact 5-bit Stage-2!)
+#define Q4_LM_SCR_SCAN_MTP_IMPL(NB) \
+static __attribute__((noinline)) void q4_lm_scr_scan_mtp_b##NB( \
+    const q4_engine_t* e, int b0, int b1, int want_p1 \
+) { \
+  const uint8_t* data = e->lm_scr_data; \
+  const int8_t* xq = e->lm_scr_xq; \
+  const float* sx = e->lm_scr_sx; \
+  const int32_t* xsum = e->lm_scr_xsum; \
+  float* bmax_all = e->lm_scr_bmax; \
+  float* bsum_all = e->lm_scr_bsum; \
+  const int unif = e->lm_scr_unif; \
+  const __m512i v3 = _mm512_set1_epi8(3); \
+  const __m128i lut128 = _mm_setr_epi8(0, 7, 13, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0); \
+  const __m512i vlut = _mm512_broadcast_i32x4(lut128); \
+  float b_y[NB][128] __attribute__((aligned(64))); \
+  for (int b128 = b0; b128 < b1; ++b128) { \
+    __m512 vmax_b[NB]; \
+    for (int m = 0; m < NB; ++m) vmax_b[m] = _mm512_set1_ps(-1.0e30f); \
+    for (int sr = 0; sr < 8; ++sr) { \
+      const uint8_t* rec = data + (size_t)(b128 * 8 + sr) * Q4_LM_SCR_R16_B; \
+      const uint16_t* sc16 = (const uint16_t*)rec; \
+      const uint8_t* w2b = rec + 512; \
+      __m512 vy_reg[NB]; \
+      for (int m = 0; m < NB; ++m) vy_reg[m] = _mm512_setzero_ps(); \
+      for (int g = 0; g < 16; ++g) { \
+        const uint8_t* wg = w2b + g * 512; \
+        if (g + 2 < 16) { \
+          for (int pf = 0; pf < 512; pf += 64) _mm_prefetch((const char*)(wg + 1024 + pf), _MM_HINT_T0); \
+        } \
+        __m512i acc[NB]; \
+        for (int m = 0; m < NB; ++m) acc[m] = _mm512_setzero_si512(); \
+        for (int ch = 0; ch < 8; ++ch) { \
+          __m512i pk = _mm512_load_si512((const void*)(wg + ch * 64)); \
+          __m512i w0 = _mm512_and_si512(pk, v3); \
+          __m512i w1 = _mm512_and_si512(_mm512_srli_epi32(pk, 2), v3); \
+          __m512i w2 = _mm512_and_si512(_mm512_srli_epi32(pk, 4), v3); \
+          __m512i w3 = _mm512_and_si512(_mm512_srli_epi32(pk, 6), v3); \
+          if (!unif) { \
+            w0 = _mm512_shuffle_epi8(vlut, w0); \
+            w1 = _mm512_shuffle_epi8(vlut, w1); \
+            w2 = _mm512_shuffle_epi8(vlut, w2); \
+            w3 = _mm512_shuffle_epi8(vlut, w3); \
+          } \
+          int xoff = g * 128 + ch * 16; \
+          for (int m = 0; m < NB; ++m) { \
+            const int32_t* xm4 = (const int32_t*)(xq + (size_t)m * Q4_H + xoff); \
+            acc[m] = _mm512_dpbusd_epi32(acc[m], w0, _mm512_set1_epi32(xm4[0])); \
+            acc[m] = _mm512_dpbusd_epi32(acc[m], w1, _mm512_set1_epi32(xm4[1])); \
+            acc[m] = _mm512_dpbusd_epi32(acc[m], w2, _mm512_set1_epi32(xm4[2])); \
+            acc[m] = _mm512_dpbusd_epi32(acc[m], w3, _mm512_set1_epi32(xm4[3])); \
+          } \
+        } \
+        __m512 vsg = _mm512_cvtph_ps(_mm256_load_si256((const __m256i*)(sc16 + g * 16))); \
+        for (int m = 0; m < NB; ++m) { \
+          __m512i dot = unif \
+              ? _mm512_sub_epi32(_mm512_slli_epi32(acc[m], 1), _mm512_set1_epi32(3 * xsum[m * 16 + g])) \
+              : _mm512_sub_epi32(acc[m], _mm512_set1_epi32(10 * xsum[m * 16 + g])); \
+          __m512 vsc = _mm512_mul_ps(vsg, _mm512_set1_ps(sx[m * 16 + g])); \
+          vy_reg[m] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dot), vsc, vy_reg[m]); \
+        } \
+      } \
+      for (int m = 0; m < NB; ++m) { \
+        vmax_b[m] = _mm512_max_ps(vmax_b[m], vy_reg[m]); \
+        if (want_p1) _mm512_store_ps(b_y[m] + sr * 16, vy_reg[m]); \
+      } \
+    } \
+    for (int m = 0; m < NB; ++m) { \
+      float bm = _mm512_reduce_max_ps(vmax_b[m]); \
+      bmax_all[(size_t)m * Q4_LM_SCR_NBLK + b128] = bm; \
+      if (want_p1) { \
+        __m512 vbm = _mm512_set1_ps(bm); \
+        __m512 vs0 = q4_fast_exp_avx512(_mm512_sub_ps(_mm512_load_ps(b_y[m] +   0), vbm)); \
+        __m512 vs1 = q4_fast_exp_avx512(_mm512_sub_ps(_mm512_load_ps(b_y[m] +  16), vbm)); \
+        __m512 vs2 = q4_fast_exp_avx512(_mm512_sub_ps(_mm512_load_ps(b_y[m] +  32), vbm)); \
+        __m512 vs3 = q4_fast_exp_avx512(_mm512_sub_ps(_mm512_load_ps(b_y[m] +  48), vbm)); \
+        vs0 = _mm512_add_ps(vs0, q4_fast_exp_avx512(_mm512_sub_ps(_mm512_load_ps(b_y[m] +  64), vbm))); \
+        vs1 = _mm512_add_ps(vs1, q4_fast_exp_avx512(_mm512_sub_ps(_mm512_load_ps(b_y[m] +  80), vbm))); \
+        vs2 = _mm512_add_ps(vs2, q4_fast_exp_avx512(_mm512_sub_ps(_mm512_load_ps(b_y[m] +  96), vbm))); \
+        vs3 = _mm512_add_ps(vs3, q4_fast_exp_avx512(_mm512_sub_ps(_mm512_load_ps(b_y[m] + 112), vbm))); \
+        bsum_all[(size_t)m * Q4_LM_SCR_NBLK + b128] = _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(vs0, vs1), _mm512_add_ps(vs2, vs3))); \
+      } \
+    } \
+  } \
+}
+Q4_LM_SCR_SCAN_MTP_IMPL(1)
+Q4_LM_SCR_SCAN_MTP_IMPL(2)
+Q4_LM_SCR_SCAN_MTP_IMPL(3)
+Q4_LM_SCR_SCAN_MTP_IMPL(4)
+#undef Q4_LM_SCR_SCAN_MTP_IMPL
+
+static inline void q4_lm_scr_select_mtp_blocks(
+    q4_engine_t* e, int m, int k_blk, float min_gap, int n_main, int use_short
+) {
+  const float* bm = e->lm_scr_bmax + (size_t)m * Q4_LM_SCR_NBLK;
+  const int sp0 = (Q4_LM_HALF_N / 128) + 961;
+  float hv[64];
+  uint16_t hi[64];
+  if (k_blk < 1) k_blk = 1;
+  if (k_blk > 64) k_blk = 64;
+  float top1 = -1.0e30f;
+  int hsz = 0;
+  #define Q4_MTP_HEAP_PUSH(BLK_ID) do { \
+    int _b = (BLK_ID); \
+    float _v = bm[_b]; \
+    if (_v > top1) top1 = _v; \
+    if (hsz < k_blk) { \
+      int _pos = hsz++; \
+      while (_pos > 0) { \
+        int _par = (_pos - 1) >> 1; \
+        if (hv[_par] <= _v) break; \
+        hv[_pos] = hv[_par]; hi[_pos] = hi[_par]; \
+        _pos = _par; \
+      } \
+      hv[_pos] = _v; hi[_pos] = (uint16_t)_b; \
+    } else if (_v > hv[0]) { \
+      int _pos = 0; \
+      for (;;) { \
+        int _l = _pos * 2 + 1, _r = _l + 1; \
+        if (_l >= k_blk) break; \
+        int _sm = (_r < k_blk && hv[_r] < hv[_l]) ? _r : _l; \
+        if (_v <= hv[_sm]) break; \
+        hv[_pos] = hv[_sm]; hi[_pos] = hi[_sm]; \
+        _pos = _sm; \
+      } \
+      hv[_pos] = _v; hi[_pos] = (uint16_t)_b; \
+    } \
+  } while (0)
+  for (int b = 0; b < n_main; ++b) Q4_MTP_HEAP_PUSH(b);
+  if (use_short) { Q4_MTP_HEAP_PUSH(sp0); Q4_MTP_HEAP_PUSH(sp0 + 1); }
+  #undef Q4_MTP_HEAP_PUSH
+
+  float gap = top1 - hv[0];
+  if (gap >= min_gap) {
+    for (int i = 0; i < hsz; ++i) {
+      uint16_t b = hi[i];
+      __atomic_fetch_or(&e->lm_scr_hmask[b >> 6], 1ULL << (b & 63), __ATOMIC_RELAXED);
+    }
+  } else {
+    float cut = top1 - min_gap;
+    int cnt = 0;
+    for (int b = 0; b < n_main; ++b) if (bm[b] >= cut) cnt++;
+    if (use_short) { if (bm[sp0] >= cut) cnt++; if (bm[sp0 + 1] >= cut) cnt++; }
+    if (cnt > 256) {
+      for (int b = 0; b < n_main; ++b)
+        __atomic_fetch_or(&e->lm_scr_hmask[b >> 6], 1ULL << (b & 63), __ATOMIC_RELAXED);
+      if (use_short) {
+        __atomic_fetch_or(&e->lm_scr_hmask[sp0 >> 6], 1ULL << (sp0 & 63), __ATOMIC_RELAXED);
+        __atomic_fetch_or(&e->lm_scr_hmask[(sp0 + 1) >> 6], 1ULL << ((sp0 + 1) & 63), __ATOMIC_RELAXED);
+      }
+    } else {
+      for (int b = 0; b < n_main; ++b) {
+        if (bm[b] >= cut)
+          __atomic_fetch_or(&e->lm_scr_hmask[b >> 6], 1ULL << (b & 63), __ATOMIC_RELAXED);
+      }
+      if (use_short) {
+        if (bm[sp0] >= cut)     __atomic_fetch_or(&e->lm_scr_hmask[sp0 >> 6], 1ULL << (sp0 & 63), __ATOMIC_RELAXED);
+        if (bm[sp0 + 1] >= cut) __atomic_fetch_or(&e->lm_scr_hmask[(sp0 + 1) >> 6], 1ULL << ((sp0 + 1) & 63), __ATOMIC_RELAXED);
+      }
+    }
+  }
+}
+
+static inline void q4_lm_screen_mtp_eval_omp(
+    q4_engine_t* e, int tid, int B, const uint8_t* lm_base,
+    const float* x_in_rot, const float* in_amax_flat,
+    uint8_t* lm_x0, float* lm_sx0,
+    int use_short, int n_short_blks, int want_p1,
+    float* out_bv, float* out_bv2, int* out_bi, float* out_lmax, float* out_lsum
+) {
+  const q4_so4_mat_t* m0 = &e->lm_head_0;
+  const q4_so4_mat_t* m1 = &e->lm_head_1;
+  const uint8_t* s0 = lm_base + m0->w_off;
+  const uint8_t* s1 = lm_base + m1->w_off;
+  const int n_main = use_short ? n_short_blks : Q4_LM_SCR_NBLK;
+  const int sp0 = (Q4_LM_HALF_N / 128) + 961;
+  const __m512 absm = _mm512_castsi512_ps(_mm512_set1_epi32(0x7FFFFFFF));
+  const __m512 vlo  = _mm512_set1_ps(-127.0f);
+  const __m512 vhi  = _mm512_set1_ps(127.0f);
+  const __m128i v128 = _mm_set1_epi8((char)-128);
+
+  {
+    int g = tid;
+    for (int m = 0; m < B; ++m) {
+      const float* src = x_in_rot + (size_t)m * Q4_H + g * 128;
+      __m512 vm = _mm512_setzero_ps();
+      for (int j = 0; j < 128; j += 16) vm = _mm512_max_ps(vm, _mm512_and_ps(_mm512_load_ps(src + j), absm));
+      float am = _mm512_reduce_max_ps(vm);
+      float sxg = (am > 1e-12f) ? (am / 127.0f) : 1.0f;
+      e->lm_scr_sx[m * 16 + g] = sxg;
+      __m512 vinv = _mm512_set1_ps(1.0f / sxg);
+      int8_t* dst = e->lm_scr_xq + (size_t)m * Q4_H + g * 128;
+      __m512i vsum = _mm512_setzero_si512();
+      for (int j = 0; j < 128; j += 16) {
+        __m512 xf = _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(_mm512_load_ps(src + j), vinv), vlo), vhi);
+        __m512i q32 = _mm512_cvtps_epi32(xf);
+        vsum = _mm512_add_epi32(vsum, q32);
+        _mm_store_si128((__m128i*)(dst + j), _mm512_cvtepi32_epi8(q32));
+      }
+      e->lm_scr_xsum[m * 16 + g] = _mm512_reduce_add_epi32(vsum);
+    }
+    float sx0_l[4];
+    for (int m = 0; m < B; ++m) {
+      float am = _mm512_reduce_max_ps(_mm512_loadu_ps(in_amax_flat + (size_t)m * 16));
+      sx0_l[m] = (am > 1e-12f) ? (am / 127.0f) : 1.0f;
+      if (tid == 0) lm_sx0[m] = sx0_l[m];
+    }
+    for (int k = 0; k < 2; ++k) {
+      int io = tid * 2 + k;
+      int kt = e->kt_map_2048[io];
+      for (int m = 0; m < B; ++m) {
+        __m512 vinv = _mm512_set1_ps(1.0f / sx0_l[m]);
+        const float* src = x_in_rot + (size_t)m * Q4_H + kt * 64;
+        uint8_t* dst = lm_x0 + (size_t)m * Q4_H + io * 64;
+        for (int j = 0; j < 64; j += 16) {
+          __m512 xf = _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(_mm512_load_ps(src + j), vinv), vlo), vhi);
+          _mm_storeu_si128((__m128i*)(dst + j), _mm_add_epi8(_mm512_cvtepi32_epi8(_mm512_cvtps_epi32(xf)), v128));
+        }
+      }
+    }
+    if (tid == 0) {
+      memset(e->lm_scr_hmask, 0, sizeof(e->lm_scr_hmask));
+      e->lm_scr_next = 0;
+      e->lm_scr_nhit = 0;
+    }
+  }
+  #pragma omp barrier
+
+  {
+    int b0 = (n_main * tid) / 16;
+    int b1 = (n_main * (tid + 1)) / 16;
+    if (B == 1) {
+      q4_lm_scr_scan_mtp_b1(e, b0, b1, want_p1);
+      if (use_short && tid == 14) q4_lm_scr_scan_mtp_b1(e, sp0, sp0 + 1, want_p1);
+      if (use_short && tid == 15) q4_lm_scr_scan_mtp_b1(e, sp0 + 1, sp0 + 2, want_p1);
+    } else if (B == 2) {
+      q4_lm_scr_scan_mtp_b2(e, b0, b1, want_p1);
+      if (use_short && tid == 14) q4_lm_scr_scan_mtp_b2(e, sp0, sp0 + 1, want_p1);
+      if (use_short && tid == 15) q4_lm_scr_scan_mtp_b2(e, sp0 + 1, sp0 + 2, want_p1);
+    } else if (B == 3) {
+      q4_lm_scr_scan_mtp_b3(e, b0, b1, want_p1);
+      if (use_short && tid == 14) q4_lm_scr_scan_mtp_b3(e, sp0, sp0 + 1, want_p1);
+      if (use_short && tid == 15) q4_lm_scr_scan_mtp_b3(e, sp0 + 1, sp0 + 2, want_p1);
+    } else {
+      q4_lm_scr_scan_mtp_b4(e, b0, b1, want_p1);
+      if (use_short && tid == 14) q4_lm_scr_scan_mtp_b4(e, sp0, sp0 + 1, want_p1);
+      if (use_short && tid == 15) q4_lm_scr_scan_mtp_b4(e, sp0 + 1, sp0 + 2, want_p1);
+    }
+  }
+  #pragma omp barrier
+
+  if (tid < B)
+    q4_lm_scr_select_mtp_blocks(e, tid, e->mtp_lm_scr_k, e->lm_scr_min_gap, n_main, use_short);
+  #pragma omp barrier
+
+  if (tid == 0) {
+    int nh = 0;
+    for (int w = 0; w < 31; ++w) {
+      uint64_t msk = e->lm_scr_hmask[w];
+      while (msk) {
+        int bit = __builtin_ctzll(msk);
+        int b128 = w * 64 + bit;
+        if (b128 < Q4_LM_SCR_NBLK) e->lm_scr_hlist[nh++] = (uint16_t)b128;
+        msk &= (msk - 1ULL);
+      }
+    }
+    e->lm_scr_nhit = nh;
+  }
+  #pragma omp barrier
+
+  {
+    const int nhit = e->lm_scr_nhit;
+    float tmp_b[4][128] __attribute__((aligned(64)));
+    uint8_t lm_x1_loc[4 * Q4_H] __attribute__((aligned(64)));
+    float lm_sx1_loc[4];
+    int x1_ready = 0;
+    for (;;) {
+      int gi = __atomic_fetch_add(&e->lm_scr_next, 1, __ATOMIC_RELAXED);
+      if (gi >= nhit) break;
+      int b128 = (int)e->lm_scr_hlist[gi];
+      int is_h1 = (b128 >= (Q4_LM_HALF_N / 128));
+      if (is_h1 && !x1_ready) {
+        for (int bm = 0; bm < B; ++bm)
+          q4_quant_x_vnni_1(e, e->sc_in + (size_t)bm * Q4_H, m1->su, Q4_H, &lm_sx1_loc[bm], lm_x1_loc + (size_t)bm * Q4_H);
+        x1_ready = 1;
+      }
+      int b = is_h1 ? (b128 - (Q4_LM_HALF_N / 128)) : b128;
+      int v_base = b128 * 128;
+      if (v_base >= Q4_VOCAB) continue;
+      const q4_so4_mat_t* mat = is_h1 ? m1 : m0;
+      const uint8_t* slp = is_h1 ? s1 : s0;
+      const uint8_t* xu  = is_h1 ? lm_x1_loc : lm_x0;
+      const float*   sx  = is_h1 ? lm_sx1_loc : lm_sx0;
+      float* dst_base = &tmp_b[0][0] - (size_t)b * 128;
+      if (B == 1)      q4_vnni_unified_b128_m1(e, slp, mat->wsum, mat->rs, mat->sv, Q4_LM_HALF_N, Q4_H, b, xu, sx[0], dst_base);
+      else if (B == 2) q4_vnni_unified_b128_m2(e, slp, mat->wsum, mat->rs, mat->sv, Q4_LM_HALF_N, Q4_H, b, xu, sx, 128, dst_base);
+      else if (B == 3) q4_vnni_unified_b128_m3(e, slp, mat->wsum, mat->rs, mat->sv, Q4_LM_HALF_N, Q4_H, b, xu, sx, 128, dst_base);
+      else             q4_vnni_unified_b128_m4(e, slp, mat->wsum, mat->rs, mat->sv, Q4_LM_HALF_N, Q4_H, b, xu, sx, 128, dst_base);
+      int lim = Q4_VOCAB - v_base; if (lim > 128) lim = 128;
+      for (int bm = 0; bm < B; ++bm) {
+        __m512 vmax = _mm512_load_ps(tmp_b[bm]);
+        for (int i = 16; i < 128; i += 16) vmax = _mm512_max_ps(vmax, _mm512_load_ps(tmp_b[bm] + i));
+        float bmax = _mm512_reduce_max_ps(vmax);
+        if (bmax >= out_bv2[bm]) {
+          for (int i = 0; i < lim; ++i) {
+            float val = tmp_b[bm][i];
+            if (val > out_bv[bm] || (val == out_bv[bm] && v_base + i < out_bi[bm])) {
+              out_bv2[bm] = out_bv[bm]; out_bv[bm] = val; out_bi[bm] = v_base + i;
+            } else if (val > out_bv2[bm]) {
+              out_bv2[bm] = val;
+            }
+          }
+        }
+        if (want_p1) q4_online_softmax_upd128(tmp_b[bm], lim, bmax, &out_lmax[bm], &out_lsum[bm]);
+      }
+    }
+  }
+}
+
+static inline void q4_lm_scr_mtp_add_tail_lsum(
+    const q4_engine_t* e, int m, int use_short, int n_short_blks, float best_v, double* g_lsum
+) {
+  const float* bmax_m = e->lm_scr_bmax + (size_t)m * Q4_LM_SCR_NBLK;
+  const float* bsum_m = e->lm_scr_bsum + (size_t)m * Q4_LM_SCR_NBLK;
+  const int n_main = use_short ? n_short_blks : Q4_LM_SCR_NBLK;
+  const int sp0 = (Q4_LM_HALF_N / 128) + 961;
+  const float cut = best_v - 18.0f;
+  double add = 0.0;
+  for (int b = 0; b < n_main; ++b) {
+    if (e->lm_scr_hmask[b >> 6] & (1ULL << (b & 63))) continue;
+    float bm = bmax_m[b];
+    if (bm >= cut) {
+      double d = (double)(bm - best_v);
+      if (d > 0.0) d = 0.0;
+      add += (double)bsum_m[b] * exp(d);
+    }
+  }
+  if (use_short) {
+    for (int s = 0; s < 2; ++s) {
+      int b = sp0 + s;
+      if (e->lm_scr_hmask[b >> 6] & (1ULL << (b & 63))) continue;
+      float bm = bmax_m[b];
+      if (bm >= cut) {
+        double d = (double)(bm - best_v);
+        if (d > 0.0) d = 0.0;
+        add += (double)bsum_m[b] * exp(d);
+      }
+    }
+  }
+  *g_lsum += add;
+}
+
 static void q4_mtp_step_m1_fused(
     q4_engine_t* e, q4_slot_t* sl, int64_t tok_id, const float* H_in, int pos,
     float* H_next_out, int32_t* tok_out, float* margin_out, int use_res_lm_in
@@ -25802,11 +26389,15 @@ static void q4_mtp_step_m1_fused(
   const q4_layer_t* L = &e->mtp_layer;
   const q4_hc_t* final_hc = &e->mtp_final_hc;
   const int vcap_cfg = e->mtp_vocab_cap;
-  // Require >=10/32 (>=31%) high-ID tokens (CJK/non-Latin) before disabling 65K K3 draft shortlist;
-  // English/code/technical prompts commonly hit 3-5/32 tokens >= 65536 and must stay on fast K3 NPU draft LM!
+  int n_thr = omp_get_max_threads();
+  if (n_thr > 16) n_thr = 16;
+  // Require >=10/32 (>=31%) high-ID tokens (CJK/non-Latin) before disabling 65K draft shortlist;
+  // English/code/technical prompts commonly hit 3-5/32 tokens >= 65536 and must stay on fast shortlist!
   const int use_short_m1 = (vcap_cfg >= 512 && vcap_cfg <= Q4_LM_HALF_N && (vcap_cfg & 511) == 0 &&
                             __builtin_popcount(sl->mtp_hi_mask) < 10);
-  const int use_k3_draft = (e->mtp_lm_k3_loaded && use_short_m1 &&
+  const int use_mtp_lm_scr = (e->mtp_lm_scr_enabled && e->lm_scr_enabled && e->lm_scr_data != NULL &&
+                              n_thr == 16 && e->lm_head_0.wsum != NULL && e->lm_head_1.wsum != NULL);
+  const int use_k3_draft = (!use_mtp_lm_scr && e->mtp_lm_k3_loaded && use_short_m1 &&
                             vcap_cfg >= 512 && vcap_cfg <= e->mtp_lm_k3_vocab_cap);
   const int want_p1 = (e->mtp_conf_mode >= 1 && margin_out != NULL);
   const q4_so4_mat_t* m0 = use_k3_draft ? &e->mtp_lm_k3_0    : &e->lm_head_0;
@@ -25879,12 +26470,10 @@ static void q4_mtp_step_m1_fused(
   mm1_lm_claim_s.v = 0; mm1_lm_done_s.v = 0; mm1_lm_next_s.v = 0; mm1_lm_rung_s.v = 0;
   double   mm1_tm0 = 0.0, mm1_tm1 = 0.0, mm1_tm2 = 0.0;
 
-  int n_thr = omp_get_max_threads();
-  if (n_thr > 16) n_thr = 16;
-  const int use_res_k3 = (use_k3_draft && e->mtp_lm_k3_npu_ready && use_res_lm_in && n_thr == 16 &&
+  const int use_res_k3 = (!use_mtp_lm_scr && use_k3_draft && e->mtp_lm_k3_npu_ready && use_res_lm_in && n_thr == 16 &&
                           e->res_sem != 0 && e->has_bo_moe && m0->wsum && m1->wsum);
-  const int use_res_lm = use_res_k3 || (!use_k3_draft && use_res_lm_in && n_thr == 16 && e->res_sem != 0 &&
-                          e->bo_dense && e->res_lm_np > 0 && m0->wsum && m1->wsum);
+  const int use_res_lm = !use_mtp_lm_scr && (use_res_k3 || (!use_k3_draft && use_res_lm_in && n_thr == 16 && e->res_sem != 0 &&
+                          e->bo_dense && e->res_lm_np > 0 && m0->wsum && m1->wsum));
 
   #pragma omp parallel num_threads(n_thr)
   {
@@ -26554,10 +27143,17 @@ static void q4_mtp_step_m1_fused(
     }
     if (tid == 0) mm1_tm2 = q4_now_s();
 
-    // ---- Phase 7: Shared LM Head Argmax + Top1-Top2 Margin (1-Epoch Resident NPU || 16-Core Zen 5!) ----
-    // Wave 36B: Zero-RAM Auto-Adaptive Vocab Shortlist (e.g. 98,304 rows = 99.61% EN/code/math/JSON + 2 EOS/special blocks
-    // [247936..248191]; seamlessly falls back to full 248,320 rows whenever >=3 of last 32 non-special tokens >= cap!)
-    {
+    // ---- Phase 7: Shared LM Head Argmax + Top1-Top2 Margin ----
+    if (use_mtp_lm_scr) {
+      float lbv = -1e30f, lbv2 = -1e30f;
+      float lmax = -1e30f, lsum = 0.0f;
+      int lbi = 0;
+      q4_lm_screen_mtp_eval_omp(e, tid, 1, lm_base, x_in_rot, in_amax, lm_x0, &lm_sx0,
+                                use_short_m1, vcap_cfg / 128, want_p1,
+                                &lbv, &lbv2, &lbi, &lmax, &lsum);
+      lm_thr_bv[tid] = lbv; lm_thr_bv2[tid] = lbv2; lm_thr_bi[tid] = lbi;
+      lm_thr_lmax[tid] = lmax; lm_thr_lsum[tid] = lsum;
+    } else {
       const int n_passes_all = Q4_LM_HALF_N / 512;
       const int vcap = vcap_cfg;
       const int use_short = use_short_m1;
@@ -26829,6 +27425,8 @@ static void q4_mtp_step_m1_fused(
         if (lm_thr_lsum[t] > 0.0f)
           g_lsum += (double)lm_thr_lsum[t] * exp((double)(lm_thr_lmax[t] - lm_best_v));
       }
+      if (use_mtp_lm_scr)
+        q4_lm_scr_mtp_add_tail_lsum(e, 0, use_short_m1, vcap_cfg / 128, lm_best_v, &g_lsum);
       *margin_out = (g_lsum > 1.0) ? (float)(1.0 / g_lsum) : 1.0f;
     } else {
       *margin_out = lm_best_v - lm_second_v;
@@ -26939,8 +27537,10 @@ static void q4_mtp_step_batch_fused(
     for (int m = 0; m < B; ++m) sum_hi += __builtin_popcount(slots_b[m]->mtp_hi_mask);
     if (sum_hi >= 10 * B) all_low_b = 0;
   }
-  const int use_short_b  = all_low_b;
-  const int use_k3_draft = (e->mtp_lm_k3_loaded && use_short_b &&
+  const int use_short_b    = all_low_b;
+  const int use_mtp_lm_scr = (e->mtp_lm_scr_enabled && e->lm_scr_enabled && e->lm_scr_data != NULL &&
+                              e->lm_head_0.wsum != NULL && e->lm_head_1.wsum != NULL);
+  const int use_k3_draft = (!use_mtp_lm_scr && e->mtp_lm_k3_loaded && use_short_b &&
                             vcap_b >= 512 && vcap_b <= e->mtp_lm_k3_vocab_cap);
   const int want_p1      = (e->mtp_conf_mode >= 1 && margin_out != NULL);
   const q4_so4_mat_t* m0 = use_k3_draft ? &e->mtp_lm_k3_0    : &e->lm_head_0;
@@ -26960,10 +27560,10 @@ static void q4_mtp_step_batch_fused(
   for (int m = 0; m < B; ++m) {
     if (pos_arr[m] + 1 > Q4_IDX_BUDGET) any_sparse = 1;
   }
-  const int use_res_k3 = (use_k3_draft && e->mtp_lm_k3_npu_ready && use_res_lm_in && e->res_sem != 0 &&
+  const int use_res_k3 = (!use_mtp_lm_scr && use_k3_draft && e->mtp_lm_k3_npu_ready && use_res_lm_in && e->res_sem != 0 &&
                           e->has_bo_moe && m0->wsum && m1->wsum);
-  const int use_res_lm = use_res_k3 || (!use_k3_draft && use_res_lm_in && e->res_sem != 0 && e->bo_dense &&
-                          e->res_lm_np > 0 && m0->wsum && m1->wsum);
+  const int use_res_lm = !use_mtp_lm_scr && (use_res_k3 || (!use_k3_draft && use_res_lm_in && e->res_sem != 0 && e->bo_dense &&
+                          e->res_lm_np > 0 && m0->wsum && m1->wsum));
 
   float    H_mtp[4 * Q4_HC_H] __attribute__((aligned(64)));
   uint16_t e_n_bf16[4 * Q4_H] __attribute__((aligned(64)));
@@ -27639,8 +28239,21 @@ static void q4_mtp_step_batch_fused(
     #pragma omp barrier
     if (tid == 0) mmb_tm2 = q4_now_s();
 
-    // ---- Phase 7: Batched 1-Pass Shared LM Head Argmax + Margin (32-Core NPU || 16-Core Zen 5!) ----
-    {
+    // ---- Phase 7: Batched 1-Pass Shared LM Head Argmax + Margin ----
+    if (use_mtp_lm_scr) {
+      float lbv[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+      float lbv2[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+      float lmax[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+      float lsum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      int lbi[4] = {0, 0, 0, 0};
+      q4_lm_screen_mtp_eval_omp(e, tid, B, lm_base, x_in_rot, &in_amax[0][0], lm_x0, lm_sx0,
+                                use_short_b, vcap_b / 128, want_p1,
+                                lbv, lbv2, lbi, lmax, lsum);
+      for (int bm = 0; bm < B; ++bm) {
+        mmb_thr_bv[tid][bm] = lbv[bm]; mmb_thr_bv2[tid][bm] = lbv2[bm]; mmb_thr_bi[tid][bm] = lbi[bm];
+        mmb_thr_lmax[tid][bm] = lmax[bm]; mmb_thr_lsum[tid][bm] = lsum[bm];
+      }
+    } else {
       const int n_passes_all = Q4_LM_HALF_N / 512;
       const int vcap = vcap_b;
       const int use_short = use_short_b;
@@ -27862,6 +28475,8 @@ static void q4_mtp_step_batch_fused(
           if (mmb_thr_lsum[t][m] > 0.0f)
             g_lsum += (double)mmb_thr_lsum[t][m] * exp((double)(mmb_thr_lmax[t][m] - lm_best_v[m]));
         }
+        if (use_mtp_lm_scr)
+          q4_lm_scr_mtp_add_tail_lsum(e, m, use_short_b, vcap_b / 128, lm_best_v[m], &g_lsum);
         margin_out[m] = (g_lsum > 1.0) ? (float)(1.0 / g_lsum) : 1.0f;
       } else {
         margin_out[m] = lm_best_v[m] - lm_second_v[m];
@@ -29207,6 +29822,12 @@ void q4_engine_set_lm_screen(q4_engine_t* e, int enable, int k_greedy, int k_sam
   if (tail_coarse >= 0) e->lm_scr_tail_coarse = tail_coarse ? 1 : 0;
 }
 
+void q4_engine_set_mtp_lm_screen(q4_engine_t* e, int enable, int k_blk) {
+  if (!e) return;
+  if (enable >= 0) e->mtp_lm_scr_enabled = (enable && e->lm_scr_data) ? 1 : 0;
+  if (k_blk > 0 && k_blk <= 64) e->mtp_lm_scr_k = k_blk;
+}
+
 void q4_engine_get_lm_screen_stats(const q4_engine_t* e, uint64_t out3[3]) {
   if (!e || !out3) return;
   out3[0] = e->lm_scr_calls;
@@ -29407,7 +30028,7 @@ void q4_engine_destroy(q4_engine_t* e) {
   free(e->sc_lo_top_idx); free(e->sc_lo_top_w); free(e->sc_lo_sh_gate);
   free(e->sc_lo_tok_list); free(e->sc_lo_w_list);
   free(e->sc_lo_tok_locks); free(e->sc_lo_tok_locks_g);
-  free(e->lm_scr_data); free(e->lm_scr_xq); free(e->lm_scr_sx); free(e->lm_scr_xsum); free(e->lm_scr_bmax);
+  free(e->lm_scr_data); free(e->lm_scr_xq); free(e->lm_scr_sx); free(e->lm_scr_xsum); free(e->lm_scr_bmax); free(e->lm_scr_bsum);
   free(e->spec_bak_ple_conv); free(e->spec_bak_gdn_conv); free(e->spec_bak_gdn_ssm);
   free(e->spec_bak_idx_raw); free(e->spec_bak_idx_comp);
   free(e->spec_ple_normed); free(e->spec_gdn_qkv); free(e->spec_gdn_ab); free(e->spec_idx_k);
