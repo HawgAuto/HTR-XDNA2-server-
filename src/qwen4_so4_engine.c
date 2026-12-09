@@ -20188,16 +20188,25 @@ static int q4_decode_batch_fused(
   struct { int v; int pad[15]; } mb_w13_done_s  __attribute__((aligned(64)));
   struct { int v; int pad[15]; } mb_w2_claim_s  __attribute__((aligned(64)));
   struct { int v; int pad[15]; } mb_w2_done_s   __attribute__((aligned(64)));
+  struct { volatile int v; char pad[60]; } mb_cpu_q_it_s   __attribute__((aligned(64)));
   struct { volatile int v; char pad[60]; } mb_cpu_q_done_s __attribute__((aligned(64)));
   struct { volatile int v; char pad[60]; } mb_w13_it_s     __attribute__((aligned(64)));
   struct { volatile int v; char pad[60]; } mb_w13_rung_s   __attribute__((aligned(64)));
+  struct { volatile int v; char pad[60]; } mb_w2_rung_s    __attribute__((aligned(64)));
   struct { int v; int pad[15]; } mb_hc_bar_cnt __attribute__((aligned(64)));
   struct { int v; int pad[15]; } mb_hc_bar_gen __attribute__((aligned(64)));
   struct { int v; int pad[15]; } mb_out_done_s __attribute__((aligned(64)));
   int mb_ex_done[66] __attribute__((aligned(64)));
+  float env_w13_c = -1.0f, env_w2_c = -1.0f;
+  {
+    const char* ev = getenv("HTR_RES_B_W13_COST");
+    if (ev && *ev) env_w13_c = strtof(ev, NULL);
+    ev = getenv("HTR_RES_B_W2_COST");
+    if (ev && *ev) env_w2_c = strtof(ev, NULL);
+  }
   mb_w13_claim_s.v = 0; mb_w13_done_s.v = 0;
   mb_w2_claim_s.v  = 0; mb_w2_done_s.v  = 0;
-  mb_cpu_q_done_s.v = 0; mb_w13_it_s.v = 0; mb_w13_rung_s.v = 0;
+  mb_cpu_q_it_s.v = 0; mb_cpu_q_done_s.v = 0; mb_w13_it_s.v = 0; mb_w13_rung_s.v = 0; mb_w2_rung_s.v = 0;
   mb_hc_bar_cnt.v = 0; mb_hc_bar_gen.v = 0;
   mb_out_done_s.v = 0;
   float    mb_lm_bv[16][Q4_MAX_SLOTS] __attribute__((aligned(64)));
@@ -21857,15 +21866,15 @@ static int q4_decode_batch_fused(
               cpu13 += 7.8f + 0.65f * (float)ex_cnt[ei];
               cpu2  += 3.8f + 0.65f * (float)ex_cnt[ei];
             }
-            // Wave 71B: All routed experts are 3.0 BPW K3 (only sh_w13/sh_w2 is K5) -> 23.0/21.0 cuts -0.60..-0.91ms on K5bb B=4/M1K3/M4K1!
+            // All routed experts are 3.0 BPW K3 (only sh_w13/sh_w2 is K5); 20.0/16.0 maximizes NPU||CPU balance on K5bb!
             float auto_w13_c = (e->dense_bpw == 5)
-                ? 23.0f
+                ? 20.0f
                 : ((is_spec == 1) ? 26.0f : ((B >= 4) ? 24.0f : 20.0f));
             float auto_w2_c  = (e->dense_bpw == 5)
-                ? 21.0f
+                ? 16.0f
                 : ((is_spec == 1) ? 22.0f : ((B >= 4) ? 22.0f : 19.0f));
-            float w13_c = (e->res_b_w13_cost > 0.0f) ? e->res_b_w13_cost : auto_w13_c;
-            float w2_c  = (e->res_b_w2_cost  > 0.0f) ? e->res_b_w2_cost  : auto_w2_c;
+            float w13_c = (env_w13_c > 0.0f) ? env_w13_c : ((e->res_b_w13_cost > 0.0f) ? e->res_b_w13_cost : auto_w13_c);
+            float w2_c  = (env_w2_c  > 0.0f) ? env_w2_c  : ((e->res_b_w2_cost  > 0.0f) ? e->res_b_w2_cost  : auto_w2_c);
             int nw13 = 0, nw2 = 0;
             for (int ei = 0; ei < max_n; ++ei) {
               float c = 7.8f + 0.65f * (float)ex_cnt[ei];
@@ -21881,21 +21890,24 @@ static int q4_decode_batch_fused(
           }
           mb_w13_claim_s.v = l; mb_w13_done_s.v = l;
           mb_w2_claim_s.v  = l; mb_w2_done_s.v  = l;
+          mb_cpu_q_it_s.v   = (n_npu_w13_b > 0) ? ex_base[n_npu_w13_b] : B;
           mb_cpu_q_done_s.v = 0;
           mb_w13_it_s.v     = n_npu_w13_b * 8;
           mb_w13_rung_s.v   = (n_npu_w13_b > 1) ? 0 : 1;
+          mb_w2_rung_s.v    = 0;
           for (int ei = n_npu_w13_b; ei < E_tot; ++ei) mb_ex_done[ei] = 0;
         }
         #pragma omp barrier
         {
-          // Wave 38A: Single-Barrier Fused Stage A+B1!
-          // tid < n_npu_r: quant+pack NPU routed experts [1..n_npu_w13_b-1] straight from L1D!
-          // tid >= n_npu_r: quant ALL CPU experts [p_cpu_start..P_tot) simultaneously!
+          // Single-Barrier Fused Stage A+B1 with all-16-core cooperative CPU x13 quantization!
+          // tid < n_npu_r: quant+pack NPU routed experts [1..n_npu_w13_b-1] straight from L1D, then join CPU quant!
+          // tid >= n_npu_r: immediately quant CPU experts [p_cpu_start..P_tot) cooperatively!
           const int P_npu_w13 = (n_npu_w13_b > 0) ? ex_base[n_npu_w13_b] : 0;
           const int P_npu_w2  = (n_npu_w2_b  > 0) ? ex_base[n_npu_w2_b]  : 0;
           const int n_npu_r   = (n_npu_w13_b > 1) ? (n_npu_w13_b - 1) : 0;
           const int p_cpu_start = (n_npu_w13_b > 0) ? P_npu_w13 : B; // sh_w13 [0..B) already quantized in Phase 1a!
-          const int n_qthr = 16 - n_npu_r;
+          const int tot_q = P_tot - p_cpu_start;
+
           if (tid < n_npu_r) {
             int ei = 1 + tid, ex = ex_ids[ei], cnt = ex_cnt[ei], base = ex_base[ei];
             const float* su13 = L->moe_scales + (size_t)ex * Q4_MOE_SC_F;
@@ -21920,19 +21932,24 @@ static int q4_decode_batch_fused(
               _mm_sfence();
               __atomic_store_n(&mb_w13_rung_s.v, 1, __ATOMIC_RELEASE);
             }
-          } else {
-            int qtid = tid - n_npu_r, tot_q = P_tot - p_cpu_start;
-            int q0 = p_cpu_start + (tot_q * qtid) / n_qthr;
-            int q1 = p_cpu_start + (tot_q * (qtid + 1)) / n_qthr;
-            for (int p = q0; p < q1; ++p) {
-              int ex = ex_ids[pair_ex[p]];
-              const float* su13 = L->moe_scales + (size_t)ex * Q4_MOE_SC_F;
-              q4_quant_x_vnni_1(e, e->sc_in + (size_t)pair_tok[p] * Q4_H, su13, Q4_H, &sx13[p], x13_all + (size_t)p * Q4_H);
-            }
-            __atomic_add_fetch(&mb_cpu_q_done_s.v, 1, __ATOMIC_RELEASE);
           }
-          // Wave 60B: Zero-barrier early CPU W13 + L2-hot 8th-blk fused SwiGLU (-80 OMP barriers/step, 0.000e+00 bit-exact!)
-          while (__atomic_load_n(&mb_cpu_q_done_s.v, __ATOMIC_ACQUIRE) < n_qthr) _mm_pause();
+          // All 16 threads cooperatively quantize CPU experts [p_cpu_start..P_tot) (zero 5-thread stall at high nw13!)
+          if (tot_q > 0) {
+            int my_done = 0;
+            for (;;) {
+              int p0 = __atomic_fetch_add(&mb_cpu_q_it_s.v, 2, __ATOMIC_RELAXED);
+              if (p0 >= P_tot) break;
+              int p1 = p0 + 2; if (p1 > P_tot) p1 = P_tot;
+              for (int p = p0; p < p1; ++p) {
+                int ex = ex_ids[pair_ex[p]];
+                const float* su13 = L->moe_scales + (size_t)ex * Q4_MOE_SC_F;
+                q4_quant_x_vnni_1(e, e->sc_in + (size_t)pair_tok[p] * Q4_H, su13, Q4_H, &sx13[p], x13_all + (size_t)p * Q4_H);
+              }
+              my_done += (p1 - p0);
+            }
+            if (my_done > 0) __atomic_add_fetch(&mb_cpu_q_done_s.v, my_done, __ATOMIC_RELEASE);
+            while (__atomic_load_n(&mb_cpu_q_done_s.v, __ATOMIC_ACQUIRE) < tot_q) _mm_pause();
+          }
           {
             const int it_end = E_tot * 8;
             for (;;) {
@@ -22038,6 +22055,7 @@ static int q4_decode_batch_fused(
                                   wsel, (ei == n_npu_w2_b - 1) ? 1u : 0u);
               }
               _mm_sfence();
+              __atomic_store_n(&mb_w2_rung_s.v, 1, __ATOMIC_RELEASE);
             }
           } else if (P_npu_w13 > 0) {
             #pragma omp for schedule(static)
@@ -22047,7 +22065,7 @@ static int q4_decode_batch_fused(
               q4_swiglu_quant_x2_512(e, gu_all + (size_t)p * Q4_MOE_W13_N, su2, &sx2[p], x2_all + (size_t)p * Q4_I_MOE);
             }
           }
-          // Wave 26D+34B v2+42A: Concurrent 32-Core NPU || Lockstep CPU W2 with next-expert L1D prefetch!
+          // Stage D: Concurrent 32-Core NPU || Lockstep CPU W2 with next-expert L1D prefetch!
           {
             int blk = (tid & 3) * 4 + (tid >> 2);
             int i0 = blk * 128;
@@ -22103,6 +22121,7 @@ static int q4_decode_batch_fused(
               if (__atomic_load_n(&mb_w2_done_s.v, __ATOMIC_ACQUIRE) < lseq) {
                 int exp = l;
                 if (__atomic_compare_exchange_n(&mb_w2_claim_s.v, &exp, lseq, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                  while (!__atomic_load_n(&mb_w2_rung_s.v, __ATOMIC_ACQUIRE)) _mm_pause();
                   q4_res_wait(e);
                   __atomic_store_n(&mb_w2_done_s.v, lseq, __ATOMIC_RELEASE);
                 } else {
