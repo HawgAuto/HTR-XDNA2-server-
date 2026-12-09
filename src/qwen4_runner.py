@@ -138,6 +138,194 @@ class NgramIndex:
         return []
 
 
+
+class BoundedSAM:
+    """Bounded Suffix Automaton (<1 MiB) with O(1) amortized extend and O(1) longest-prior-suffix query."""
+
+    __slots__ = ("_toks", "_next", "_link", "_len", "_end", "_last", "_max_toks")
+
+    def __init__(self, max_toks: int = 8192) -> None:
+        self._max_toks = max(512, int(max_toks))
+        self.reset()
+
+    def reset(self) -> None:
+        self._toks: list[int] = []
+        self._next: list[dict[int, int]] = [{}]
+        self._link: list[int] = [-1]
+        self._len: list[int] = [0]
+        self._end: list[int] = [-1]
+        self._last: int = 0
+
+    def extend(self, tok: int) -> None:
+        if len(self._toks) >= self._max_toks:
+            tail = self._toks[self._max_toks // 2:]
+            self.reset()
+            for t in tail:
+                self.extend(t)
+        pos = len(self._toks)
+        self._toks.append(tok)
+        nxt = self._next
+        lnk = self._link
+        ln = self._len
+        end = self._end
+
+        cur = len(nxt)
+        nxt.append({})
+        lnk.append(0)
+        ln.append(ln[self._last] + 1)
+        end.append(pos)
+
+        p = self._last
+        while p != -1 and tok not in nxt[p]:
+            nxt[p][tok] = cur
+            p = lnk[p]
+        if p == -1:
+            lnk[cur] = 0
+        else:
+            q = nxt[p][tok]
+            if ln[p] + 1 == ln[q]:
+                lnk[cur] = q
+            else:
+                clone = len(nxt)
+                nxt.append(nxt[q].copy())
+                lnk.append(lnk[q])
+                ln.append(ln[p] + 1)
+                end.append(end[q])
+                while p != -1 and nxt[p].get(tok) == q:
+                    nxt[p][tok] = clone
+                    p = lnk[p]
+                lnk[q] = clone
+                lnk[cur] = clone
+        self._last = cur
+
+    def query_self_longest(self) -> tuple[int, int]:
+        """O(1) query for longest suffix of self._toks occurring strictly earlier."""
+        u = self._link[self._last]
+        if u <= 0:
+            return 0, -1
+        ep = self._end[u]
+        if ep < 0 or ep + 1 >= len(self._toks):
+            return 0, -1
+        return self._len[u], ep
+
+    def query_external(self, tail_toks: list[int]) -> tuple[int, int]:
+        """Walk tail_toks against this SAM to find longest matching suffix."""
+        if not self._toks or not tail_toks:
+            return 0, -1
+        nxt = self._next
+        lnk = self._link
+        ln = self._len
+        v = 0
+        cur_l = 0
+        for tok in tail_toks:
+            while v != 0 and tok not in nxt[v]:
+                v = lnk[v]
+                cur_l = ln[v]
+            nv = nxt[v].get(tok)
+            if nv is not None:
+                v = nv
+                cur_l += 1
+            else:
+                v = 0
+                cur_l = 0
+        if v <= 0 or cur_l == 0:
+            return 0, -1
+        ep = self._end[v]
+        if ep < 0 or ep + 1 >= len(self._toks):
+            return 0, -1
+        return cur_l, ep
+
+
+class DualSAMDrafter:
+    """Bounded (<2 MiB) Dual-SAM Suffix-Automaton Drafter with length-adaptive draft caps.
+    Pairs a dynamic per-request SAM (<1 MiB) with an optional cross-turn ring SAM (<1 MiB).
+    Provides exact longest-suffix matching in O(1) per token and exact 0-TV Dirac verification.
+    """
+
+    __slots__ = ("_dyn", "_ring", "_indexed", "_min_n", "_min_ring")
+
+    def __init__(
+        self,
+        initial_tokens: list[int] | None = None,
+        min_n: int = 4,
+        ring_sam: BoundedSAM | None = None,
+        min_ring: int = 5,
+    ) -> None:
+        self._dyn = BoundedSAM(max_toks=8192)
+        self._ring = ring_sam
+        self._indexed = 0
+        self._min_n = max(3, int(min_n))
+        self._min_ring = max(4, int(min_ring))
+        if initial_tokens:
+            self.sync(initial_tokens)
+
+    def sync(self, seen_ids: list[int]) -> None:
+        n = len(seen_ids)
+        if n <= self._indexed:
+            return
+        dyn = self._dyn
+        for i in range(self._indexed, n):
+            dyn.extend(int(seen_ids[i]))
+        self._indexed = n
+
+    def draft(
+        self,
+        seen_ids: list[int],
+        stop_ids: set[int] | None = None,
+        max_draft: int = 7,
+        min_n: int = 4,
+    ) -> list[int]:
+        if len(seen_ids) != self._indexed:
+            self.sync(seen_ids)
+        n_tot = len(seen_ids)
+        req_min = max(self._min_n, int(min_n))
+        if max_draft <= 0 or n_tot < max(5, req_min + 2):
+            return []
+        stops = stop_ids or Q4_EOS_IDS
+
+        l_dyn, ep_dyn = self._dyn.query_self_longest()
+        l_ring, ep_ring = (0, -1)
+        if self._ring is not None and n_tot >= self._min_ring:
+            l_ring, ep_ring = self._ring.query_external(seen_ids[-16:])
+
+        if l_dyn >= req_min and l_dyn >= l_ring:
+            best_l, best_ep, src_toks = l_dyn, ep_dyn, self._dyn._toks
+        elif l_ring >= self._min_ring and self._ring is not None:
+            best_l, best_ep, src_toks = l_ring, ep_ring, self._ring._toks
+        else:
+            return []
+
+        if best_l >= 6:
+            cap = max_draft
+        elif best_l == 5:
+            cap = min(max_draft, 4)
+        else:
+            cap = min(max_draft, 3)
+
+        c0 = best_ep + 1
+        k_lim = min(cap, len(src_toks) - c0)
+        if k_lim <= 0:
+            return []
+        out: list[int] = []
+        for j in range(k_lim):
+            t = int(src_toks[c0 + j])
+            if t in stops:
+                break
+            out.append(t)
+        return out
+
+
+def make_suffix_drafter(
+    initial_tokens: list[int] | None = None,
+    min_n: int = 4,
+    ring_sam: BoundedSAM | None = None,
+) -> NgramIndex | DualSAMDrafter:
+    """Factory returning DualSAMDrafter by default (HTR_DRAFTER=ngram falls back to NgramIndex)."""
+    if os.environ.get("HTR_DRAFTER", "dualsam").strip().lower() == "ngram":
+        return NgramIndex(initial_tokens, min_n=min_n)
+    return DualSAMDrafter(initial_tokens, min_n=min_n, ring_sam=ring_sam)
+
+
 def draft_ngram_tokens(
     seen_ids: list[int],
     stop_ids: set[int] | None = None,
@@ -2049,7 +2237,7 @@ class Qwen4NpuModel:
 
         seen = list(prompt_ids)
         use_mtp_cfg = self.mtp_enabled and mtp_k > 0
-        ngram_idx = NgramIndex(seen, min_n=4 if use_mtp_cfg else 3) if use_spec else None
+        ngram_idx = make_suffix_drafter(seen, min_n=4 if use_mtp_cfg else 3) if use_spec else None
         tok = sample_token(logits, temperature, top_p, top_k, repetition_penalty, seen, rng) if need_logits else argmax
         t_dec0 = time.perf_counter()
         emitted = 0

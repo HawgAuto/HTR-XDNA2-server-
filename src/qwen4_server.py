@@ -46,7 +46,7 @@ import numpy as np
 from pydantic import BaseModel, ConfigDict
 import uvicorn
 
-from qwen4_runner import Q4_MAX_SLOTS, NgramIndex, Qwen4NpuModel, draft_ngram_tokens, sample_token
+from qwen4_runner import Q4_MAX_SLOTS, BoundedSAM, DualSAMDrafter, NgramIndex, Qwen4NpuModel, draft_ngram_tokens, make_suffix_drafter, sample_token
 from qwen4_vision import (
     DEFAULT_MAX_PIXELS,
     DEFAULT_MIN_PIXELS,
@@ -82,7 +82,7 @@ class _GenRequest:
     cancelled: bool = False
     submitted_t: float = field(default_factory=time.perf_counter)
     prefill_ms: float = 0.0
-    ngram_idx: NgramIndex | None = None
+    ngram_idx: NgramIndex | DualSAMDrafter | None = None
     max_stop_len: int = 0
     dec_anchor: int = 0
     dec_prefix: str = ""
@@ -124,6 +124,7 @@ class Qwen4Scheduler:
         self.prefix_cache_bytes = prefix_cache_bytes
         self.spec_enable = bool(spec_enable)
         self.mspec_enable = bool(mspec_enable) and bool(spec_enable)
+        self._sam_ring = BoundedSAM(max_toks=8192) if os.environ.get("HTR_SAM_RING", "0").strip() == "1" else None
         self.mtp_enable = bool(mtp_enable)
         self.mtp_k = max(0, min(int(mtp_k), 7))
         self.mtp_min_margin = float(mtp_min_margin)
@@ -221,6 +222,9 @@ class Qwen4Scheduler:
             req.cancelled = True
 
     def _finish_req(self, req: _GenRequest, reason: str = "stop", error: str | None = None) -> None:
+        if self._sam_ring is not None and error is None and req.emitted > 4:
+            for _t in req.seen_ids[len(req.prompt_ids):]:
+                self._sam_ring.extend(int(_t))
         slot = req.slot
         req.slot = -1
         if error is not None:
@@ -714,7 +718,7 @@ class Qwen4Scheduler:
             if rem_toks >= 2:
                 use_mtp = self.mtp_enable and self.model.mtp_enabled and self.mtp_k > 0
                 if req.ngram_idx is None:
-                    req.ngram_idx = NgramIndex(req.seen_ids, min_n=4 if use_mtp else 3)
+                    req.ngram_idx = make_suffix_drafter(req.seen_ids, min_n=4 if use_mtp else 3, ring_sam=getattr(self, "_sam_ring", None))
                 # Wave 44A: 4-gram >=3 draft threshold (+37 t/s on code editing/refactoring, 0 false hits on novel code!)
                 ngram_d = req.ngram_idx.draft(
                     req.seen_ids,
@@ -801,7 +805,7 @@ class Qwen4Scheduler:
                 can_mspec = (k_mspec >= 1)
                 for req, mk_s in zip(self._active, max_k_slots):
                     if req.ngram_idx is None:
-                        req.ngram_idx = NgramIndex(req.seen_ids, min_n=4 if use_mtp else 3)
+                        req.ngram_idx = make_suffix_drafter(req.seen_ids, min_n=4 if use_mtp else 3, ring_sam=getattr(self, "_sam_ring", None))
                     ng = req.ngram_idx.draft(
                         req.seen_ids,
                         stop_ids=self.model.protocol.stop_ids,
