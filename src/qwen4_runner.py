@@ -956,6 +956,18 @@ class Qwen4NpuModel:
             ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
         ]
         L.q4_engine_mspec_draft_verify_k.restype = ctypes.c_int
+        L.q4_engine_spec_verify_multi_ragged.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        L.q4_engine_spec_verify_multi_ragged.restype = ctypes.c_int
+        L.q4_engine_mspec_draft_verify_ragged.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_float,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        L.q4_engine_mspec_draft_verify_ragged.restype = ctypes.c_int
         L.q4_engine_set_hybrid_dec.argtypes = [ctypes.c_void_p, ctypes.c_int]
         L.q4_engine_set_hc_int8.argtypes = [ctypes.c_void_p, ctypes.c_int]
         L.q4_engine_set_so4_pf.argtypes = [ctypes.c_void_p, ctypes.c_int]
@@ -1834,17 +1846,15 @@ class Qwen4NpuModel:
         rngs: list[np.random.Generator] | None = None,
         k_per_slot: int = 1,
         min_margin: float = 0.0,
+        max_k_per_slot: list[int] | None = None,
     ) -> tuple[list[list[int]], list[int]] | None:
-        """Wave 39B + 40C: Concurrent Multi-Slot Speculative Decoding with Batched Native MTP!
-        Supports B = 2..4, K = 1..3 with B * (K + 1) <= 8 (e.g. B=2 adaptive K=1..2, B=3 K=1, B=4 K=1).
-        preset_drafts may be list[int] (K=1) or list[list[int]] (B x K); entries >= 0 use preset (N-gram),
-        -1 drafts via single-OMP 16-core Batched Native MTP inside the SAME 32-core resident NPU epoch!
-        Supports mixed greedy & exact lossless Leviathan sampled requests.
-        Returns (emitted_per_slot, acc_per_slot) or None if batch is ineligible.
+        """Concurrent Multi-Slot Speculative Decoding with Per-Slot Ragged M<=12 Water-Filling!
+        Supports B = 2..4 with asymmetric per-slot draft depth K_s (sum(1 + K_s) <= 12) allocated by
+        highest marginal survival probability, for both greedy and exact lossless Leviathan rejection sampling.
         """
         B = len(slot_ids)
         K = int(k_per_slot)
-        if B < 2 or B > 4 or K < 1 or K > 5 or B * (K + 1) > Q4_MAX_VERIFY_M:
+        if B < 2 or B > 4 or K < 1 or K > 10:
             return None
         if len(preset_drafts) == B and isinstance(preset_drafts[0], (list, tuple)):
             flat_presets: list[int] = []
@@ -1857,13 +1867,21 @@ class Qwen4NpuModel:
                 return None
             flat_presets = [int(x) for x in preset_drafts]  # type: ignore[arg-type]
 
+        if max_k_per_slot is not None:
+            mk_list = [max(0, min(K, int(x))) for x in max_k_per_slot]
+            if len(mk_list) != B:
+                return None
+        else:
+            mk_list = [K] * B
+
         caller_step = K + 1
         s_arr = np.ascontiguousarray(slot_ids, dtype=np.int32)
         lt_arr = np.ascontiguousarray(last_toks, dtype=np.int64)
         dr_arr = np.ascontiguousarray(flat_presets, dtype=np.int64)
-        ams = np.empty(B * caller_step, dtype=np.int32)
+        mk_arr = np.ascontiguousarray(mk_list, dtype=np.int32)
+        ams = np.empty(Q4_MAX_VERIFY_M, dtype=np.int32)
         used_mtp = np.zeros(B, dtype=np.int32)
-        eff_k_c = ctypes.c_int(0)
+        eff_ks = np.zeros(B, dtype=np.int32)
         any_lg = any(need_logits_flags)
 
         def _record_stats(s: int, eff_k: int, acc: int) -> None:
@@ -1895,23 +1913,23 @@ class Qwen4NpuModel:
         if not any_lg:
             ncs = np.empty(B, dtype=np.int32)
             emitted_flat = np.empty(B * caller_step, dtype=np.int64)
-            rc = int(self.lib.q4_engine_mspec_draft_verify_k(
+            rc = int(self.lib.q4_engine_mspec_draft_verify_ragged(
                 self.eng, s_arr.ctypes.data, lt_arr.ctypes.data, dr_arr.ctypes.data,
-                B, K, ctypes.c_float(float(min_margin)),
+                B, K, mk_arr.ctypes.data, ctypes.c_float(float(min_margin)),
                 0, ams.ctypes.data, used_mtp.ctypes.data,
-                1, ncs.ctypes.data, emitted_flat.ctypes.data, ctypes.byref(eff_k_c),
+                1, ncs.ctypes.data, emitted_flat.ctypes.data, eff_ks.ctypes.data,
             ))
             if rc in (-4, -5):
                 return None
             if rc != 0:
-                raise RuntimeError(f"q4_engine_mspec_draft_verify_k(greedy) failed rc={rc}")
-            eff_k = int(eff_k_c.value)
+                raise RuntimeError(f"q4_engine_mspec_draft_verify_ragged(greedy) failed rc={rc}")
             emitted_out: list[list[int]] = []
             acc_out: list[int] = []
             for s in range(B):
                 sid = int(slot_ids[s])
                 nc = int(ncs[s])
                 acc = nc - 1
+                ek = int(eff_ks[s])
                 em = [int(emitted_flat[s * caller_step + j]) for j in range(nc)]
                 emitted_out.append(em)
                 acc_out.append(acc)
@@ -1921,34 +1939,36 @@ class Qwen4NpuModel:
                         self._slot_tokens[sid].append(int(dr_arr[s * K + j]))
                     self._slot_last_am[sid] = em[-1]
                     self._slot_last_lg[sid] = None
-                _record_stats(s, eff_k, acc)
+                _record_stats(s, ek, acc)
             return emitted_out, acc_out
 
         # Mixed or all-sampled batch: exact lossless Leviathan rejection sampling per request!
-        logits_all = self._get_spec_logits_buf(B * caller_step)
-        rc = int(self.lib.q4_engine_mspec_draft_verify_k(
+        logits_all = self._get_spec_logits_buf(Q4_MAX_VERIFY_M)
+        rc = int(self.lib.q4_engine_mspec_draft_verify_ragged(
             self.eng, s_arr.ctypes.data, lt_arr.ctypes.data, dr_arr.ctypes.data,
-            B, K, ctypes.c_float(float(min_margin)),
+            B, K, mk_arr.ctypes.data, ctypes.c_float(float(min_margin)),
             logits_all.ctypes.data, ams.ctypes.data, used_mtp.ctypes.data,
-            0, 0, 0, ctypes.byref(eff_k_c),
+            0, 0, 0, eff_ks.ctypes.data,
         ))
         if rc in (-4, -5):
             return None
         if rc != 0:
-            raise RuntimeError(f"q4_engine_mspec_draft_verify_k(sampled) failed rc={rc}")
+            raise RuntimeError(f"q4_engine_mspec_draft_verify_ragged(sampled) failed rc={rc}")
 
-        eff_k = int(eff_k_c.value)
-        ms_step = eff_k + 1
         emitted_out = []
         acc_out = []
         ncs_list: list[int] = []
+        slot_offs: list[int] = []
+        off = 0
         for s in range(B):
-            slot_drafts = [int(dr_arr[s * K + j]) for j in range(eff_k)]
+            ek = int(eff_ks[s])
+            slot_offs.append(off)
+            slot_drafts = [int(dr_arr[s * K + j]) for j in range(ek)]
             if not need_logits_flags[s]:
                 acc = 0
-                while acc < eff_k and int(ams[s * ms_step + acc]) == slot_drafts[acc]:
+                while acc < ek and int(ams[off + acc]) == slot_drafts[acc]:
                     acc += 1
-                em = slot_drafts[:acc] + [int(ams[s * ms_step + acc])]
+                em = slot_drafts[:acc] + [int(ams[off + acc])]
             else:
                 temp = temperatures[s] if temperatures is not None else 0.7
                 tp = top_ps[s] if top_ps is not None else 0.95
@@ -1959,8 +1979,8 @@ class Qwen4NpuModel:
                 cur_seen = list(seen) if (rep != 1.0 and seen is not None) else None
                 acc = 0
                 bonus = -1
-                for j in range(eff_k):
-                    idx, probs = _logits_to_dist(logits_all[s * ms_step + j], temp, tp, tk, rep, cur_seen)
+                for j in range(ek):
+                    idx, probs = _logits_to_dist(logits_all[off + j], temp, tp, tk, rep, cur_seen)
                     d = slot_drafts[j]
                     hit = np.where(idx == d)[0]
                     p_d = float(probs[hit[0]]) if hit.size > 0 else 0.0
@@ -1980,12 +2000,13 @@ class Qwen4NpuModel:
                             bonus = int(idx[0])
                         break
                 if bonus < 0:
-                    idx1, probs1 = _logits_to_dist(logits_all[s * ms_step + eff_k], temp, tp, tk, rep, cur_seen)
+                    idx1, probs1 = _logits_to_dist(logits_all[off + ek], temp, tp, tk, rep, cur_seen)
                     bonus = int(idx1[0]) if len(idx1) == 1 else int(rng.choice(idx1, p=probs1))
                 em = slot_drafts[:acc] + [bonus]
             ncs_list.append(acc + 1)
             emitted_out.append(em)
             acc_out.append(acc)
+            off += ek + 1
 
         ncs_arr = np.ascontiguousarray(ncs_list, dtype=np.int32)
         rc2 = int(self.lib.q4_engine_spec_commit_multi(self.eng, s_arr.ctypes.data, ncs_arr.ctypes.data, B))
@@ -1995,13 +2016,14 @@ class Qwen4NpuModel:
         for s in range(B):
             sid = int(slot_ids[s])
             acc = acc_out[s]
+            ek = int(eff_ks[s])
             if 0 <= sid < Q4_MAX_SLOTS:
                 self._slot_tokens[sid].append(int(last_toks[s]))
                 for j in range(acc):
                     self._slot_tokens[sid].append(int(dr_arr[s * K + j]))
-                self._slot_last_am[sid] = int(ams[s * ms_step + acc])
+                self._slot_last_am[sid] = int(ams[slot_offs[s] + acc])
                 self._slot_last_lg[sid] = None
-            _record_stats(s, eff_k, acc)
+            _record_stats(s, ek, acc)
         return emitted_out, acc_out
 
     def generate_stream(

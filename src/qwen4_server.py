@@ -784,43 +784,41 @@ class Qwen4Scheduler:
         tok_ids = [r.last_tok for r in self._active]
         any_need_logits = any(r.need_logits for r in self._active)
 
-        # Wave 39B + 40C: Concurrent Multi-Slot Speculative Decoding (Batched Native MTP: B=2 adaptive K=1..2, B=3/4 K=1!)
+        # Concurrent Multi-Slot Speculative Decoding with Per-Slot Ragged M<=12 Water-Filling!
         if 2 <= B <= 4 and self.mspec_enable:
-            min_room = min(
+            rooms = [
                 min(r.max_tokens - r.emitted, self.max_seq - 1 - len(r.seen_ids))
                 for r in self._active
-            )
-            if min_room >= 2:
+            ]
+            if max(rooms) >= 2:
                 use_mtp = self.mtp_enable and self.model.mtp_enabled and self.mtp_k > 0
-                # B=2 -> K<=5, B=3 -> K<=3, B=4 -> K<=2 (all dynamically PAV-gated within M<=12!)
-                max_k_for_b = (12 // B) - 1
-                k_cap = min(max_k_for_b, min_room - 1)
-                k_mspec = min(k_cap, self.mtp_k) if use_mtp else min(3 if B == 2 else 1, k_cap)
+                # Per-slot asymmetric K_s cap within M<=12 water-filling budget (e.g. B=4 -> K_s<=6, sum(1+K_s)<=12!)
+                k_lim_b = min(self.mtp_k, 12 - B) if use_mtp else min(3 if B == 2 else 1, 12 - B)
+                max_k_slots = [max(0, min(k_lim_b, rm - 1)) for rm in rooms]
+                k_mspec = max(max_k_slots)
                 mm_mspec = self.mtp_min_margin if (k_mspec >= 2 and use_mtp) else 0.0
                 preset_rows: list[list[int]] = []
-                can_mspec = True
-                for req in self._active:
+                can_mspec = (k_mspec >= 1)
+                for req, mk_s in zip(self._active, max_k_slots):
                     if req.ngram_idx is None:
                         req.ngram_idx = NgramIndex(req.seen_ids, min_n=4 if use_mtp else 3)
                     ng = req.ngram_idx.draft(
                         req.seen_ids,
                         stop_ids=self.model.protocol.stop_ids,
-                        max_draft=k_mspec,
+                        max_draft=mk_s,
                         min_n=4 if use_mtp else 3,
-                    )
+                    ) if mk_s >= 1 else []
                     row = list(ng[:k_mspec])
                     if len(row) < k_mspec:
                         if use_mtp:
                             row.extend([-1] * (k_mspec - len(row)))
-                        elif len(row) >= 1 and k_mspec > 1:
-                            k_mspec = 1
-                            mm_mspec = 0.0
-                            row = row[:1]
-                            preset_rows = [r[:1] for r in preset_rows]
                         else:
-                            can_mspec = False
-                            break
+                            # Non-MTP n-gram only: cap this slot to its n-gram length!
+                            max_k_slots[len(preset_rows)] = len(row)
+                            row.extend([-1] * (k_mspec - len(row)))
                     preset_rows.append(row)
+                if not use_mtp and max(max_k_slots) == 0:
+                    can_mspec = False
                 if can_mspec:
                     try:
                         mres = self.model.spec_step_multi_batch(
@@ -836,6 +834,7 @@ class Qwen4Scheduler:
                             rngs=[r.rng for r in self._active],
                             k_per_slot=k_mspec,
                             min_margin=mm_mspec,
+                            max_k_per_slot=max_k_slots,
                         )
                     except Exception as exc:
                         for req in self._active:

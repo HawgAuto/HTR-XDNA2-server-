@@ -3291,11 +3291,17 @@ typedef struct q4_engine {
 
   // Wave 39B + 40C: Concurrent Multi-Slot Speculative Decoding (B_slots = 2..4, K = 1..5, B_slots*(K+1) <= Q4_MAX_VERIFY_M)
   // Slot 0 reuses spec_bak_* (0 extra RAM when B=1); slots 1..3 lazily allocated on first B_slots>=2 call.
+  int       mspec_ragged_enabled;
   int       mspec_B_slots;
-  int       mspec_step;      // K_per_slot + 1 (2..6)
+  int       mspec_step;      // max(mspec_len[0..B-1]) for legacy diagnostics
+  int       mspec_M_tot;     // sum(mspec_len[0..B-1]) <= Q4_MAX_VERIFY_M
+  int       mspec_off[Q4_MSPEC_MAX_SLOTS];
+  int       mspec_len[Q4_MSPEC_MAX_SLOTS];
+  int       mspec_tok_s[Q4_MAX_VERIFY_M];
+  int       mspec_tok_j[Q4_MAX_VERIFY_M];
   int       mspec_slot_ids[Q4_MSPEC_MAX_SLOTS];
   int       mspec_start_pos[Q4_MSPEC_MAX_SLOTS];
-  int64_t   mspec_tokens[Q4_MSPEC_MAX_SLOTS][6];
+  int64_t   mspec_tokens[Q4_MSPEC_MAX_SLOTS][Q4_MAX_VERIFY_M];
   int       mspec_bak_ple_pos[Q4_MSPEC_MAX_SLOTS];
   int64_t   mspec_bak_ple_prev2[Q4_MSPEC_MAX_SLOTS][2];
   int       mspec_bak_comp_b0[Q4_MSPEC_MAX_SLOTS];
@@ -16316,6 +16322,11 @@ q4_engine_t* q4_engine_create(
     const char* ev = getenv("HTR_GDN_DEF_REP");
     if (ev && *ev && atoi(ev) == 0) e->gdn_def_rep_enabled = 0;
   }
+  e->mspec_ragged_enabled = 1;
+  {
+    const char* ev = getenv("HTR_MSPEC_RAGGED");
+    if (ev && *ev && atoi(ev) == 0) e->mspec_ragged_enabled = 0;
+  }
   e->use_so4_pf = 0; // Silicon-verified: i8_pf512_128 beats so4_pf512 v2 1.5x (741 vs 592 tok/s)!
 
   e->ctx = xdna_open("xdna://0?columns=8");
@@ -21839,8 +21850,7 @@ static int q4_decode_batch_fused(
   const int res_b_qsa_np = use_res ? ((e->res_b_qsa_np > 0) ? e->res_b_qsa_np : auto_b_qsa_np) : 0;
   const int res_b_out_np = (use_res && B >= 2 && B <= Q4_MAX_VERIFY_M && e->res_b_out_np >= 0)
       ? ((e->res_b_out_np > 0) ? e->res_b_out_np : auto_b_out_np) : 0;
-  const int ms_step = (is_spec == 2 && e->mspec_step >= 2) ? e->mspec_step : 2;
-  const int ms_B_sl = (is_spec == 2) ? (B / ms_step) : 0;
+  const int ms_B_sl = (is_spec == 2) ? e->mspec_B_slots : 0;
   uint8_t* res_x_ptr = use_res ? (uint8_t*)xdna_buf_ptr(e->res_x_bo) : NULL;
   uint8_t* y_res_u8  = use_res ? (uint8_t*)xdna_buf_ptr(e->y_dec)    : NULL;
   const int32_t* y_res_raw = (const int32_t*)y_res_u8;
@@ -21882,11 +21892,17 @@ static int q4_decode_batch_fused(
         }
       } else if (is_spec == 2) {
         for (int s = 0; s < ms_B_sl; ++s) {
-          q4_slot_t* sl = slots_b[s * ms_step];
-          qwen4_ple_compute_ngram_ids(token_ids + s * ms_step, ms_step, sl->ple_prev2, Q4_EOS_ID,
-                                      e->ple_mults, e->ple_sizes, e->ple_offsets, e->ple_async_ids + (size_t)(s * ms_step) * 16);
-          sl->ple_prev2[0] = token_ids[s * ms_step + ms_step - 2];
-          sl->ple_prev2[1] = token_ids[s * ms_step + ms_step - 1];
+          const int off_s = e->mspec_off[s], len_s = e->mspec_len[s];
+          q4_slot_t* sl = slots_b[off_s];
+          qwen4_ple_compute_ngram_ids(token_ids + off_s, len_s, sl->ple_prev2, Q4_EOS_ID,
+                                      e->ple_mults, e->ple_sizes, e->ple_offsets, e->ple_async_ids + (size_t)off_s * 16);
+          if (len_s == 1) {
+            sl->ple_prev2[0] = sl->ple_prev2[1];
+            sl->ple_prev2[1] = token_ids[off_s];
+          } else {
+            sl->ple_prev2[0] = token_ids[off_s + len_s - 2];
+            sl->ple_prev2[1] = token_ids[off_s + len_s - 1];
+          }
         }
       } else {
         for (int b = 0; b < B; ++b) {
@@ -21915,11 +21931,17 @@ static int q4_decode_batch_fused(
       } else if (is_spec == 2) {
         int64_t ids_b[Q4_MAX_VERIFY_M * 16];
         for (int s = 0; s < ms_B_sl; ++s) {
-          q4_slot_t* sl = slots_b[s * ms_step];
-          qwen4_ple_compute_ngram_ids(token_ids + s * ms_step, ms_step, sl->ple_prev2, Q4_EOS_ID,
-                                      e->ple_mults, e->ple_sizes, e->ple_offsets, ids_b + (size_t)(s * ms_step) * 16);
-          sl->ple_prev2[0] = token_ids[s * ms_step + ms_step - 2];
-          sl->ple_prev2[1] = token_ids[s * ms_step + ms_step - 1];
+          const int off_s = e->mspec_off[s], len_s = e->mspec_len[s];
+          q4_slot_t* sl = slots_b[off_s];
+          qwen4_ple_compute_ngram_ids(token_ids + off_s, len_s, sl->ple_prev2, Q4_EOS_ID,
+                                      e->ple_mults, e->ple_sizes, e->ple_offsets, ids_b + (size_t)off_s * 16);
+          if (len_s == 1) {
+            sl->ple_prev2[0] = sl->ple_prev2[1];
+            sl->ple_prev2[1] = token_ids[off_s];
+          } else {
+            sl->ple_prev2[0] = token_ids[off_s + len_s - 2];
+            sl->ple_prev2[1] = token_ids[off_s + len_s - 1];
+          }
         }
         int rc = qwen4_ple_gather_ids(e->ple_ssd, ids_b, (int64_t)B * 16, (char*)e->sc_ple_bf16, 16, 4);
         if (rc != 0) { fprintf(stderr, "FATAL: qwen4_ple_gather_ids mspec rc=%d\n", rc); abort(); }
@@ -22020,7 +22042,7 @@ static int q4_decode_batch_fused(
   int      qsa_n_sel[Q4_MAX_VERIFY_M];
   int      any_sparse_qsa = 0;
   for (int b = 0; b < B; ++b) {
-    int adv = (is_spec == 1) ? (b + 1) : ((is_spec == 2) ? ((b % ms_step) + 1) : 1);
+    int adv = (is_spec == 1) ? (b + 1) : ((is_spec == 2) ? (e->mspec_tok_j[b] + 1) : 1);
     if (slots_b[b]->seq_len + adv > Q4_IDX_BUDGET) any_sparse_qsa = 1;
   }
 
@@ -22522,19 +22544,20 @@ static int q4_decode_batch_fused(
             #pragma omp for collapse(2) schedule(static)
             for (int s = 0; s < ms_B_sl; ++s) {
               for (int ch = 0; ch < Q4_HC_H; ch += 16) {
-                q4_slot_t* sl = slots_b[s * ms_step];
+                const int off_s = e->mspec_off[s], len_s = e->mspec_len[s];
+                q4_slot_t* sl = slots_b[off_s];
                 __m512 vw0 = _mm512_loadu_ps(w0 + ch), vw1 = _mm512_loadu_ps(w1 + ch);
                 __m512 vw2 = _mm512_loadu_ps(w2 + ch), vw3 = _mm512_loadu_ps(w3 + ch);
                 int pos = sl->ple_conv_pos;
-                for (int j = 0; j < ms_step; ++j) {
-                  int b = s * ms_step + j;
+                for (int j = 0; j < len_s; ++j) {
+                  int b = off_s + j;
                   int p3 = pos + 3; if (p3 >= Q4_PLE_STATE_LEN) p3 -= Q4_PLE_STATE_LEN;
                   int p6 = pos + 6; if (p6 >= Q4_PLE_STATE_LEN) p6 -= Q4_PLE_STATE_LEN;
                   float* s0 = sl->ple_conv_state + (size_t)pos * Q4_HC_H;
                   const float* s3 = sl->ple_conv_state + (size_t)p3 * Q4_HC_H;
                   const float* s6 = sl->ple_conv_state + (size_t)p6 * Q4_HC_H;
                   __m512 nrm = _mm512_load_ps(ple_normed + (size_t)b * Q4_HC_H + ch);
-                  if (j + 1 < ms_step) _mm512_store_ps(e->spec_ple_normed + (size_t)b * Q4_HC_H + ch, nrm);
+                  if (j + 1 < len_s) _mm512_store_ps(e->spec_ple_normed + (size_t)b * Q4_HC_H + ch, nrm);
                   __m512 y = _mm512_fmadd_ps(vw3, nrm,
                                _mm512_fmadd_ps(vw2, _mm512_loadu_ps(s6 + ch),
                                  _mm512_fmadd_ps(vw1, _mm512_loadu_ps(s3 + ch),
@@ -22636,7 +22659,11 @@ static int q4_decode_batch_fused(
               if (tid < 4) {
                 q4_bf16_nb16_tile_blk(L->gdn_in_ab_nb16, e->sc_xbf16, Q4_H, ab_buf, 2 * Q4_GDN_NV, B, tid, Q4_H);
                 __atomic_fetch_add(&mb_gdn_ab_s.v, 1, __ATOMIC_RELEASE);
-              } else if (tid < 8) {
+                if (gdn_np_l >= 5) {
+                  for (int m = tid; m < B; m += 4)
+                    q4_hc_inj_dot_1(&L->attn_hc, e->sc_Hn + (size_t)m * Q4_HC_H, pre_inj[m]);
+                }
+              } else if (gdn_np_l < 5 && tid < 8) {
                 for (int m = tid - 4; m < B; m += 4)
                   q4_hc_inj_dot_1(&L->attn_hc, e->sc_Hn + (size_t)m * Q4_HC_H, pre_inj[m]);
               }
@@ -22851,7 +22878,7 @@ static int q4_decode_batch_fused(
                 memcpy(rep0->k[L->gdn_idx][hk][b - 1], k_norm[b], Q4_GDN_D * sizeof(float));
             }
           } else if (is_spec == 2) {
-            if (tid == 0 && ms_step > 2)
+            if (tid == 0 && e->mspec_step > 2 && !e->gdn_def_rep_enabled)
               memcpy(e->spec_gdn_ab + (size_t)L->gdn_idx * Q4_MAX_VERIFY_M * 2 * Q4_GDN_NV, ab_buf, (size_t)B * 2 * Q4_GDN_NV * sizeof(float));
             float* rec_qkv_base = e->spec_gdn_qkv + (size_t)L->gdn_idx * Q4_MAX_VERIFY_M * Q4_GDN_QKV;
             for (int blk = 0; blk < 4; ++blk) {
@@ -22860,20 +22887,21 @@ static int q4_decode_batch_fused(
                 __m512 w0v = _mm512_loadu_ps(cw0 + ch), w1v = _mm512_loadu_ps(cw1 + ch);
                 __m512 w2v = _mm512_loadu_ps(cw2 + ch), w3v = _mm512_loadu_ps(cw3 + ch);
                 for (int s = 0; s < ms_B_sl; ++s) {
-                  float* cst = slots_b[s * ms_step]->gdn_conv_state + cst_off;
+                  const int off_s = e->mspec_off[s], len_s = e->mspec_len[s];
+                  float* cst = slots_b[off_s]->gdn_conv_state + cst_off;
                   float* cst_bak = ((s == 0) ? e->spec_bak_gdn_conv : e->mspec_bak_gdn_conv[s]) + cst_off;
                   __m512 x0 = _mm512_loadu_ps(cst + 0 * Q4_GDN_QKV + ch);
                   __m512 x1 = _mm512_loadu_ps(cst + 1 * Q4_GDN_QKV + ch);
                   __m512 x2 = _mm512_loadu_ps(cst + 2 * Q4_GDN_QKV + ch);
-                  for (int j = 0; j < ms_step; ++j) {
-                    int b = s * ms_step + j;
+                  for (int j = 0; j < len_s; ++j) {
+                    int b = off_s + j;
                     float* qkv = e->sc_qkvz + (size_t)b * Q4_GDN_QKVZ + ch;
                     __m512 x3 = _mm512_loadu_ps(qkv);
-                    if (j > 0 && j + 1 < ms_step) _mm512_storeu_ps(rec_qkv_base + (size_t)b * Q4_GDN_QKV + ch, x3);
+                    if (j > 0 && j + 1 < len_s) _mm512_storeu_ps(rec_qkv_base + (size_t)b * Q4_GDN_QKV + ch, x3);
                     __m512 y = _mm512_fmadd_ps(w3v, x3, _mm512_fmadd_ps(w2v, x2, _mm512_fmadd_ps(w1v, x1, _mm512_mul_ps(w0v, x0))));
                     _mm512_storeu_ps(qkv, q4_fast_silu_avx512(y));
                     x0 = x1; x1 = x2; x2 = x3;
-                    if (j == 0) {
+                    if (j == 0 && len_s > 1) {
                       _mm512_storeu_ps(cst_bak + 0 * Q4_GDN_QKV + ch, x0);
                       _mm512_storeu_ps(cst_bak + 1 * Q4_GDN_QKV + ch, x1);
                       _mm512_storeu_ps(cst_bak + 2 * Q4_GDN_QKV + ch, x2);
@@ -22886,9 +22914,11 @@ static int q4_decode_batch_fused(
               }
             }
             for (int s = 0; s < ms_B_sl; ++s) {
-              float q_norm[6][128] __attribute__((aligned(64))), k_norm[6][128] __attribute__((aligned(64)));
-              for (int j = 0; j < ms_step; ++j) {
-                int b = s * ms_step + j;
+              const int off_s = e->mspec_off[s], len_s = e->mspec_len[s];
+              float q_norm[Q4_MAX_VERIFY_M][128] __attribute__((aligned(64)));
+              float k_norm[Q4_MAX_VERIFY_M][128] __attribute__((aligned(64)));
+              for (int j = 0; j < len_s; ++j) {
+                int b = off_s + j;
                 const float* qkv = e->sc_qkvz + (size_t)b * Q4_GDN_QKVZ;
                 const float* q_raw = qkv + hk * Q4_GDN_D;
                 const float* k_raw = qkv + 2048 + hk * Q4_GDN_D;
@@ -22905,7 +22935,7 @@ static int q4_decode_batch_fused(
                 }
               }
               float* ssm_bak_base = (s == 0) ? e->spec_bak_gdn_ssm : e->mspec_bak_gdn_ssm[s];
-              q4_slot_t* sl_s = slots_b[s * ms_step];
+              q4_slot_t* sl_s = slots_b[off_s];
               q4_gdn_rep_slot_t* rep_s = (e->gdn_def_rep_enabled) ? (q4_gdn_rep_slot_t*)sl_s->gdn_rep : NULL;
               const int P_rep_s = rep_s ? sl_s->gdn_rep_n : 0;
               for (int d = 0; d < 2; ++d) {
@@ -22923,8 +22953,8 @@ static int q4_decode_batch_fused(
                         (r > 0), sk_pipe, (r + 1 < P_rep_s) ? rep_s->k[L->gdn_idx][hk][r + 1] : k_norm[0]);
                   }
                 }
-                for (int j = 0; j < ms_step; ++j) {
-                  int b = s * ms_step + j;
+                for (int j = 0; j < len_s; ++j) {
+                  int b = off_s + j;
                   const float* qkv = e->sc_qkvz + (size_t)b * Q4_GDN_QKVZ;
                   const float* v_raw = qkv + 4096 + hv * Q4_GDN_D;
                   const float* z_raw = qkv + 8192 + hv * Q4_GDN_D;
@@ -22932,14 +22962,14 @@ static int q4_decode_batch_fused(
                   float sp = (ax > 20.0f) ? ax : log1pf(expf(ax));
                   float decay = expf(-A * sp);
                   float beta = 1.0f / (1.0f + expf(-ab_buf[b * (2 * Q4_GDN_NV) + Q4_GDN_NV + hv]));
-                  if (rep_s && j > 0 && j + 1 < ms_step) {
+                  if (rep_s && j > 0 && j + 1 < len_s) {
                     memcpy(rep_s->v[L->gdn_idx][hv][j - 1], v_raw, Q4_GDN_D * sizeof(float));
                     rep_s->a[L->gdn_idx][hv][j - 1] = decay;
                     rep_s->b[L->gdn_idx][hv][j - 1] = beta;
                   }
                   float o_head[Q4_GDN_D] __attribute__((aligned(64)));
-                  q4_gdn_step_kv_ex(S, (j == 0) ? S_bak : NULL, q_norm[j], k_norm[j], v_raw, decay, beta, o_head,
-                                    (j > 0 || P_rep_s > 0), sk_pipe, (j + 1 < ms_step) ? k_norm[j + 1] : NULL);
+                  q4_gdn_step_kv_ex(S, (j == 0 && len_s > 1) ? S_bak : NULL, q_norm[j], k_norm[j], v_raw, decay, beta, o_head,
+                                    (j > 0 || P_rep_s > 0), sk_pipe, (j + 1 < len_s) ? k_norm[j + 1] : NULL);
                   __m512 vsum = _mm512_setzero_ps(), ox[8];
                   for (int i = 0; i < 8; ++i) { ox[i] = _mm512_load_ps(o_head + i * 16); vsum = _mm512_fmadd_ps(ox[i], ox[i], vsum); }
                   __m512 vrs = _mm512_set1_ps(1.0f / sqrtf(_mm512_reduce_add_ps(vsum) / (float)Q4_GDN_D + Q4_RMS_EPS));
@@ -22958,8 +22988,8 @@ static int q4_decode_batch_fused(
                   head_amax[b][hv] = _mm512_reduce_max_ps(vmax);
                 }
               }
-              if (rep_s && ms_step > 2) {
-                for (int j = 1; j + 1 < ms_step; ++j)
+              if (rep_s && len_s > 2) {
+                for (int j = 1; j + 1 < len_s; ++j)
                   memcpy(rep_s->k[L->gdn_idx][hk][j - 1], k_norm[j], Q4_GDN_D * sizeof(float));
               }
             }
@@ -23034,6 +23064,7 @@ static int q4_decode_batch_fused(
           }
           #pragma omp barrier
         } else {
+        const int ms_step = (is_spec == 2 && e->mspec_step >= 2) ? e->mspec_step : 2;
         // Phase 3: conv1d + SiLU (+ in-register backup & recording when is_spec!)
         {
           const float* cw0 = L->gdn_conv1d + 0 * Q4_GDN_QKV;
@@ -23077,19 +23108,22 @@ static int q4_decode_batch_fused(
                 __m512 w0v = _mm512_loadu_ps(cw0 + ch), w1v = _mm512_loadu_ps(cw1 + ch);
                 __m512 w2v = _mm512_loadu_ps(cw2 + ch), w3v = _mm512_loadu_ps(cw3 + ch);
                 for (int s = 0; s < ms_B_sl; ++s) {
-                  float* cst = slots_b[s * ms_step]->gdn_conv_state + cst_off;
+                  const int off_s = e->mspec_off[s], len_s = e->mspec_len[s];
+                  float* cst = slots_b[off_s]->gdn_conv_state + cst_off;
                   float* cst_bak = ((s == 0) ? e->spec_bak_gdn_conv : e->mspec_bak_gdn_conv[s]) + cst_off;
                   __m512 x0 = _mm512_loadu_ps(cst + 0 * Q4_GDN_QKV + ch);
                   __m512 x1 = _mm512_loadu_ps(cst + 1 * Q4_GDN_QKV + ch);
                   __m512 x2 = _mm512_loadu_ps(cst + 2 * Q4_GDN_QKV + ch);
-                  _mm512_storeu_ps(cst_bak + 0 * Q4_GDN_QKV + ch, x0);
-                  _mm512_storeu_ps(cst_bak + 1 * Q4_GDN_QKV + ch, x1);
-                  _mm512_storeu_ps(cst_bak + 2 * Q4_GDN_QKV + ch, x2);
-                  for (int j = 0; j < ms_step; ++j) {
-                    int b = s * ms_step + j;
+                  if (len_s > 1) {
+                    _mm512_storeu_ps(cst_bak + 0 * Q4_GDN_QKV + ch, x0);
+                    _mm512_storeu_ps(cst_bak + 1 * Q4_GDN_QKV + ch, x1);
+                    _mm512_storeu_ps(cst_bak + 2 * Q4_GDN_QKV + ch, x2);
+                  }
+                  for (int j = 0; j < len_s; ++j) {
+                    int b = off_s + j;
                     float* qkv = e->sc_qkvz + (size_t)b * Q4_GDN_QKVZ + ch;
                     __m512 x3 = _mm512_loadu_ps(qkv);
-                    if (j + 1 < ms_step) _mm512_storeu_ps(rec_qkv_base + (size_t)b * Q4_GDN_QKV + ch, x3);
+                    if (j + 1 < len_s) _mm512_storeu_ps(rec_qkv_base + (size_t)b * Q4_GDN_QKV + ch, x3);
                     __m512 y = _mm512_fmadd_ps(w3v, x3, _mm512_fmadd_ps(w2v, x2, _mm512_fmadd_ps(w1v, x1, _mm512_mul_ps(w0v, x0))));
                     _mm512_storeu_ps(qkv, q4_fast_silu_avx512(y));
                     x0 = x1; x1 = x2; x2 = x3;
@@ -23153,22 +23187,25 @@ static int q4_decode_batch_fused(
             #pragma omp for collapse(2) schedule(static)
             for (int s = 0; s < ms_B_sl; ++s) {
               for (int ch = 0; ch < Q4_GDN_QKV; ch += 16) {
-                float* cst = slots_b[s * ms_step]->gdn_conv_state + cst_off;
+                const int off_s = e->mspec_off[s], len_s = e->mspec_len[s];
+                float* cst = slots_b[off_s]->gdn_conv_state + cst_off;
                 float* cst_bak = ((s == 0) ? e->spec_bak_gdn_conv : e->mspec_bak_gdn_conv[s]) + cst_off;
                 float* rec_qkv_base = e->spec_gdn_qkv + (size_t)L->gdn_idx * Q4_MAX_VERIFY_M * Q4_GDN_QKV;
                 __m512 x0 = _mm512_loadu_ps(cst + 0 * Q4_GDN_QKV + ch);
                 __m512 x1 = _mm512_loadu_ps(cst + 1 * Q4_GDN_QKV + ch);
                 __m512 x2 = _mm512_loadu_ps(cst + 2 * Q4_GDN_QKV + ch);
-                _mm512_storeu_ps(cst_bak + 0 * Q4_GDN_QKV + ch, x0);
-                _mm512_storeu_ps(cst_bak + 1 * Q4_GDN_QKV + ch, x1);
-                _mm512_storeu_ps(cst_bak + 2 * Q4_GDN_QKV + ch, x2);
+                if (len_s > 1) {
+                  _mm512_storeu_ps(cst_bak + 0 * Q4_GDN_QKV + ch, x0);
+                  _mm512_storeu_ps(cst_bak + 1 * Q4_GDN_QKV + ch, x1);
+                  _mm512_storeu_ps(cst_bak + 2 * Q4_GDN_QKV + ch, x2);
+                }
                 __m512 w0v = _mm512_loadu_ps(cw0 + ch), w1v = _mm512_loadu_ps(cw1 + ch);
                 __m512 w2v = _mm512_loadu_ps(cw2 + ch), w3v = _mm512_loadu_ps(cw3 + ch);
-                for (int j = 0; j < ms_step; ++j) {
-                  int b = s * ms_step + j;
+                for (int j = 0; j < len_s; ++j) {
+                  int b = off_s + j;
                   float* qkv = e->sc_qkvz + (size_t)b * Q4_GDN_QKVZ + ch;
                   __m512 x3 = _mm512_loadu_ps(qkv);
-                  if (j + 1 < ms_step) _mm512_storeu_ps(rec_qkv_base + (size_t)b * Q4_GDN_QKV + ch, x3);
+                  if (j + 1 < len_s) _mm512_storeu_ps(rec_qkv_base + (size_t)b * Q4_GDN_QKV + ch, x3);
                   __m512 y = _mm512_fmadd_ps(w3v, x3, _mm512_fmadd_ps(w2v, x2, _mm512_fmadd_ps(w1v, x1, _mm512_mul_ps(w0v, x0))));
                   _mm512_storeu_ps(qkv, q4_fast_silu_avx512(y));
                   x0 = x1; x1 = x2; x2 = x3;
@@ -23266,9 +23303,10 @@ static int q4_decode_batch_fused(
           #pragma omp for schedule(static)
           for (int shk = 0; shk < ms_B_sl * (Q4_GDN_NV / 2); ++shk) {
             int s = shk / (Q4_GDN_NV / 2), hk = shk % (Q4_GDN_NV / 2);
-            float q_norm[6][128] __attribute__((aligned(64))), k_norm[6][128] __attribute__((aligned(64)));
-            for (int j = 0; j < ms_step; ++j) {
-              int b = s * ms_step + j;
+            const int off_s = e->mspec_off[s], len_s = e->mspec_len[s];
+            float q_norm[Q4_MAX_VERIFY_M][128] __attribute__((aligned(64))), k_norm[Q4_MAX_VERIFY_M][128] __attribute__((aligned(64)));
+            for (int j = 0; j < len_s; ++j) {
+              int b = off_s + j;
               const float* qkv = e->sc_qkvz + (size_t)b * Q4_GDN_QKVZ;
               const float* q_raw = qkv + hk * Q4_GDN_D;
               const float* k_raw = qkv + 2048 + hk * Q4_GDN_D;
@@ -23287,13 +23325,13 @@ static int q4_decode_batch_fused(
             float* ssm_bak_base = (s == 0) ? e->spec_bak_gdn_ssm : e->mspec_bak_gdn_ssm[s];
             for (int d = 0; d < 2; ++d) {
               int hv = hk * 2 + d;
-              float* S = slots_b[s * ms_step]->gdn_ssm_state + ssm_off + (size_t)hv * Q4_GDN_D * Q4_GDN_D;
+              float* S = slots_b[off_s]->gdn_ssm_state + ssm_off + (size_t)hv * Q4_GDN_D * Q4_GDN_D;
               float* S_bak = ssm_bak_base + ssm_off + (size_t)hv * Q4_GDN_D * Q4_GDN_D;
               float A = expf(L->gdn_A_log[hv]);
               float dt_b = L->gdn_dt_bias[hv];
               const float* su_h = L->out_proj.su + (size_t)hv * Q4_GDN_D;
-              for (int j = 0; j < ms_step; ++j) {
-                int b = s * ms_step + j;
+              for (int j = 0; j < len_s; ++j) {
+                int b = off_s + j;
                 const float* qkv = e->sc_qkvz + (size_t)b * Q4_GDN_QKVZ;
                 const float* v_raw = qkv + 4096 + hv * Q4_GDN_D;
                 const float* z_raw = qkv + 8192 + hv * Q4_GDN_D;
@@ -23302,8 +23340,8 @@ static int q4_decode_batch_fused(
                 float decay = expf(-A * sp);
                 float beta = 1.0f / (1.0f + expf(-ab_buf[b * (2 * Q4_GDN_NV) + Q4_GDN_NV + hv]));
                 float o_head[Q4_GDN_D] __attribute__((aligned(64)));
-                if (j == 0) q4_gdn_step_kv_bak(S, S_bak, q_norm[j], k_norm[j], v_raw, decay, beta, o_head);
-                else        q4_gdn_step_kv(S, q_norm[j], k_norm[j], v_raw, decay, beta, o_head);
+                if (j == 0 && len_s > 1) q4_gdn_step_kv_bak(S, S_bak, q_norm[j], k_norm[j], v_raw, decay, beta, o_head);
+                else                     q4_gdn_step_kv(S, q_norm[j], k_norm[j], v_raw, decay, beta, o_head);
                 __m512 vsum = _mm512_setzero_ps();
                 __m512 ox[8];
                 for (int i = 0; i < 8; ++i) { ox[i] = _mm512_load_ps(o_head + i * 16); vsum = _mm512_fmadd_ps(ox[i], ox[i], vsum); }
@@ -23528,7 +23566,7 @@ static int q4_decode_batch_fused(
         {
           for (int b = 0; b < B; ++b) {
             q4_slot_t* sl = slots_b[b];
-            int pos = sl->seq_len + ((is_spec == 1) ? b : ((is_spec == 2) ? (b % ms_step) : 0));
+            int pos = sl->seq_len + ((is_spec == 1) ? b : ((is_spec == 2) ? e->mspec_tok_j[b] : 0));
             const float *cosp, *sinp; q4_get_rope(e, sl, pos, &cosp, &sinp);
             float* qh = e->sc_qkvz + (size_t)b * Q4_QSA_QKV + (size_t)tid * (2 * Q4_QSA_D);
             q4_gemma_rmsnorm(qh, L->qsa_q_norm, qh, Q4_QSA_D, Q4_RMS_EPS);
@@ -23538,7 +23576,7 @@ static int q4_decode_batch_fused(
             int kvh = tid - 8;
             for (int b = 0; b < B; ++b) {
               q4_slot_t* sl = slots_b[b];
-              int pos = sl->seq_len + ((is_spec == 1) ? b : ((is_spec == 2) ? (b % ms_step) : 0));
+              int pos = sl->seq_len + ((is_spec == 1) ? b : ((is_spec == 2) ? e->mspec_tok_j[b] : 0));
               const float *cosp, *sinp; q4_get_rope(e, sl, pos, &cosp, &sinp);
               float* qkv = e->sc_qkvz + (size_t)b * Q4_QSA_QKV;
               float* kh = qkv + 8192 + (size_t)kvh * Q4_QSA_D;
@@ -23549,15 +23587,16 @@ static int q4_decode_batch_fused(
             }
           } else if (tid == 10) {
             for (int b = 0; b < B; ++b) {
-              if (!(is_spec == 0 || (is_spec == 1 && b == 0) || (is_spec == 2 && (b % ms_step) == 0))) continue;
+              if (!(is_spec == 0 || (is_spec == 1 && b == 0) || (is_spec == 2 && e->mspec_tok_j[b] == 0))) continue;
               q4_slot_t* sl = slots_b[b];
               uint16_t* comp_k_cache = sl->idx_comp_k + (size_t)qidx * comp_layer_stride;
               float* raw_k_ring = sl->idx_raw_k + (size_t)qidx * Q4_IDX_COMP * Q4_IDX_D;
               int m0 = (is_spec == 1) ? 0 : b;
-              int m1 = (is_spec == 1) ? B : ((is_spec == 2) ? (b + ms_step) : (b + 1));
+              int sl_len = (is_spec == 2) ? e->mspec_len[e->mspec_tok_s[b]] : 1;
+              int m1 = (is_spec == 1) ? B : ((is_spec == 2) ? (b + sl_len) : (b + 1));
               for (int m = m0; m < m1; ++m) {
                 const float* idx_k = e->sc_idx_qk_all + (size_t)m * Q4_IDX_QKV + 4 * Q4_IDX_D;
-                if (is_spec == 1 || (is_spec == 2 && (m - m0) + 1 < ms_step))
+                if (is_spec == 1 || (is_spec == 2 && (m - m0) + 1 < sl_len))
                   memcpy(e->spec_idx_k + ((size_t)qidx * Q4_MAX_VERIFY_M + (size_t)m) * Q4_IDX_D, idx_k, Q4_IDX_D * sizeof(float));
                 int pm = sl->seq_len + ((is_spec == 1) ? m : ((is_spec == 2) ? (m - m0) : 0));
                 int gslot = pm % Q4_IDX_COMP;
@@ -23580,7 +23619,7 @@ static int q4_decode_batch_fused(
             int ih = tid - 11;
             for (int b = 0; b < B; ++b) {
               q4_slot_t* sl = slots_b[b];
-              int pos = sl->seq_len + ((is_spec == 1) ? b : ((is_spec == 2) ? (b % ms_step) : 0));
+              int pos = sl->seq_len + ((is_spec == 1) ? b : ((is_spec == 2) ? e->mspec_tok_j[b] : 0));
               if (pos + 1 > Q4_IDX_BUDGET) {
                 const float *cosp, *sinp; q4_get_rope(e, sl, pos, &cosp, &sinp);
                 const float* idx_qk = e->sc_idx_qk_all + (size_t)b * Q4_IDX_QKV;
@@ -23597,7 +23636,7 @@ static int q4_decode_batch_fused(
           #pragma omp for schedule(static)
           for (int b = 0; b < B; ++b) {
             q4_slot_t* sl = slots_b[b];
-            int kv_len = sl->seq_len + ((is_spec == 1) ? (b + 1) : ((is_spec == 2) ? ((b % ms_step) + 1) : 1));
+            int kv_len = sl->seq_len + ((is_spec == 1) ? (b + 1) : ((is_spec == 2) ? (e->mspec_tok_j[b] + 1) : 1));
             if (kv_len > Q4_IDX_BUDGET) {
               const uint16_t* comp_k_cache = sl->idx_comp_k + (size_t)qidx * comp_layer_stride;
               int n_blks = (kv_len + Q4_IDX_COMP - 1) / Q4_IDX_COMP;
@@ -23623,7 +23662,7 @@ static int q4_decode_batch_fused(
             int b   = bk / Q4_QSA_NKV;
             int kvh = bk % Q4_QSA_NKV;
             q4_slot_t* sl = slots_b[b];
-            int kv_len = sl->seq_len + ((is_spec == 1) ? (b + 1) : ((is_spec == 2) ? ((b % ms_step) + 1) : 1));
+            int kv_len = sl->seq_len + ((is_spec == 1) ? (b + 1) : ((is_spec == 2) ? (e->mspec_tok_j[b] + 1) : 1));
             if (kv_len > Q4_IDX_BUDGET) {
               q4_qsa_decode_gqa_group_sparse(
                   q4_slot_kv_view(sl, e->max_seq, qidx, kvh),
@@ -23801,19 +23840,19 @@ static int q4_decode_batch_fused(
               n_npu_w2_b = nw2;
             }
           } else {
-            const int max_n_cap = (B > 8) ? 15 : 12;
+            const int max_n_cap = 15;
             int max_n = (E_tot - 1 < max_n_cap) ? (E_tot - 1) : max_n_cap;
             float cpu13 = 0.0f, cpu2 = 0.0f;
             for (int ei = 0; ei < E_tot; ++ei) {
               cpu13 += 7.8f + 0.65f * (float)ex_cnt[ei];
               cpu2  += 3.8f + 0.65f * (float)ex_cnt[ei];
             }
-            // Sprint 2D: Silicon-tuned K5bb NPU||CPU MoE balance (38/28 @ M<=5 & M=9..12, 50/36 @ M=6..8 -> -3.5 to -12.9 ms/step!)
+            // Sprint 2E: Diverse-prompt silicon-tuned K5bb NPU||CPU MoE balance (36/26 @ M<=8, 32/24 @ M>=9)
             float auto_w13_c = (e->dense_bpw == 5)
-                ? ((B >= 6 && B <= 8) ? 50.0f : 38.0f)
+                ? ((B >= 9) ? 32.0f : 36.0f)
                 : ((is_spec == 1) ? 26.0f : ((B >= 4) ? 24.0f : 20.0f));
             float auto_w2_c  = (e->dense_bpw == 5)
-                ? ((B >= 6 && B <= 8) ? 36.0f : 28.0f)
+                ? ((B >= 9) ? 24.0f : 26.0f)
                 : ((is_spec == 1) ? 22.0f : ((B >= 4) ? 22.0f : 19.0f));
             float w13_c = (env_w13_c > 0.0f) ? env_w13_c : ((e->res_b_w13_cost > 0.0f) ? e->res_b_w13_cost : auto_w13_c);
             float w2_c  = (env_w2_c  > 0.0f) ? env_w2_c  : ((e->res_b_w2_cost  > 0.0f) ? e->res_b_w2_cost  : auto_w2_c);
@@ -25856,28 +25895,42 @@ static void q4_ensure_mspec_bufs(q4_engine_t* e, int B_slots) {
   if (B_slots > e->mspec_alloc_slots) e->mspec_alloc_slots = B_slots;
 }
 
-int q4_engine_spec_verify_multi_ex(
-    q4_engine_t* e, const int32_t* slot_ids, const int64_t* tok_flat,
-    int B_slots, int K_per_slot, float* logits_out, int32_t* argmax_out
+int q4_engine_spec_verify_multi_ragged(
+    q4_engine_t* e,
+    const int32_t* slot_ids,
+    const int64_t* tok_flat,
+    const int32_t* slot_lens,
+    int B_slots,
+    float* logits_out,
+    int32_t* argmax_out
 ) {
-  if (!e || !slot_ids || !tok_flat || B_slots < 2 || B_slots > Q4_MSPEC_MAX_SLOTS ||
-      K_per_slot < 1 || K_per_slot > 5) return -1;
-  const int ms_step = K_per_slot + 1;
-  const int M_tot = B_slots * ms_step;
-  if (M_tot > Q4_MAX_VERIFY_M) return -1;
+  if (!e || !slot_ids || !tok_flat || !slot_lens || B_slots < 2 || B_slots > Q4_MSPEC_MAX_SLOTS)
+    return -1;
   if (!(e->hybrid_dec_m1 && e->hc_int8 && e->moe_dec_mode == 0 &&
         e->final_hc.down_i8 && e->final_hc.up_i8 && omp_get_max_threads() == 16))
     return -4;
 
   q4_slot_t* slots_b[Q4_MAX_VERIFY_M];
+  int M_tot = 0, max_len = 1;
   for (int s = 0; s < B_slots; ++s) {
     int sid = slot_ids[s];
-    if (sid < 0 || sid >= Q4_MAX_SLOTS) return -1;
-    for (int p = 0; p < s; ++p) if (slot_ids[p] == sid) return -1; // slots must be distinct!
+    int len_s = slot_lens[s];
+    if (sid < 0 || sid >= Q4_MAX_SLOTS || len_s < 1 || len_s > Q4_MAX_VERIFY_M) return -1;
+    if (M_tot + len_s > Q4_MAX_VERIFY_M) return -1;
+    for (int p = 0; p < s; ++p) if (slot_ids[p] == sid) return -1;
     q4_slot_t* sl = &e->slots[sid];
     if (!sl->active) q4_slot_reset(e, sid);
-    if (sl->seq_len + ms_step > e->max_seq) return -2;
-    for (int j = 0; j < ms_step; ++j) slots_b[s * ms_step + j] = sl;
+    if (sl->seq_len + len_s > e->max_seq) return -2;
+    e->mspec_off[s] = M_tot;
+    e->mspec_len[s] = len_s;
+    for (int j = 0; j < len_s; ++j) {
+      int b = M_tot + j;
+      slots_b[b] = sl;
+      e->mspec_tok_s[b] = s;
+      e->mspec_tok_j[b] = j;
+    }
+    M_tot += len_s;
+    if (len_s > max_len) max_len = len_s;
   }
 
   q4_ensure_mspec_bufs(e, B_slots);
@@ -25886,35 +25939,56 @@ int q4_engine_spec_verify_multi_ex(
   const size_t comp_slot_stride = (size_t)(e->max_seq / Q4_IDX_COMP + 2) * Q4_IDX_D;
 
   e->mspec_B_slots = B_slots;
-  e->mspec_step    = ms_step;
+  e->mspec_step    = max_len;
+  e->mspec_M_tot   = M_tot;
   for (int s = 0; s < B_slots; ++s) {
-    q4_slot_t* sl = slots_b[s * ms_step];
+    const int off_s = e->mspec_off[s], len_s = e->mspec_len[s];
+    q4_slot_t* sl = slots_b[off_s];
     if (e->gdn_def_rep_enabled) q4_slot_ensure_gdn_rep(sl);
     e->mspec_slot_ids[s]         = slot_ids[s];
     e->mspec_start_pos[s]        = sl->seq_len;
-    for (int j = 0; j < ms_step; ++j)
-      e->mspec_tokens[s][j]      = tok_flat[s * ms_step + j];
+    for (int j = 0; j < len_s; ++j)
+      e->mspec_tokens[s][j]      = tok_flat[off_s + j];
     e->mspec_bak_ple_pos[s]      = sl->ple_conv_pos;
     e->mspec_bak_ple_prev2[s][0] = sl->ple_prev2[0];
     e->mspec_bak_ple_prev2[s][1] = sl->ple_prev2[1];
-    float* bak_ple = (s == 0) ? e->spec_bak_ple_conv : e->mspec_bak_ple_conv[s];
-    float* bak_ir  = (s == 0) ? e->spec_bak_idx_raw  : e->mspec_bak_idx_raw[s];
-    uint16_t* bak_ic = (s == 0) ? e->spec_bak_idx_comp : e->mspec_bak_idx_comp[s];
-    memcpy(bak_ple, sl->ple_conv_state, ple_b);
-    memcpy(bak_ir,  sl->idx_raw_k,      idx_raw_b);
-    int b0 = sl->seq_len / Q4_IDX_COMP;
-    int b1 = (sl->seq_len + ms_step - 1) / Q4_IDX_COMP;
-    int nb = b1 - b0 + 1; if (nb > 4) nb = 4;
-    e->mspec_bak_comp_b0[s] = b0;
-    e->mspec_bak_comp_nb[s] = nb;
-    for (int qi = 0; qi < Q4_N_QSA; ++qi) {
-      memcpy(bak_ic + (size_t)qi * 4 * Q4_IDX_D,
-             sl->idx_comp_k + (size_t)qi * comp_slot_stride + (size_t)b0 * Q4_IDX_D,
-             (size_t)nb * Q4_IDX_D * sizeof(uint16_t));
+    if (len_s > 1) {
+      float* bak_ple = (s == 0) ? e->spec_bak_ple_conv : e->mspec_bak_ple_conv[s];
+      float* bak_ir  = (s == 0) ? e->spec_bak_idx_raw  : e->mspec_bak_idx_raw[s];
+      uint16_t* bak_ic = (s == 0) ? e->spec_bak_idx_comp : e->mspec_bak_idx_comp[s];
+      memcpy(bak_ple, sl->ple_conv_state, ple_b);
+      memcpy(bak_ir,  sl->idx_raw_k,      idx_raw_b);
+      int b0 = sl->seq_len / Q4_IDX_COMP;
+      int b1 = (sl->seq_len + len_s - 1) / Q4_IDX_COMP;
+      int nb = b1 - b0 + 1; if (nb > 4) nb = 4;
+      e->mspec_bak_comp_b0[s] = b0;
+      e->mspec_bak_comp_nb[s] = nb;
+      for (int qi = 0; qi < Q4_N_QSA; ++qi) {
+        memcpy(bak_ic + (size_t)qi * 4 * Q4_IDX_D,
+               sl->idx_comp_k + (size_t)qi * comp_slot_stride + (size_t)b0 * Q4_IDX_D,
+               (size_t)nb * Q4_IDX_D * sizeof(uint16_t));
+      }
+    } else {
+      e->mspec_bak_comp_b0[s] = 0;
+      e->mspec_bak_comp_nb[s] = 0;
     }
   }
-
   return q4_decode_batch_fused(e, slots_b, tok_flat, M_tot, logits_out, argmax_out, 2);
+}
+
+int q4_engine_spec_verify_multi_ex(
+    q4_engine_t* e,
+    const int32_t* slot_ids,
+    const int64_t* tok_flat,
+    int B_slots,
+    int K_per_slot,
+    float* logits_out,
+    int32_t* argmax_out
+) {
+  if (B_slots < 2 || B_slots > Q4_MSPEC_MAX_SLOTS || K_per_slot < 1 || K_per_slot > 5) return -1;
+  int32_t lens[Q4_MSPEC_MAX_SLOTS];
+  for (int s = 0; s < B_slots; ++s) lens[s] = K_per_slot + 1;
+  return q4_engine_spec_verify_multi_ragged(e, slot_ids, tok_flat, lens, B_slots, logits_out, argmax_out);
 }
 
 int q4_engine_spec_verify_multi(
@@ -25928,10 +26002,11 @@ int q4_engine_spec_commit_multi(
     q4_engine_t* e, const int32_t* slot_ids, const int32_t* n_commits, int B_slots
 ) {
   if (!e || !slot_ids || !n_commits || B_slots < 2 || B_slots != e->mspec_B_slots) return -1;
-  const int ms_step = (e->mspec_step >= 2) ? e->mspec_step : 2;
+  int saved_off[Q4_MSPEC_MAX_SLOTS];
   for (int s = 0; s < B_slots; ++s) {
     if (slot_ids[s] != e->mspec_slot_ids[s]) return -1;
-    if (n_commits[s] < 1 || n_commits[s] > ms_step) return -1;
+    if (n_commits[s] < 1 || n_commits[s] > e->mspec_len[s]) return -1;
+    saved_off[s] = e->mspec_off[s];
   }
 
   const size_t ple_b = (size_t)Q4_PLE_STATE_LEN * Q4_HC_H * sizeof(float);
@@ -25944,19 +26019,20 @@ int q4_engine_spec_commit_multi(
   for (int s = 0; s < B_slots; ++s) {
     q4_slot_t* sl = &e->slots[slot_ids[s]];
     const int nc = n_commits[s];
+    const int off_s = saved_off[s];
+    const int len_s = e->mspec_len[s];
     e->total_decode_tokens += (uint64_t)nc;
-    if (nc == ms_step) {
+    if (nc == len_s) {
       sl->gdn_rep_n = 0;
       if (e->mtp_loaded && e->mtp_enabled && e->mtp_spec_valid)
-        q4_mtp_push_target_states(e, sl, e->mspec_tokens[s], e->mtp_spec_h + (size_t)(s * ms_step) * Q4_HC_H, ms_step);
+        q4_mtp_push_target_states(e, sl, e->mspec_tokens[s], e->mtp_spec_h + (size_t)off_s * Q4_HC_H, len_s);
       continue;
     }
 
-    // 1 <= nc < ms_step: Exact O(1) pointer-swap restores S_after_j0 in 0.00 ms!
-    // (For nc==1: ZERO GDN SSM replay; for 2<=nc<ms_step: replay only j=1..nc-1!)
+    // 1 <= nc < len_s: Exact O(1) pointer-swap restores S_after_j0 in 0.00 ms!
     sl->seq_len = e->mspec_start_pos[s] + nc;
     if (e->mtp_loaded && e->mtp_enabled && e->mtp_spec_valid)
-      q4_mtp_push_target_states(e, sl, e->mspec_tokens[s], e->mtp_spec_h + (size_t)(s * ms_step) * Q4_HC_H, nc);
+      q4_mtp_push_target_states(e, sl, e->mspec_tokens[s], e->mtp_spec_h + (size_t)off_s * Q4_HC_H, nc);
 
     float* bak_ple   = (s == 0) ? e->spec_bak_ple_conv : e->mspec_bak_ple_conv[s];
     float* bak_ir    = (s == 0) ? e->spec_bak_idx_raw  : e->mspec_bak_idx_raw[s];
@@ -25978,7 +26054,7 @@ int q4_engine_spec_commit_multi(
       sl->ple_prev2[0] = sl->ple_prev2[1];
       sl->ple_prev2[1] = e->mspec_tokens[s][j];
       if (e->ple_ssd) {
-        int b = s * ms_step + j;
+        int b = off_s + j;
         int ppos = sl->ple_conv_pos;
         memcpy(sl->ple_conv_state + (size_t)ppos * Q4_HC_H, e->spec_ple_normed + (size_t)b * Q4_HC_H, Q4_HC_H * sizeof(float));
         sl->ple_conv_pos = (ppos + 1 == Q4_PLE_STATE_LEN) ? 0 : (ppos + 1);
@@ -25993,7 +26069,7 @@ int q4_engine_spec_commit_multi(
       uint16_t* comp_k_cache = sl->idx_comp_k + (size_t)qidx * comp_slot_stride;
       float* raw_k_ring = sl->idx_raw_k + (size_t)qidx * Q4_IDX_COMP * Q4_IDX_D;
       for (int j = 0; j < nc; ++j) {
-        int b = s * ms_step + j;
+        int b = off_s + j;
         const float* ik = e->spec_idx_k + ((size_t)qidx * Q4_MAX_VERIFY_M + (size_t)b) * Q4_IDX_D;
         int pos = e->mspec_start_pos[s] + j;
         int gslot = pos % Q4_IDX_COMP;
@@ -26032,6 +26108,7 @@ int q4_engine_spec_commit_multi(
   e->mtp_spec_valid = 0;
   e->mspec_B_slots = 0;
   e->mspec_step = 0;
+  e->mspec_M_tot = 0;
 
   if (any_conv_fix && !any_ssm_replay) {
     #pragma omp parallel for schedule(static) num_threads(16)
@@ -26043,11 +26120,11 @@ int q4_engine_spec_commit_multi(
         if (!nc) continue;
         q4_slot_t* sl = &e->slots[slot_ids[s]];
         const float* cst_bak = ((s == 0) ? e->spec_bak_gdn_conv : e->mspec_bak_gdn_conv[s]) + cst_off;
-        q4_gdn_commit_conv_shift(sl->gdn_conv_state + cst_off, cst_bak, raw_qkv, s * ms_step, nc);
+        q4_gdn_commit_conv_shift(sl->gdn_conv_state + cst_off, cst_bak, raw_qkv, saved_off[s], nc);
       }
     }
   } else if (any_ssm_replay) {
-    float post_qkv[6 * Q4_GDN_QKV] __attribute__((aligned(64)));
+    float post_qkv[Q4_MAX_VERIFY_M * Q4_GDN_QKV] __attribute__((aligned(64)));
     #pragma omp parallel num_threads(16)
     {
       for (int l = 0; l < Q4_N_LAYERS; ++l) {
@@ -26069,7 +26146,7 @@ int q4_engine_spec_commit_multi(
           q4_slot_t* sl = &e->slots[slot_ids[s]];
           float* cst = sl->gdn_conv_state + cst_off;
           const float* cst_bak = ((s == 0) ? e->spec_bak_gdn_conv : e->mspec_bak_gdn_conv[s]) + cst_off;
-          const int b0 = s * ms_step;
+          const int b0 = saved_off[s];
 
           #pragma omp for schedule(static)
           for (int ch = 0; ch < Q4_GDN_QKV; ch += 16) {
@@ -29211,8 +29288,16 @@ void q4_engine_load_spec_cost(
   memcpy(e->sc_abar_g, abar_g8, 8 * sizeof(float));
   memcpy(e->sc_cal_s, cal_s50 ? cal_s50 : cal_g50, 50 * sizeof(float));
   memcpy(e->sc_abar_s, abar_s8 ? abar_s8 : abar_g8, 8 * sizeof(float));
-  e->sc_t_g = (t_g > 0.1f) ? t_g : 4.0f;
-  e->sc_t_s = (t_s > 0.1f) ? t_s : e->sc_t_g;
+  float t_sc = (e->dense_bpw == 5) ? 1.36f : 1.0f;
+  {
+    const char* ev = getenv("HTR_SPEC_T_SCALE");
+    if (ev && *ev) {
+      float v = strtof(ev, NULL);
+      if (v > 0.2f && v < 5.0f) t_sc = v;
+    }
+  }
+  e->sc_t_g = ((t_g > 0.1f) ? t_g : 4.0f) * t_sc;
+  e->sc_t_s = ((t_s > 0.1f) ? t_s : ((t_g > 0.1f) ? t_g : 4.0f)) * t_sc;
   e->spec_cost_loaded = 1;
 }
 
@@ -29448,7 +29533,22 @@ static int q4_engine_mtp_draft_ex(
           if (p_hat > 1.0f) p_hat = 1.0f;
           if (p_hat < 0.0f) p_hat = 0.0f;
         }
+        float sc_exp_prev = sc_exp_tok;
         sc_cum_s *= p_hat;
+        // Post-draft verify-rate gate: if k>=1 token's survival prob is too low to pay for 40-layer target verify,
+        // drop it before verify instead of paying ~2.3ms MoE DRAM for a near-zero acceptance tail!
+        if (k >= 1) {
+          static int b1_prune_init = 0, b1_prune_on = 1;
+          if (!b1_prune_init) {
+            const char* ev = getenv("HTR_B1_TAIL_PRUNE");
+            if (ev && *ev && atoi(ev) == 0) b1_prune_on = 0;
+            b1_prune_init = 1;
+          }
+          if (b1_prune_on) {
+            float t_ver_rat = 12.5f;
+            if (sc_cum_s * (t_ver_rat + (float)(st1 - 1)) <= sc_exp_prev) break;
+          }
+        }
         sc_exp_tok += sc_cum_s;
         int nxt_st = (st1 + 1 <= 7) ? (st1 + 1) : 7;
         float t_rat = e->sc_t_g;
@@ -29665,6 +29765,508 @@ int q4_engine_mtp_spec_verify(
 // Supports B_slots = 2..4, K_per_slot = 1..3 with B_slots * (K_per_slot + 1) <= 8 (e.g. B=2 K=1..3, B=3 K=1, B=4 K=1)!
 // draft_io[s * K_per_slot + k] >= 0: preset draft token (e.g. free N-gram hit); < 0: draft via Batched Native MTP.
 // Shares ONE resident 32-core NPU epoch across batched KV-only sync, batched MTP draft, AND target verify!
+// Piecewise silicon-measured target verify time model (ms) for B_slots in 2..4, M_tot in B..12
+// Captures the M=8->9 2-slot NPU dispatch cliff (+2.5 ms) so ragged water-filling cleanly avoids
+// crossing M=8 for 1 marginal token, while filling M=10..12 whenever high-confidence slots exist!
+static inline float q4_mspec_t_ver_est(int B_slots, int M_tot) {
+  // Silicon-calibrated on diverse multi-prompt workload (B=2..4, M=B..12):
+  // B=2 has only 2 GDN SSM slots -> gentler per-token slope (1.45/1.60ms) so confident pairs eagerly fill M=10..12;
+  // B=3..4 scale at 2.0/1.9ms + 1.8ms 2-slot NPU cliff at M=8->9.
+  if (B_slots == 2) {
+    float base = 39.5f;
+    int d = M_tot - 2;
+    if (d <= 0) return base;
+    int m_lo = (M_tot <= 8) ? d : 6;
+    int m_hi = (M_tot > 8) ? (M_tot - 8) : 0;
+    float cliff = (M_tot > 8) ? 1.30f : 0.0f;
+    return base + 1.45f * (float)m_lo + cliff + 1.60f * (float)m_hi;
+  }
+  float base = 31.5f + 6.5f * (float)(B_slots - 1);
+  int d = M_tot - B_slots;
+  if (d <= 0) return base;
+  int m_lo = (M_tot <= 8) ? d : (8 - B_slots);
+  int m_hi = (M_tot > 8) ? (M_tot - 8) : 0;
+  float cliff = (M_tot > 8) ? 1.8f : 0.0f;
+  return base + 2.0f * (float)m_lo + cliff + 1.9f * (float)m_hi;
+}
+
+// Sprint 2E: True Per-Slot Ragged M<=12 Water-Filling Multi-Slot Speculative Draft + Verify!
+// Allocates verify budget M_tot <= 12 asymmetrically across B=2..4 slots by highest marginal survival
+// probability (E[verified tokens] / T_est(B, M)), with per-slot EOS isolation, M=8->9 cliff lookahead,
+// and low-probability tail pruning. 100% lossless greedy & exact Leviathan rejection sampling!
+int q4_engine_mspec_draft_verify_ragged(
+    q4_engine_t* e,
+    const int32_t* slot_ids,
+    const int64_t* last_toks,
+    int64_t* draft_io,
+    int B_slots,
+    int K_stride,
+    const int32_t* max_k_per_slot,
+    float min_margin,
+    float* logits_out,
+    int32_t* argmax_out,
+    int* used_mtp_out,
+    int commit_greedy,
+    int32_t* n_commits_out,
+    int64_t* emitted_out,
+    int32_t* eff_k_per_slot_out
+) {
+  if (!e || !slot_ids || !last_toks || !draft_io || !max_k_per_slot || !argmax_out ||
+      B_slots < 2 || B_slots > Q4_MSPEC_MAX_SLOTS || K_stride < 1 || K_stride > 10)
+    return -1;
+  if (!(e->hybrid_dec_m1 && e->hc_int8 && e->moe_dec_mode == 0 &&
+        e->final_hc.down_i8 && e->final_hc.up_i8 && omp_get_max_threads() == 16))
+    return -4;
+
+  const int caller_step = K_stride + 1;
+  int max_k[Q4_MSPEC_MAX_SLOTS] = {0, 0, 0, 0};
+  int need_k[Q4_MSPEC_MAX_SLOTS] = {0, 0, 0, 0};
+  int max_k_any = 0, max_need_k = 0;
+  for (int s = 0; s < B_slots; ++s) {
+    int sid = slot_ids[s];
+    if (sid < 0 || sid >= Q4_MAX_SLOTS) return -1;
+    for (int p = 0; p < s; ++p) if (slot_ids[p] == sid) return -1;
+    q4_slot_t* sl = &e->slots[sid];
+    if (!sl->active || sl->seq_len <= 0) return -5;
+    int mk = max_k_per_slot[s];
+    if (mk < 0) mk = 0;
+    if (mk > K_stride) mk = K_stride;
+    int cap_seq = e->max_seq - sl->seq_len - 1;
+    if (cap_seq < 0) return -2;
+    if (mk > cap_seq) mk = cap_seq;
+    int cap_m = Q4_MAX_VERIFY_M - B_slots;
+    if (mk > cap_m) mk = cap_m;
+    max_k[s] = mk;
+    if (mk > max_k_any) max_k_any = mk;
+    if (used_mtp_out) used_mtp_out[s] = 0;
+    for (int k = 0; k < mk; ++k) {
+      if (draft_io[s * K_stride + k] < 0) need_k[s] = k + 1;
+    }
+    if (need_k[s] > 0) {
+      if (!e->mtp_loaded || !e->mtp_enabled || !sl->mtp_k_q || sl->mtp_pend_n <= 0 ||
+          sl->mtp_kv_len + sl->mtp_pend_n != sl->seq_len ||
+          sl->seq_len - 1 + need_k[s] > e->max_seq)
+        return -5;
+      if (need_k[s] > max_need_k) max_need_k = need_k[s];
+    }
+  }
+
+  const int own_res = (e->res_dec_enabled && !e->res_sem && omp_get_max_threads() == 16)
+                      ? q4_res_epoch_begin(e) : 0;
+  const int use_res = (e->res_sem != 0 && e->res_lm_np > 0 && e->bo_dense &&
+                       omp_get_max_threads() == 16);
+
+  q4_ple_pre_cancel(e);
+  const int ms_ple_warm = (max_k_any > 0 && e->ple_ssd && e->ple_thr_alive);
+  int64_t ms_ple_p2[Q4_MSPEC_MAX_SLOTS][2];
+  int ms_ple_sub[Q4_MSPEC_MAX_SLOTS] = {0, 0, 0, 0};
+  int ms_ple_inflight = 0;
+  if (ms_ple_warm) {
+    for (int s = 0; s < B_slots; ++s) {
+      q4_slot_t* sl = &e->slots[slot_ids[s]];
+      ms_ple_p2[s][0] = sl->ple_prev2[0];
+      ms_ple_p2[s][1] = sl->ple_prev2[1];
+      qwen4_ple_compute_ngram_ids(&last_toks[s], 1, ms_ple_p2[s], Q4_EOS_ID,
+                                  e->ple_mults, e->ple_sizes, e->ple_offsets, e->ple_async_ids + (size_t)s * 16);
+      ms_ple_p2[s][0] = ms_ple_p2[s][1];
+      ms_ple_p2[s][1] = last_toks[s];
+    }
+    q4_ple_async_start(e, (int64_t)B_slots * 16, e->sc_ple_bf16 + (size_t)Q4_MAX_VERIFY_M * Q4_PLE_DIM);
+    ms_ple_inflight = 1;
+  }
+
+  int slot_k[Q4_MSPEC_MAX_SLOTS] = {0, 0, 0, 0};
+  int did_k0[Q4_MSPEC_MAX_SLOTS] = {0, 0, 0, 0};
+
+  if (max_k_any > 0) {
+    // 2. Batched KV-only sync of pending [0..P-2] target states for slots needing MTP
+    if (max_need_k > 0) {
+      for (;;) {
+        q4_slot_t* kv_sl[8];
+        int64_t    kv_tk[8];
+        float      kv_h[8 * Q4_HC_H] __attribute__((aligned(64)));
+        int        kv_pos[8];
+        int        kv_m = 0;
+        int        sl_take[Q4_MSPEC_MAX_SLOTS] = {0, 0, 0, 0};
+        for (int s = 0; s < B_slots; ++s) {
+          if (need_k[s] <= 0) continue;
+          q4_slot_t* sl = &e->slots[slot_ids[s]];
+          int avail = sl->mtp_pend_n - 1;
+          if (avail <= 0) continue;
+          int take = avail;
+          if (kv_m + take > 8) take = 8 - kv_m;
+          for (int i = 0; i < take; ++i) {
+            kv_sl[kv_m]  = sl;
+            kv_tk[kv_m]  = sl->mtp_pend_tok[i + 1];
+            memcpy(kv_h + (size_t)kv_m * Q4_HC_H, sl->mtp_pend_h + (size_t)i * Q4_HC_H, Q4_HC_H * sizeof(float));
+            kv_pos[kv_m] = sl->mtp_kv_len + i;
+            kv_m++;
+          }
+          sl_take[s] = take;
+          if (kv_m == 8) break;
+        }
+        if (kv_m == 0) break;
+        q4_mtp_kv_only_multi(e, kv_sl, kv_tk, kv_h, kv_pos, kv_m);
+        for (int s = 0; s < B_slots; ++s) {
+          int tk = sl_take[s];
+          if (tk <= 0) continue;
+          q4_slot_t* sl = &e->slots[slot_ids[s]];
+          int rem = sl->mtp_pend_n - tk;
+          sl->mtp_kv_len += tk;
+          memmove(sl->mtp_pend_tok, sl->mtp_pend_tok + tk, (size_t)rem * sizeof(int64_t));
+          memmove(sl->mtp_pend_h, sl->mtp_pend_h + (size_t)tk * Q4_HC_H, (size_t)rem * Q4_HC_H * sizeof(float));
+          sl->mtp_pend_n = rem;
+        }
+      }
+    }
+
+    // 3. Per-Slot Ragged M<=12 Water-Filling Autoregressive Draft Loop
+    int base_pos[Q4_MSPEC_MAX_SLOTS];
+    int64_t tok_cur[Q4_MSPEC_MAX_SLOTS];
+    float h_buf0[Q4_MSPEC_MAX_SLOTS * Q4_HC_H] __attribute__((aligned(64)));
+    float h_buf1[Q4_MSPEC_MAX_SLOTS * Q4_HC_H] __attribute__((aligned(64)));
+    float* h_cur[Q4_MSPEC_MAX_SLOTS];
+    float bak_raw_k[Q4_MSPEC_MAX_SLOTS][Q4_IDX_COMP * Q4_IDX_D] __attribute__((aligned(64)));
+    uint16_t bak_comp_k[Q4_MSPEC_MAX_SLOTS][4 * Q4_IDX_D] __attribute__((aligned(64)));
+    int bak_b0[Q4_MSPEC_MAX_SLOTS] = {0, 0, 0, 0};
+    int bak_nb[Q4_MSPEC_MAX_SLOTS] = {0, 0, 0, 0};
+    int bak_valid[Q4_MSPEC_MAX_SLOTS] = {0, 0, 0, 0};
+
+    int slot_active[Q4_MSPEC_MAX_SLOTS];
+    float sc_cum_s[Q4_MSPEC_MAX_SLOTS];
+    float sc_exp_tok[Q4_MSPEC_MAX_SLOTS];
+    int n_pre_b[Q4_MSPEC_MAX_SLOTS] = {0, 0, 0, 0};
+    const int is_sampled_ms = (logits_out != NULL && !commit_greedy);
+    const int use_cal = (e->mtp_conf_mode == 2 && e->spec_cost_loaded);
+    const float* cal_ms  = is_sampled_ms ? e->sc_cal_s  : e->sc_cal_g;
+    const float* abar_ms = is_sampled_ms ? e->sc_abar_s : e->sc_abar_g;
+    const float samp_disc = is_sampled_ms ? 0.90f : 1.0f;
+
+    for (int s = 0; s < B_slots; ++s) {
+      q4_slot_t* sl = &e->slots[slot_ids[s]];
+      base_pos[s] = sl->seq_len - 1;
+      tok_cur[s]  = last_toks[s];
+      if (need_k[s] > 0) {
+        memcpy(h_buf0 + (size_t)s * Q4_HC_H, sl->mtp_pend_h, Q4_HC_H * sizeof(float));
+      }
+      h_cur[s] = h_buf0 + (size_t)s * Q4_HC_H;
+      slot_active[s] = (max_k[s] > 0) ? 1 : 0;
+      sc_cum_s[s] = 1.0f;
+      sc_exp_tok[s] = 1.0f;
+    }
+
+    int M_cur = B_slots;
+    float t_mtp_so_far = 0.0f;
+    const float t_mtp_round = 0.85f;
+
+    for (int k = 0; k < max_k_any; ++k) {
+      int rem_M = Q4_MAX_VERIFY_M - M_cur;
+      if (rem_M <= 0) break;
+
+      // Gather active candidates for depth k and compute expected marginal token gain de[s]
+      int cand[Q4_MSPEC_MAX_SLOTS];
+      float cand_de[Q4_MSPEC_MAX_SLOTS];
+      int n_cand = 0;
+      for (int s = 0; s < B_slots; ++s) {
+        if (!slot_active[s] || k >= max_k[s]) continue;
+        float de;
+        if (draft_io[s * K_stride + k] >= 0) {
+          de = sc_cum_s[s] * 0.90f;
+        } else if (use_cal) {
+          int nxt_st = (k - n_pre_b[s]) + 1;
+          if (nxt_st > 7) nxt_st = 7;
+          de = sc_cum_s[s] * abar_ms[nxt_st] * samp_disc;
+        } else {
+          de = sc_cum_s[s] * 0.65f * samp_disc;
+        }
+        cand[n_cand] = s;
+        cand_de[n_cand] = de;
+        n_cand++;
+      }
+      if (n_cand == 0) break;
+
+      // Water-fill sort: descending by expected marginal gain cand_de!
+      for (int i = 0; i < n_cand; ++i) {
+        for (int j = i + 1; j < n_cand; ++j) {
+          if (cand_de[j] > cand_de[i]) {
+            float td = cand_de[i]; cand_de[i] = cand_de[j]; cand_de[j] = td;
+            int ts = cand[i]; cand[i] = cand[j]; cand[j] = ts;
+          }
+        }
+      }
+
+      int r_max = (n_cand < rem_M) ? n_cand : rem_M;
+      float E_cur = 0.0f;
+      for (int s = 0; s < B_slots; ++s) E_cur += sc_exp_tok[s];
+      float T_cur = q4_mspec_t_ver_est(B_slots, M_cur) + t_mtp_so_far;
+      float best_rate = (k == 0) ? 0.0f : (E_cur / T_cur);
+      int best_r = (k == 0) ? r_max : 0;
+
+      if (k > 0) {
+        float de_acc = 0.0f;
+        int any_mtp_r = 0;
+        for (int r = 1; r <= r_max; ++r) {
+          int s = cand[r - 1];
+          de_acc += cand_de[r - 1];
+          if (k < need_k[s]) any_mtp_r = 1;
+          float E_r = E_cur + de_acc;
+          float T_r = q4_mspec_t_ver_est(B_slots, M_cur + r) + t_mtp_so_far + (any_mtp_r ? t_mtp_round : 0.0f);
+          float rate_r = E_r / T_r;
+          if (rate_r > best_rate) {
+            best_rate = rate_r;
+            best_r = r;
+          }
+          // Multi-round cliff lookahead when M_cur<=8 and crossing into M=9..12!
+          if (M_cur <= 8 && M_cur + r >= 9 && M_cur + r < Q4_MAX_VERIFY_M && k + 1 < max_k_any) {
+            float de_la = 0.0f;
+            int n_la = 0, rds_la = 0;
+            float decay_q[Q4_MSPEC_MAX_SLOTS];
+            for (int q = 0; q < r; ++q) decay_q[q] = cand_de[q];
+            const float step_a = (use_cal ? abar_ms[2] : 0.70f) * samp_disc;
+            const int max_la_rds = (B_slots == 2) ? 2 : 1;
+            for (int rd = 1; rd <= max_la_rds && k + rd < max_k_any && M_cur + r + n_la < Q4_MAX_VERIFY_M; ++rd) {
+              int added_rd = 0;
+              for (int q = 0; q < r && M_cur + r + n_la < Q4_MAX_VERIFY_M; ++q) {
+                int sq = cand[q];
+                decay_q[q] *= step_a;
+                if (k + rd < max_k[sq] && decay_q[q] >= 0.22f) {
+                  de_la += decay_q[q];
+                  n_la++;
+                  added_rd++;
+                }
+              }
+              if (added_rd > 0) rds_la++;
+              else break;
+            }
+            if (n_la > 0) {
+              float T_la = q4_mspec_t_ver_est(B_slots, M_cur + r + n_la) + t_mtp_so_far + (any_mtp_r ? t_mtp_round : 0.0f) + (float)rds_la * t_mtp_round;
+              if ((E_r + de_la) / T_la > best_rate) {
+                best_rate = (E_r + de_la) / T_la;
+                best_r = r;
+              }
+            }
+          }
+        }
+      }
+
+      if (best_r == 0) break;
+      // Water-fill cutoff: deactivate slots beyond best_r
+      for (int i = best_r; i < n_cand; ++i) slot_active[cand[i]] = 0;
+
+      // Collect slots among cand[0..best_r-1] that actually need an MTP forward pass at depth k
+      int act_s[Q4_MSPEC_MAX_SLOTS];
+      int n_act = 0;
+      int need_next_any = 0, any_need_pred = 0;
+      for (int i = 0; i < best_r; ++i) {
+        int s = cand[i];
+        if (k < need_k[s]) {
+          act_s[n_act++] = s;
+          if (k + 1 < need_k[s] && k + 1 < max_k[s]) need_next_any = 1;
+          if (draft_io[s * K_stride + k] < 0) any_need_pred = 1;
+        }
+      }
+
+      // Backup MTP indexer before first non-k0 step (k == 1) per slot!
+      if (k == 1 && n_act > 0) {
+        for (int a = 0; a < n_act; ++a) {
+          int s = act_s[a];
+          if (!bak_valid[s]) {
+            q4_slot_t* sl = &e->slots[slot_ids[s]];
+            int b0 = (base_pos[s] + 1) / Q4_IDX_COMP;
+            int b1 = (base_pos[s] + need_k[s] - 1) / Q4_IDX_COMP;
+            int nb = b1 - b0 + 1; if (nb > 4) nb = 4;
+            bak_b0[s] = b0; bak_nb[s] = nb; bak_valid[s] = 1;
+            memcpy(bak_raw_k[s], sl->mtp_idx_raw_k, sizeof(bak_raw_k[s]));
+            memcpy(bak_comp_k[s], sl->mtp_idx_comp_k + (size_t)b0 * Q4_IDX_D, (size_t)nb * Q4_IDX_D * sizeof(uint16_t));
+          }
+        }
+      }
+
+      int32_t preds[Q4_MSPEC_MAX_SLOTS] = {0, 0, 0, 0};
+      float   margins[Q4_MSPEC_MAX_SLOTS] = {0, 0, 0, 0};
+      float*  h_nxt_pool = (k & 1) ? h_buf0 : h_buf1;
+
+      if (n_act == 1) {
+        int s = act_s[0];
+        q4_mtp_step_m1_fused(e, &e->slots[slot_ids[s]], tok_cur[s], h_cur[s], base_pos[s] + k,
+                             need_next_any ? (h_nxt_pool + (size_t)s * Q4_HC_H) : NULL,
+                             any_need_pred ? &preds[0] : NULL,
+                             any_need_pred ? &margins[0] : NULL, use_res);
+        if (need_next_any) h_cur[s] = h_nxt_pool + (size_t)s * Q4_HC_H;
+        if (k == 0) did_k0[s] = 1;
+        t_mtp_so_far += t_mtp_round;
+      } else if (n_act >= 2) {
+        q4_slot_t* b_sl[4];
+        int64_t    b_tk[4];
+        int        b_pos[4];
+        float      b_hin[4 * Q4_HC_H] __attribute__((aligned(64)));
+        float      b_hout[4 * Q4_HC_H] __attribute__((aligned(64)));
+        for (int a = 0; a < n_act; ++a) {
+          int s = act_s[a];
+          b_sl[a]  = &e->slots[slot_ids[s]];
+          b_tk[a]  = tok_cur[s];
+          b_pos[a] = base_pos[s] + k;
+          memcpy(b_hin + (size_t)a * Q4_HC_H, h_cur[s], Q4_HC_H * sizeof(float));
+        }
+        q4_mtp_step_batch_fused(e, b_sl, b_tk, b_hin, b_pos,
+                                need_next_any ? b_hout : NULL,
+                                any_need_pred ? preds : NULL,
+                                any_need_pred ? margins : NULL, n_act, use_res);
+        if (need_next_any) {
+          for (int a = 0; a < n_act; ++a) {
+            int s = act_s[a];
+            memcpy(h_nxt_pool + (size_t)s * Q4_HC_H, b_hout + (size_t)a * Q4_HC_H, Q4_HC_H * sizeof(float));
+            h_cur[s] = h_nxt_pool + (size_t)s * Q4_HC_H;
+          }
+        }
+        if (k == 0) {
+          for (int a = 0; a < n_act; ++a) did_k0[act_s[a]] = 1;
+        }
+        t_mtp_so_far += t_mtp_round;
+      }
+
+      int slot_to_a[Q4_MSPEC_MAX_SLOTS] = {-1, -1, -1, -1};
+      for (int a = 0; a < n_act; ++a) slot_to_a[act_s[a]] = a;
+
+      // Update per-slot survival & prune any individually hopeless tail token!
+      float cur_batch_rate = E_cur / (q4_mspec_t_ver_est(B_slots, M_cur) + t_mtp_so_far);
+      for (int i = 0; i < best_r; ++i) {
+        int s = cand[i];
+        int a = slot_to_a[s];
+        if (a >= 0 && draft_io[s * K_stride + k] < 0) {
+          float p_hat;
+          if (use_cal) {
+            int bin = (int)(margins[a] * 50.0f);
+            if (bin < 0) bin = 0; else if (bin > 49) bin = 49;
+            int st1 = (k - n_pre_b[s]) + 1;
+            if (st1 > 7) st1 = 7;
+            p_hat = cal_ms[bin];
+            if (abar_ms[1] > 1e-6f) {
+              p_hat *= (abar_ms[st1] / abar_ms[1]);
+              if (p_hat > 1.0f) p_hat = 1.0f;
+              if (p_hat < 0.0f) p_hat = 0.0f;
+            }
+            if (p_hat < 0.10f) p_hat = 0.10f; // smooth floor for sparse low-margin PAV bins
+            p_hat *= samp_disc;
+          } else {
+            p_hat = (e->mtp_conf_mode >= 1) ? margins[a] : ((margins[a] >= min_margin) ? 0.70f : 0.15f);
+          }
+          float new_cum = sc_cum_s[s] * p_hat;
+          // Post-draft pruning: NEVER drop k==0; for k>=1 only drop truly hopeless tails (<0.14)
+          // so we don't discard already-drafted tokens while still freeing M<=12 budget for confident peers!
+          (void)cur_batch_rate;
+          int drop_slot = (k >= 1 && new_cum < 0.14f);
+          if (drop_slot) {
+            slot_active[s] = 0;
+            continue;
+          }
+          draft_io[s * K_stride + k] = (int64_t)preds[a];
+          if (used_mtp_out) used_mtp_out[s]++;
+          sc_cum_s[s] = new_cum;
+          sc_exp_tok[s] += new_cum;
+          slot_k[s] = k + 1;
+          M_cur++;
+          tok_cur[s] = (int64_t)preds[a];
+          if (preds[a] == 248046 || preds[a] == 248044) slot_active[s] = 0;
+        } else {
+          // Preset (n-gram / suffix) token
+          n_pre_b[s]++;
+          sc_exp_tok[s] += sc_cum_s[s] * 0.90f;
+          slot_k[s] = k + 1;
+          M_cur++;
+          int64_t pt = draft_io[s * K_stride + k];
+          tok_cur[s] = pt;
+          if (pt == 248046 || pt == 248044) slot_active[s] = 0;
+        }
+      }
+
+      // Non-blocking async PLE LRU warm for newly accepted draft tokens
+      if (ms_ple_warm && k + 1 < max_k_any && M_cur < Q4_MAX_VERIFY_M &&
+          (!ms_ple_inflight || q4_ple_async_is_idle(e))) {
+        if (ms_ple_inflight) q4_ple_async_wait(e);
+        int n_w = 0;
+        for (int s = 0; s < B_slots; ++s) {
+          for (int kk = ms_ple_sub[s]; kk < slot_k[s]; ++kk) {
+            int64_t tk = draft_io[s * K_stride + kk];
+            qwen4_ple_compute_ngram_ids(&tk, 1, ms_ple_p2[s], Q4_EOS_ID,
+                                        e->ple_mults, e->ple_sizes, e->ple_offsets, e->ple_async_ids + (size_t)n_w * 16);
+            ms_ple_p2[s][0] = ms_ple_p2[s][1];
+            ms_ple_p2[s][1] = tk;
+            n_w++;
+          }
+          ms_ple_sub[s] = slot_k[s];
+        }
+        if (n_w > 0) {
+          q4_ple_async_start(e, (int64_t)n_w * 16, e->sc_ple_bf16 + (size_t)Q4_MAX_VERIFY_M * Q4_PLE_DIM);
+          ms_ple_inflight = 1;
+        } else {
+          ms_ple_inflight = 0;
+        }
+      }
+    }
+
+    if (ms_ple_inflight) {
+      q4_ple_async_wait(e);
+      ms_ple_inflight = 0;
+    }
+
+    // Restore MTP indexer for k>=1 and commit k=0 KV ONLY for slots that ran k=0!
+    for (int s = 0; s < B_slots; ++s) {
+      if (!did_k0[s]) continue;
+      q4_slot_t* sl = &e->slots[slot_ids[s]];
+      if (bak_valid[s]) {
+        memcpy(sl->mtp_idx_raw_k, bak_raw_k[s], sizeof(bak_raw_k[s]));
+        memcpy(sl->mtp_idx_comp_k + (size_t)bak_b0[s] * Q4_IDX_D, bak_comp_k[s], (size_t)bak_nb[s] * Q4_IDX_D * sizeof(uint16_t));
+      }
+      sl->mtp_kv_len = base_pos[s] + 1;
+      sl->mtp_pend_n = 0;
+    }
+  }
+
+  // 4. Pack ragged tokens & run single-epoch multi-slot target verify!
+  int64_t tok_flat[Q4_MAX_VERIFY_M];
+  int32_t slot_lens[Q4_MSPEC_MAX_SLOTS];
+  int slot_offs[Q4_MSPEC_MAX_SLOTS];
+  int m_pos = 0;
+  for (int s = 0; s < B_slots; ++s) {
+    slot_offs[s] = m_pos;
+    slot_lens[s] = slot_k[s] + 1;
+    if (eff_k_per_slot_out) eff_k_per_slot_out[s] = slot_k[s];
+    tok_flat[m_pos++] = last_toks[s];
+    for (int k = 0; k < slot_k[s]; ++k)
+      tok_flat[m_pos++] = draft_io[s * K_stride + k];
+  }
+
+  int rc = q4_engine_spec_verify_multi_ragged(e, slot_ids, tok_flat, slot_lens, B_slots, logits_out, argmax_out);
+  if (rc != 0) {
+    if (own_res) q4_res_epoch_end(e);
+    return rc;
+  }
+
+  if (commit_greedy) {
+    if (own_res) q4_res_epoch_signal_exit(e);
+    int32_t ncs[Q4_MSPEC_MAX_SLOTS];
+    for (int s = 0; s < B_slots; ++s) {
+      int acc = 0;
+      const int ek = slot_k[s], off_s = slot_offs[s];
+      while (acc < ek && (int64_t)argmax_out[off_s + acc] == draft_io[s * K_stride + acc]) acc++;
+      ncs[s] = acc + 1;
+      if (emitted_out) {
+        for (int i = 0; i < acc; ++i) emitted_out[s * caller_step + i] = draft_io[s * K_stride + i];
+        emitted_out[s * caller_step + acc] = (int64_t)argmax_out[off_s + acc];
+        for (int i = acc + 1; i < caller_step; ++i) emitted_out[s * caller_step + i] = -1;
+      }
+      if (n_commits_out) n_commits_out[s] = ncs[s];
+    }
+    int rc2 = q4_engine_spec_commit_multi(e, slot_ids, ncs, B_slots);
+    if (own_res) q4_res_epoch_wait_exit(e);
+    return rc2;
+  }
+
+  if (own_res) q4_res_epoch_end(e);
+  return 0;
+}
+
 int q4_engine_mspec_draft_verify_k(
     q4_engine_t* e,
     const int32_t* slot_ids,
@@ -29689,6 +30291,21 @@ int q4_engine_mspec_draft_verify_k(
   if (!(e->hybrid_dec_m1 && e->hc_int8 && e->moe_dec_mode == 0 &&
         e->final_hc.down_i8 && e->final_hc.up_i8 && omp_get_max_threads() == 16))
     return -4;
+
+  if (commit_greedy && e->mspec_ragged_enabled && K_per_slot >= 2) {
+    int32_t max_ks[Q4_MSPEC_MAX_SLOTS];
+    int32_t eff_ks[Q4_MSPEC_MAX_SLOTS] = {0, 0, 0, 0};
+    for (int s = 0; s < B_slots; ++s) max_ks[s] = K_per_slot;
+    int rc = q4_engine_mspec_draft_verify_ragged(
+        e, slot_ids, last_toks, draft_io, B_slots, K_per_slot, max_ks, min_margin,
+        logits_out, argmax_out, used_mtp_out, 1, n_commits_out, emitted_out, eff_ks);
+    if (eff_k_out) {
+      int sum_k = 0;
+      for (int s = 0; s < B_slots; ++s) sum_k += eff_ks[s];
+      *eff_k_out = (sum_k + B_slots / 2) / B_slots;
+    }
+    return rc;
+  }
 
   // 1. Validate ALL slots BEFORE mutating any MTP state!
   int need_k[Q4_MSPEC_MAX_SLOTS] = {0, 0, 0, 0};

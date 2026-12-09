@@ -12,7 +12,9 @@ q4_engine_get_stats
 q4_engine_init_ple_ssd
 q4_engine_load_mtp
 q4_engine_mspec_draft_verify
-q4_engine_mspec_draft_verify_k
+q4_engine_spec_verify_multi_ragged
+    q4_engine_mspec_draft_verify_ragged
+    q4_engine_mspec_draft_verify_k
 q4_engine_mtp_draft
 q4_engine_mtp_spec_greedy
 q4_engine_mtp_spec_greedy_ex
