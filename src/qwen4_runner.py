@@ -34,6 +34,7 @@ from tokenizers import Tokenizer
 Q4_N_LAYERS = 40
 Q4_VOCAB = 248320
 Q4_MAX_SLOTS = 8
+Q4_MAX_VERIFY_M = 12
 Q4_EOS_IDS = {248046, 248044}  # <|im_end|>, <|endoftext|>
 
 
@@ -1843,7 +1844,7 @@ class Qwen4NpuModel:
         """
         B = len(slot_ids)
         K = int(k_per_slot)
-        if B < 2 or B > 4 or K < 1 or K > 3 or B * (K + 1) > Q4_MAX_SLOTS:
+        if B < 2 or B > 4 or K < 1 or K > 5 or B * (K + 1) > Q4_MAX_VERIFY_M:
             return None
         if len(preset_drafts) == B and isinstance(preset_drafts[0], (list, tuple)):
             flat_presets: list[int] = []

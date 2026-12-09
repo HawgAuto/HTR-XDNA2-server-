@@ -792,11 +792,10 @@ class Qwen4Scheduler:
             )
             if min_room >= 2:
                 use_mtp = self.mtp_enable and self.model.mtp_enabled and self.mtp_k > 0
-                if B == 2:
-                    k_cap = min(3, min_room - 1)
-                    k_mspec = min(k_cap, self.mtp_k) if use_mtp else k_cap
-                else:
-                    k_mspec = 1
+                # B=2 -> K<=5, B=3 -> K<=3, B=4 -> K<=2 (all dynamically PAV-gated within M<=12!)
+                max_k_for_b = (12 // B) - 1
+                k_cap = min(max_k_for_b, min_room - 1)
+                k_mspec = min(k_cap, self.mtp_k) if use_mtp else min(3 if B == 2 else 1, k_cap)
                 mm_mspec = self.mtp_min_margin if (k_mspec >= 2 and use_mtp) else 0.0
                 preset_rows: list[list[int]] = []
                 can_mspec = True
