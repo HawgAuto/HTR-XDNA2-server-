@@ -2958,6 +2958,11 @@ typedef struct q4_engine {
   int64_t         ple_job_n;
   uint16_t*       ple_job_out;
   int64_t         ple_async_ids[Q4_MAX_CHUNK * 16];
+  // Incremental async PLE pre-gather overlapped with MTP drafting (bit-exact to batched gather)
+  int             ple_pre_n;
+  int             ple_pre_slot;
+  int64_t         ple_pre_toks[8];
+  int64_t         ple_pre_prev2[2];
 
   q4_layer_t layers[Q4_N_LAYERS];
   q4_hc_t final_hc;
@@ -8608,7 +8613,7 @@ static void* q4_ple_async_worker(void* arg) {
 
     pthread_mutex_lock(&e->ple_mu);
     e->ple_job_rc = rc;
-    e->ple_job_state = 0;
+    __atomic_store_n(&e->ple_job_state, 0, __ATOMIC_RELEASE);
     pthread_cond_signal(&e->ple_cv_done);
     pthread_mutex_unlock(&e->ple_mu);
   }
@@ -8619,9 +8624,13 @@ static inline void q4_ple_async_start(q4_engine_t* e, int64_t n_ids, uint16_t* o
   e->ple_job_n = n_ids;
   e->ple_job_out = out_bf16;
   e->ple_job_rc = 0;
-  e->ple_job_state = 1;
+  __atomic_store_n(&e->ple_job_state, 1, __ATOMIC_RELEASE);
   pthread_cond_signal(&e->ple_cv_go);
   pthread_mutex_unlock(&e->ple_mu);
+}
+
+static inline int q4_ple_async_is_idle(const q4_engine_t* e) {
+  return __atomic_load_n(&e->ple_job_state, __ATOMIC_ACQUIRE) == 0;
 }
 
 static inline void q4_ple_async_wait(q4_engine_t* e) {
@@ -8630,6 +8639,13 @@ static inline void q4_ple_async_wait(q4_engine_t* e) {
   int rc = e->ple_job_rc;
   pthread_mutex_unlock(&e->ple_mu);
   if (rc != 0) { fprintf(stderr, "FATAL: qwen4_ple_gather_ids async rc=%d\n", rc); abort(); }
+}
+
+static inline void q4_ple_pre_cancel(q4_engine_t* e) {
+  if (e->ple_pre_n > 0) {
+    q4_ple_async_wait(e);
+    e->ple_pre_n = 0;
+  }
 }
 
 static void q4_run_ple_core(q4_engine_t* e, q4_slot_t* sl, const int64_t* tokens, int M, float* H, int pre_gathered) {
@@ -19950,10 +19966,27 @@ static int q4_decode_batch_fused(
   int   g_bi[Q4_MAX_SLOTS];
   for (int b = 0; b < B; ++b) { g_bv[b] = -1e30f; g_bi[b] = 0; }
 
-  // 2. Wave 32A: Launch async NVMe PLE gather BEFORE Layer 0 so NVMe I/O overlaps 100% with Layer 0!
+  // 2. Launch async NVMe PLE gather BEFORE Layer 0 (or reuse MTP-overlapped pre-gather!)
   int ple_async_launched = 0;
   if (e->ple_ssd) {
-    if (e->ple_thr_alive) {
+    int pre_hit = 0;
+    if (e->ple_pre_n > 0) {
+      if (is_spec == 1 && e->ple_pre_n == B && e->ple_pre_slot == (int)(slots_b[0] - e->slots)) {
+        pre_hit = 1;
+        for (int b = 0; b < B; ++b) {
+          if (e->ple_pre_toks[b] != token_ids[b]) { pre_hit = 0; break; }
+        }
+      }
+      if (pre_hit) {
+        slots_b[0]->ple_prev2[0] = e->ple_pre_prev2[0];
+        slots_b[0]->ple_prev2[1] = e->ple_pre_prev2[1];
+        ple_async_launched = 1;
+      } else {
+        q4_ple_async_wait(e);
+      }
+      e->ple_pre_n = 0;
+    }
+    if (!pre_hit && e->ple_thr_alive) {
       if (is_spec == 1) {
         q4_slot_t* sl = slots_b[0];
         qwen4_ple_compute_ngram_ids(token_ids, B, sl->ple_prev2, Q4_EOS_ID,
@@ -19981,7 +20014,7 @@ static int q4_decode_batch_fused(
       }
       q4_ple_async_start(e, (int64_t)B * 16, e->sc_ple_bf16);
       ple_async_launched = 1;
-    } else {
+    } else if (!pre_hit) {
       double tp0 = q4_now_s();
       if (is_spec == 1) {
         q4_slot_t* sl = slots_b[0];
@@ -23445,6 +23478,7 @@ int q4_engine_spec_verify(
     return q4_decode_batch_fused(e, slots_b, token_ids, M, logits_out, argmax_out, 1);
   }
 
+  q4_ple_pre_cancel(e);
   e->spec_bak_after_m0 = 0;
   q4_parallel_memcpy_nt(e->spec_bak_gdn_conv, sl->gdn_conv_state, gconv_b);
   q4_parallel_memcpy_nt(e->spec_bak_gdn_ssm,  sl->gdn_ssm_state,  gssm_b);
@@ -26604,6 +26638,35 @@ static int q4_engine_mtp_draft_ex(
   if (sl->mtp_kv_len + sl->mtp_pend_n != sl->seq_len) return 0;
   if (K > 7) K = 7;
 
+  const int base_pos = sl->seq_len - 1; // == sl->mtp_kv_len
+  if (base_pos + K > e->max_seq) K = e->max_seq - base_pos;
+  if (K <= 0) return 0;
+
+  // Overlap async NVMe PLE gather with MTP sync_kv + autoregressive drafting (commit_k0 => target verify follows)
+  q4_ple_pre_cancel(e);
+  const int pre_ple = (commit_k0 && e->ple_ssd && e->ple_thr_alive && sl->seq_len + 1 + K <= e->max_seq);
+  int64_t ple_seq[8];
+  int64_t ple_p2[2] = { sl->ple_prev2[0], sl->ple_prev2[1] };
+  int ple_have = 0, ple_sub = 0;
+  if (pre_ple) {
+    ple_seq[ple_have++] = last_tok;
+    if (preset_draft && n_preset > 0) {
+      for (int p = 0; p < K && p < n_preset; ++p) {
+        if (preset_draft[p] < 0) break;
+        ple_seq[ple_have++] = preset_draft[p];
+        if (preset_draft[p] == 248046 || preset_draft[p] == 248044) break;
+      }
+    }
+    qwen4_ple_compute_ngram_ids(ple_seq, ple_have, ple_p2, Q4_EOS_ID,
+                                e->ple_mults, e->ple_sizes, e->ple_offsets, e->ple_async_ids);
+    for (int i = 0; i < ple_have; ++i) {
+      ple_p2[0] = ple_p2[1];
+      ple_p2[1] = ple_seq[i];
+    }
+    q4_ple_async_start(e, (int64_t)ple_have * 16, e->sc_ple_bf16);
+    ple_sub = ple_have;
+  }
+
   // 1. Sync any committed pending target states [0..P-2] via ultra-fast KV-only MTP (~0.15 ms)!
   if (sl->mtp_pend_n > 1) {
     int P = sl->mtp_pend_n;
@@ -26613,10 +26676,6 @@ static int q4_engine_mtp_draft_ex(
     memcpy(sl->mtp_pend_h, sl->mtp_pend_h + (size_t)(P - 1) * Q4_HC_H, Q4_HC_H * sizeof(float));
     sl->mtp_pend_n = 1;
   }
-
-  const int base_pos = sl->seq_len - 1; // == sl->mtp_kv_len
-  if (base_pos + K > e->max_seq) K = e->max_seq - base_pos;
-  if (K <= 0) return 0;
 
   // 2. Backup MTP's tiny 3 KiB indexer state (before k=0 if !commit_k0, or after k=0 if commit_k0!)
   float bak_raw_k[Q4_IDX_COMP * Q4_IDX_D] __attribute__((aligned(64)));
@@ -26685,6 +26744,21 @@ static int q4_engine_mtp_draft_ex(
       }
     }
     draft_out[n_out++] = (int64_t)pred;
+    if (pre_ple) {
+      if (1 + k >= ple_have && ple_have < 8) ple_seq[ple_have++] = (int64_t)pred;
+      if (ple_have > ple_sub && q4_ple_async_is_idle(e)) {
+        q4_ple_async_wait(e);
+        int cnt = ple_have - ple_sub;
+        qwen4_ple_compute_ngram_ids(ple_seq + ple_sub, cnt, ple_p2, Q4_EOS_ID,
+                                    e->ple_mults, e->ple_sizes, e->ple_offsets, e->ple_async_ids);
+        for (int i = 0; i < cnt; ++i) {
+          ple_p2[0] = ple_p2[1];
+          ple_p2[1] = ple_seq[ple_sub + i];
+        }
+        q4_ple_async_start(e, (int64_t)cnt * 16, e->sc_ple_bf16 + (size_t)ple_sub * Q4_PLE_DIM);
+        ple_sub = ple_have;
+      }
+    }
     const int conf_fail_k0 = (e->mtp_conf_mode == 2 && e->spec_cost_loaded)
         ? sc_stop
         : ((e->mtp_conf_mode == 1)
@@ -26725,6 +26799,34 @@ static int q4_engine_mtp_draft_ex(
   if (commit_k0 && n_out > 0) {
     sl->mtp_kv_len = base_pos + 1;
     sl->mtp_pend_n = 0;
+  }
+  if (pre_ple) {
+    if (n_out > 0 && ple_have == 1 + n_out) {
+      if (ple_have > ple_sub) {
+        double tw0 = q4_now_s();
+        q4_ple_async_wait(e);
+        double tw = q4_now_s() - tw0;
+        e->ple_time_s += tw;
+        e->prof[0] += tw;
+        int cnt = ple_have - ple_sub;
+        qwen4_ple_compute_ngram_ids(ple_seq + ple_sub, cnt, ple_p2, Q4_EOS_ID,
+                                    e->ple_mults, e->ple_sizes, e->ple_offsets, e->ple_async_ids);
+        for (int i = 0; i < cnt; ++i) {
+          ple_p2[0] = ple_p2[1];
+          ple_p2[1] = ple_seq[ple_sub + i];
+        }
+        q4_ple_async_start(e, (int64_t)cnt * 16, e->sc_ple_bf16 + (size_t)ple_sub * Q4_PLE_DIM);
+        ple_sub = ple_have;
+      }
+      e->ple_pre_n = ple_have;
+      e->ple_pre_slot = slot_id;
+      for (int i = 0; i < ple_have; ++i) e->ple_pre_toks[i] = ple_seq[i];
+      e->ple_pre_prev2[0] = ple_p2[0];
+      e->ple_pre_prev2[1] = ple_p2[1];
+    } else {
+      q4_ple_async_wait(e);
+      e->ple_pre_n = 0;
+    }
   }
   return n_out;
 }
@@ -26772,6 +26874,7 @@ int q4_engine_mtp_spec_greedy_ex(
 
   int rc = q4_engine_spec_verify(e, slot_id, toks, M, NULL, ams);
   if (rc != 0) {
+    q4_ple_pre_cancel(e);
     if (own_res) q4_res_epoch_end(e);
     return rc;
   }
@@ -26830,6 +26933,7 @@ int q4_engine_mtp_spec_verify_ex(
   toks[0] = last_tok;
   for (int i = 0; i < n_draft; ++i) toks[1 + i] = draft_out[i];
   int rc = q4_engine_spec_verify(e, slot_id, toks, 1 + n_draft, logits_out, argmax_out);
+  q4_ple_pre_cancel(e);
   if (own_res) q4_res_epoch_end(e);
   if (rc != 0) return rc;
   return n_draft;

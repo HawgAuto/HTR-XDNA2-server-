@@ -650,7 +650,7 @@ static int ple_gather_locked(const ple_file_t *fds, const int64_t *offs, const i
       const char *e = getenv("PLE_GATHER_V2_MODE");
       mode = (e && *e) ? atoi(e) : -2;
     }
-    if (mode == -2) mode = (nc >= 32) ? 4 : (big ? 3 : 1);
+    if (mode == -2) mode = (nc >= 1) ? 4 : (big ? 3 : 1);
     if (mode == 4) {
       int ur = ple_uring_read_cold(fds, offs, lens, outs, out, items, done0, nc);
       if (ur >= 0) return ur;
