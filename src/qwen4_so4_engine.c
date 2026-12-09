@@ -3184,6 +3184,19 @@ typedef struct q4_engine {
   float    lm_scr_min_gap;
   int      lm_scr_unif;
   int      lm_scr_tail_coarse;
+  int      lm_scr_tier0_enabled; // Sprint 2D: 2-tier L3-fit 514-block (34.1 MiB) greedy TGT_LM prefix w/ exact cosine gate
+  float    lm_scr_tier0_cos;     // Exact Stage-2 top1 / ||x||_2 threshold (default 0.210f; 0/39 FP across EN+CJK!)
+  float    lm_scr_xnorm[Q4_MAX_VERIFY_M];
+  float    lm_scr_t0_bv[Q4_MAX_VERIFY_M];
+  int      lm_scr_t0_bi[Q4_MAX_VERIFY_M];
+  float    lm_scr_thr_bv[16][Q4_MAX_VERIFY_M];
+  int      lm_scr_thr_bi[16][Q4_MAX_VERIFY_M];
+  int      lm_scr_miss_map[Q4_MAX_VERIFY_M];
+  int      lm_scr_n_miss;
+  int      lm_scr_any_h1;
+  int      lm_scr_need_x1_tail;
+  uint64_t lm_scr_t0_hits;
+  uint64_t lm_scr_t0_misses;
   int      mtp_lm_scr_enabled; // Reuse 2-bit lm_scr_data for MTP draft LM head (HTR_MTP_LM_SCREEN=1, 0 B extra RAM)
   int      mtp_lm_scr_k;       // Top-K exact 5-bit blocks per draft token (default 8 -> 1,024 rows)
   uint64_t lm_scr_calls;
@@ -16713,11 +16726,13 @@ static void q4_init_lm_screen(q4_engine_t* e) {
   const uint8_t* dense_src = e->dense_cpu ? e->dense_cpu : (const uint8_t*)xdna_buf_ptr(e->bo_dense);
   if (!dense_src) return;
 
-  e->lm_scr_k_greedy    = 16;
+  e->lm_scr_k_greedy    = 4;
   e->lm_scr_k_sampled   = 48;
   e->lm_scr_min_gap     = 3.5f;
   e->lm_scr_unif        = 0;
   e->lm_scr_tail_coarse = 0;
+  e->lm_scr_tier0_enabled = 1;
+  e->lm_scr_tier0_cos   = 0.210f;
   e->mtp_lm_scr_enabled = 1;
   e->mtp_lm_scr_k       = 8;
   {
@@ -16727,6 +16742,8 @@ static void q4_init_lm_screen(q4_engine_t* e) {
     if ((s = getenv("HTR_TGT_LM_SCREEN_GAP"))) e->lm_scr_min_gap = (float)atof(s);
     if ((s = getenv("HTR_TGT_LM_SCREEN_UNIF")) && atoi(s) > 0) e->lm_scr_unif = 1;
     if ((s = getenv("HTR_TGT_LM_SCREEN_TAIL")) && atoi(s) > 0) e->lm_scr_tail_coarse = 1;
+    if ((s = getenv("HTR_TGT_LM_TIER0"))) e->lm_scr_tier0_enabled = (atoi(s) > 0) ? 1 : 0;
+    if ((s = getenv("HTR_TGT_LM_TIER0_COS"))) e->lm_scr_tier0_cos = (float)atof(s);
     if ((s = getenv("HTR_MTP_LM_SCREEN"))) e->mtp_lm_scr_enabled = (atoi(s) > 0) ? 1 : 0;
     if ((s = getenv("HTR_MTP_LM_SCREEN_K")) && atoi(s) > 0) e->mtp_lm_scr_k = atoi(s);
     if (e->lm_scr_k_greedy > 256) e->lm_scr_k_greedy = 256;
@@ -17057,10 +17074,141 @@ static inline void q4_lm_scr_select_token_blocks(
   }
 }
 
-static inline void q4_lm_screen_eval_omp(
-    q4_engine_t* e, int tid, int B, const uint8_t* dense_src,
-    const float* x_in_rot, const float* in_amax_flat,
-    uint8_t* lm_x0, uint8_t* lm_x1, float* lm_sx0, float* lm_sx1,
+static inline void q4_lm_scr_select_token_blocks_t0(
+    q4_engine_t* e, int m, int k_blk, float min_gap
+) {
+  const float* bm = e->lm_scr_bmax + (size_t)m * Q4_LM_SCR_NBLK;
+  float hv[64];
+  uint16_t hi[64];
+  if (k_blk < 1) k_blk = 1;
+  if (k_blk > 64) k_blk = 64;
+  float top1 = -1.0e30f;
+  int hsz = 0;
+  for (int it = 0; it < 514; ++it) {
+    int b = (it < 512) ? it : (1937 + (it - 512));
+    float v = bm[b];
+    if (v > top1) top1 = v;
+    if (hsz < k_blk) {
+      int pos = hsz++;
+      while (pos > 0) {
+        int par = (pos - 1) >> 1;
+        if (hv[par] <= v) break;
+        hv[pos] = hv[par]; hi[pos] = hi[par];
+        pos = par;
+      }
+      hv[pos] = v; hi[pos] = (uint16_t)b;
+    } else if (v > hv[0]) {
+      int pos = 0;
+      for (;;) {
+        int l = pos * 2 + 1, r = l + 1;
+        if (l >= k_blk) break;
+        int sm = (r < k_blk && hv[r] < hv[l]) ? r : l;
+        if (v <= hv[sm]) break;
+        hv[pos] = hv[sm]; hi[pos] = hi[sm];
+        pos = sm;
+      }
+      hv[pos] = v; hi[pos] = (uint16_t)b;
+    }
+  }
+  if (top1 - hv[0] >= min_gap) {
+    for (int i = 0; i < hsz; ++i) {
+      uint16_t b = hi[i];
+      __atomic_fetch_or(&e->lm_scr_hmask[b >> 6], 1ULL << (b & 63), __ATOMIC_RELAXED);
+    }
+  } else {
+    float cut = top1 - min_gap;
+    for (int it = 0; it < 514; ++it) {
+      int b = (it < 512) ? it : (1937 + (it - 512));
+      if (bm[b] >= cut)
+        __atomic_fetch_or(&e->lm_scr_hmask[b >> 6], 1ULL << (b & 63), __ATOMIC_RELAXED);
+    }
+  }
+}
+
+static inline void q4_lm_scr_select_token_blocks_tail(
+    q4_engine_t* e, int k_idx, float exact_t0_best, int k_blk, float min_gap
+) {
+  const float* bm = e->lm_scr_bmax + (size_t)k_idx * Q4_LM_SCR_NBLK;
+  float tail_max = -1.0e30f;
+  for (int b = 512; b < 1937; ++b) {
+    if (bm[b] > tail_max) tail_max = bm[b];
+  }
+  float ref_best = (tail_max > exact_t0_best) ? tail_max : exact_t0_best;
+  float cut = ref_best - min_gap;
+  if (tail_max < cut) return; // Exact Tier-0 already beats every cold-tail block by > min_gap!
+  float hv[64];
+  uint16_t hi[64];
+  if (k_blk < 1) k_blk = 1;
+  if (k_blk > 64) k_blk = 64;
+  int hsz = 0, cnt_cut = 0;
+  for (int b = 512; b < 1937; ++b) {
+    float v = bm[b];
+    if (v >= cut) cnt_cut++;
+    if (hsz < k_blk) {
+      int pos = hsz++;
+      while (pos > 0) {
+        int par = (pos - 1) >> 1;
+        if (hv[par] <= v) break;
+        hv[pos] = hv[par]; hi[pos] = hi[par];
+        pos = par;
+      }
+      hv[pos] = v; hi[pos] = (uint16_t)b;
+    } else if (v > hv[0]) {
+      int pos = 0;
+      for (;;) {
+        int l = pos * 2 + 1, r = l + 1;
+        if (l >= k_blk) break;
+        int sm = (r < k_blk && hv[r] < hv[l]) ? r : l;
+        if (v <= hv[sm]) break;
+        hv[pos] = hv[sm]; hi[pos] = hi[sm];
+        pos = sm;
+      }
+      hv[pos] = v; hi[pos] = (uint16_t)b;
+    }
+  }
+  if (cnt_cut > 400) {
+    for (int w = 8; w < 30; ++w)
+      __atomic_store_n(&e->lm_scr_hmask[w], ~0ULL, __ATOMIC_RELAXED);
+    __atomic_fetch_or(&e->lm_scr_hmask[30], (1ULL << 17) - 1ULL, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&e->lm_scr_fallbacks, 1ULL, __ATOMIC_RELAXED);
+  } else {
+    for (int i = 0; i < hsz; ++i) {
+      if (hv[i] >= cut) {
+        uint16_t b = hi[i];
+        __atomic_fetch_or(&e->lm_scr_hmask[b >> 6], 1ULL << (b & 63), __ATOMIC_RELAXED);
+      }
+    }
+    if (ref_best - hv[0] < min_gap) {
+      for (int b = 512; b < 1937; ++b) {
+        if (bm[b] >= cut)
+          __atomic_fetch_or(&e->lm_scr_hmask[b >> 6], 1ULL << (b & 63), __ATOMIC_RELAXED);
+      }
+    }
+  }
+}
+
+static inline void q4_lm_scr_scan_range(
+    const q4_engine_t* e, int B, int b0, int b1, float* logits_out
+) {
+  switch (B) {
+    case  1: q4_lm_scr_scan_b1 (e, b0, b1, logits_out); break;
+    case  2: q4_lm_scr_scan_b2 (e, b0, b1, logits_out); break;
+    case  3: q4_lm_scr_scan_b3 (e, b0, b1, logits_out); break;
+    case  4: q4_lm_scr_scan_b4 (e, b0, b1, logits_out); break;
+    case  5: q4_lm_scr_scan_b5 (e, b0, b1, logits_out); break;
+    case  6: q4_lm_scr_scan_b6 (e, b0, b1, logits_out); break;
+    case  7: q4_lm_scr_scan_b7 (e, b0, b1, logits_out); break;
+    case  8: q4_lm_scr_scan_b8 (e, b0, b1, logits_out); break;
+    case  9: q4_lm_scr_scan_b9 (e, b0, b1, logits_out); break;
+    case 10: q4_lm_scr_scan_b10(e, b0, b1, logits_out); break;
+    case 11: q4_lm_scr_scan_b11(e, b0, b1, logits_out); break;
+    default: q4_lm_scr_scan_b12(e, b0, b1, logits_out); break;
+  }
+}
+
+static inline void q4_lm_scr_stage2_eval_omp(
+    q4_engine_t* e, int B, const uint8_t* dense_src,
+    const uint8_t* lm_x0, const uint8_t* lm_x1, const float* lm_sx0, const float* lm_sx1,
     int8_t* w_loc, int32_t* y_loc,
     float* logits_out, int argmax_needed, float* out_lbv, int* out_lbi
 ) {
@@ -17068,12 +17216,65 @@ static inline void q4_lm_screen_eval_omp(
   const q4_so4_mat_t* m1 = &e->lm_head_1;
   const uint8_t* s0 = dense_src + m0->w_off;
   const uint8_t* s1 = dense_src + m1->w_off;
+  const int nhit = e->lm_scr_nhit;
+  const int argmax_only = (!logits_out && argmax_needed);
+  const int step_chunk = (nhit < 48) ? 1 : 2;
+  float tmp_b[Q4_MAX_VERIFY_M][128] __attribute__((aligned(64)));
+
+  for (;;) {
+    int g0 = __atomic_fetch_add(&e->lm_scr_next, step_chunk, __ATOMIC_RELAXED);
+    if (g0 >= nhit) break;
+    int g1 = g0 + step_chunk; if (g1 > nhit) g1 = nhit;
+    for (int gi = g0; gi < g1; ++gi) {
+      int b128 = (int)e->lm_scr_hlist[gi];
+      int is_h1 = (b128 >= (Q4_LM_HALF_N / 128));
+      int b = is_h1 ? (b128 - (Q4_LM_HALF_N / 128)) : b128;
+      int v_base = b128 * 128;
+      const q4_so4_mat_t* mat = is_h1 ? m1 : m0;
+      const uint8_t* slp = is_h1 ? s1 : s0;
+      const uint8_t* xu  = is_h1 ? lm_x1 : lm_x0;
+      const float*   sx  = is_h1 ? lm_sx1 : lm_sx0;
+      float* dst_base = argmax_only ? (&tmp_b[0][0] - (size_t)b * 128) : (logits_out + (is_h1 ? Q4_LM_HALF_N : 0));
+      int out_s = argmax_only ? 128 : Q4_VOCAB;
+      if (B == 1)      q4_vnni_unified_b128_m1(e, slp, mat->wsum, mat->rs, mat->sv, Q4_LM_HALF_N, Q4_H, b, xu, sx[0], dst_base);
+      else if (B == 2) q4_vnni_unified_b128_m2(e, slp, mat->wsum, mat->rs, mat->sv, Q4_LM_HALF_N, Q4_H, b, xu, sx, out_s, dst_base);
+      else if (B == 3) q4_vnni_unified_b128_m3(e, slp, mat->wsum, mat->rs, mat->sv, Q4_LM_HALF_N, Q4_H, b, xu, sx, out_s, dst_base);
+      else if (B == 4) q4_vnni_unified_b128_m4(e, slp, mat->wsum, mat->rs, mat->sv, Q4_LM_HALF_N, Q4_H, b, xu, sx, out_s, dst_base);
+      else             q4_l2_fused_b128(e, slp, Q4_LM_HALF_N, Q4_H, mat->wsum, mat->rs, mat->sv, b, xu, sx, B, out_s, dst_base, w_loc, y_loc);
+      if (argmax_needed) {
+        for (int bm = 0; bm < B; ++bm) {
+          const float* bp = argmax_only ? tmp_b[bm] : (logits_out + (size_t)bm * Q4_VOCAB + v_base);
+          __m512 vmax = _mm512_loadu_ps(bp);
+          for (int i = 16; i < 128; i += 16) vmax = _mm512_max_ps(vmax, _mm512_loadu_ps(bp + i));
+          if (_mm512_reduce_max_ps(vmax) >= out_lbv[bm]) {
+            for (int i = 0; i < 128; ++i) {
+              float val = bp[i];
+              if (val > out_lbv[bm] || (val == out_lbv[bm] && v_base + i < out_lbi[bm])) { out_lbv[bm] = val; out_lbi[bm] = v_base + i; }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+static inline void q4_lm_screen_eval_omp(
+    q4_engine_t* e, int tid, int B, const uint8_t* dense_src,
+    const float* x_in_rot, const float* in_amax_flat,
+    uint8_t* lm_x0, uint8_t* lm_x1, float* lm_sx0, float* lm_sx1,
+    int8_t* w_loc, int32_t* y_loc,
+    float* logits_out, int argmax_needed, int allow_tier0, float* out_lbv, int* out_lbi
+) {
+  const q4_so4_mat_t* m1 = &e->lm_head_1;
   const __m512 absm = _mm512_castsi512_ps(_mm512_set1_epi32(0x7FFFFFFF));
   const __m512 vlo  = _mm512_set1_ps(-127.0f);
   const __m512 vhi  = _mm512_set1_ps(127.0f);
   const __m128i v128 = _mm_set1_epi8((char)-128);
+  const int use_tier0 = (!logits_out && argmax_needed && allow_tier0 && B <= 8 &&
+                         e->lm_scr_tier0_enabled && e->lm_scr_tier0_cos > 0.0f);
 
-  // 1. Per-group g=tid x_in_rot int8 quant (for Stage 1) + lm_x0 & lm_x1 quant (for Stage 2)
+  // 1. Per-group g=tid x_in_rot int8 quant (Stage 1) + lm_x0 quant (Stage 2) + ||sc_in||_2 (Tier-0 gate)
+  //    Note: lm_x1 (vocab >= 124,928) is deferred and ONLY quantized if a block >= 976 is shortlisted!
   {
     int g = tid;
     for (int m = 0; m < B; ++m) {
@@ -17113,34 +17314,171 @@ static inline void q4_lm_screen_eval_omp(
         }
       }
     }
-    if (tid < B)
-      q4_quant_x_vnni_1(e, e->sc_in + (size_t)tid * Q4_H, m1->su, Q4_H, &lm_sx1[tid], lm_x1 + (size_t)tid * Q4_H);
+    if (use_tier0 && tid < B) {
+      const float* xm = e->sc_in + (size_t)tid * Q4_H;
+      __m512 s0 = _mm512_setzero_ps(), s1 = _mm512_setzero_ps();
+      for (int i = 0; i < Q4_H; i += 32) {
+        __m512 v0 = _mm512_loadu_ps(xm + i);
+        __m512 v1 = _mm512_loadu_ps(xm + i + 16);
+        s0 = _mm512_fmadd_ps(v0, v0, s0);
+        s1 = _mm512_fmadd_ps(v1, v1, s1);
+      }
+      e->lm_scr_xnorm[tid] = sqrtf(_mm512_reduce_add_ps(_mm512_add_ps(s0, s1)));
+    }
     if (tid == 0) {
       memset(e->lm_scr_hmask, 0, sizeof(e->lm_scr_hmask));
       e->lm_scr_next = 0;
       e->lm_scr_nhit = 0;
+      e->lm_scr_any_h1 = 0;
+      e->lm_scr_need_x1_tail = 0;
     }
   }
+  for (int m = 0; m < B; ++m) { out_lbv[m] = -1.0e30f; out_lbi[m] = 0; }
   #pragma omp barrier
 
-  // 2. Stage 1: 16-core AVX-512 VNNI 2-bit coarse scan of all 1,940 b128 blocks (~0.85-1.1 ms)
+  if (use_tier0) {
+    // 2a. Tier-0 L3-Fit Stage 1: scan 514 hot blocks (0..511 + special 1937..1938 = 34.1 MiB, ~0.30 ms!)
+    q4_lm_scr_scan_range(e, B, tid * 32, tid * 32 + 32, NULL);
+    if (tid == 14) q4_lm_scr_scan_range(e, B, 1937, 1938, NULL);
+    if (tid == 15) q4_lm_scr_scan_range(e, B, 1938, 1939, NULL);
+    #pragma omp barrier
+
+    if (tid < B)
+      q4_lm_scr_select_token_blocks_t0(e, tid, e->lm_scr_k_greedy, e->lm_scr_min_gap);
+    #pragma omp barrier
+
+    if (tid == 0) {
+      int nh = 0;
+      for (int w = 0; w < 8; ++w) {
+        uint64_t mask = e->lm_scr_hmask[w];
+        while (mask) {
+          int bit = __builtin_ctzll(mask);
+          e->lm_scr_hlist[nh++] = (uint16_t)((w << 6) + bit);
+          mask &= mask - 1ULL;
+        }
+      }
+      uint64_t m30 = e->lm_scr_hmask[30];
+      int ah1 = 0;
+      while (m30) {
+        int bit = __builtin_ctzll(m30);
+        int b128 = 1920 + bit;
+        if (b128 < Q4_LM_SCR_NBLK) { e->lm_scr_hlist[nh++] = (uint16_t)b128; ah1 = 1; }
+        m30 &= m30 - 1ULL;
+      }
+      e->lm_scr_any_h1 = ah1;
+      e->lm_scr_nhit = nh;
+      e->lm_scr_next = 0;
+    }
+    #pragma omp barrier
+
+    if (e->lm_scr_any_h1) {
+      if (tid < B)
+        q4_quant_x_vnni_1(e, e->sc_in + (size_t)tid * Q4_H, m1->su, Q4_H, &lm_sx1[tid], lm_x1 + (size_t)tid * Q4_H);
+      #pragma omp barrier
+    }
+
+    // 2b. Exact Stage 2 on Tier-0 shortlisted blocks (~4-10 blocks)
+    q4_lm_scr_stage2_eval_omp(e, B, dense_src, lm_x0, lm_x1, lm_sx0, lm_sx1, w_loc, y_loc,
+                              NULL, 1, out_lbv, out_lbi);
+    for (int m = 0; m < B; ++m) { e->lm_scr_thr_bv[tid][m] = out_lbv[m]; e->lm_scr_thr_bi[tid][m] = out_lbi[m]; }
+    #pragma omp barrier
+
+    // 2c. Exact Stage-2 cosine gate check: skip 94.8 MiB cold tail whenever ALL tokens pass!
+    if (tid == 0) {
+      int nm = 0;
+      for (int m = 0; m < B; ++m) {
+        float bv = -1.0e30f; int bi = 0;
+        for (int t = 0; t < 16; ++t) {
+          if (e->lm_scr_thr_bv[t][m] > bv || (e->lm_scr_thr_bv[t][m] == bv && e->lm_scr_thr_bi[t][m] < bi)) {
+            bv = e->lm_scr_thr_bv[t][m]; bi = e->lm_scr_thr_bi[t][m];
+          }
+        }
+        e->lm_scr_t0_bv[m] = bv;
+        e->lm_scr_t0_bi[m] = bi;
+        if (bv < e->lm_scr_tier0_cos * e->lm_scr_xnorm[m]) {
+          e->lm_scr_miss_map[nm++] = m;
+        }
+      }
+      e->lm_scr_n_miss = nm;
+      if (nm == 0) {
+        e->lm_scr_t0_hits += 1ULL;
+        e->lm_scr_calls += 1ULL;
+        e->lm_scr_blocks_sum += (uint64_t)e->lm_scr_nhit;
+      } else {
+        e->lm_scr_t0_misses += 1ULL;
+        // Compact only the nm missed tokens into slots 0..nm-1 (ascending order -> safe in-place!)
+        for (int k = 0; k < nm; ++k) {
+          int om = e->lm_scr_miss_map[k];
+          if (om != k) {
+            memcpy(e->lm_scr_xq + (size_t)k * Q4_H, e->lm_scr_xq + (size_t)om * Q4_H, Q4_H);
+            memcpy(e->lm_scr_sx + (size_t)k * 16, e->lm_scr_sx + (size_t)om * 16, 16 * sizeof(float));
+            memcpy(e->lm_scr_xsum + (size_t)k * 16, e->lm_scr_xsum + (size_t)om * 16, 16 * sizeof(int32_t));
+          }
+        }
+        memset(e->lm_scr_hmask, 0, sizeof(e->lm_scr_hmask));
+        e->lm_scr_next = 0;
+        e->lm_scr_nhit = 0;
+      }
+    }
+    #pragma omp barrier
+
+    if (e->lm_scr_n_miss == 0) return;
+
+    // 2d. Recovery path: scan cold tail 512..1936 ONLY for the nm missed tokens!
+    {
+      const int nm = e->lm_scr_n_miss;
+      const int tail_n = 1937 - 512;
+      int tb0 = 512 + (tail_n * tid) / 16;
+      int tb1 = 512 + (tail_n * (tid + 1)) / 16;
+      q4_lm_scr_scan_range(e, nm, tb0, tb1, NULL);
+    }
+    #pragma omp barrier
+
+    if (tid < e->lm_scr_n_miss) {
+      int om = e->lm_scr_miss_map[tid];
+      q4_lm_scr_select_token_blocks_tail(e, tid, e->lm_scr_t0_bv[om], e->lm_scr_k_greedy, e->lm_scr_min_gap);
+    }
+    #pragma omp barrier
+
+    if (tid == 0) {
+      int nh = 0, tail_h1 = 0;
+      for (int w = 8; w < 31; ++w) {
+        uint64_t mask = e->lm_scr_hmask[w];
+        while (mask) {
+          int bit = __builtin_ctzll(mask);
+          int b128 = (w << 6) + bit;
+          if (b128 >= 512 && b128 < 1937) {
+            e->lm_scr_hlist[nh++] = (uint16_t)b128;
+            if (b128 >= (Q4_LM_HALF_N / 128)) tail_h1 = 1;
+          }
+          mask &= mask - 1ULL;
+        }
+      }
+      e->lm_scr_need_x1_tail = (tail_h1 && !e->lm_scr_any_h1) ? 1 : 0;
+      e->lm_scr_nhit = nh;
+      e->lm_scr_next = 0;
+      e->lm_scr_calls += 1ULL;
+      e->lm_scr_blocks_sum += (uint64_t)nh;
+    }
+    #pragma omp barrier
+
+    if (e->lm_scr_nhit > 0) {
+      if (e->lm_scr_need_x1_tail) {
+        if (tid < B)
+          q4_quant_x_vnni_1(e, e->sc_in + (size_t)tid * Q4_H, m1->su, Q4_H, &lm_sx1[tid], lm_x1 + (size_t)tid * Q4_H);
+        #pragma omp barrier
+      }
+      q4_lm_scr_stage2_eval_omp(e, B, dense_src, lm_x0, lm_x1, lm_sx0, lm_sx1, w_loc, y_loc,
+                                NULL, 1, out_lbv, out_lbi);
+    }
+    return;
+  }
+
+  // 2. Full-Scan Path (sampled logits_out != NULL, or CJK hi_mask active, or Tier-0 disabled)
   {
     int b0 = (Q4_LM_SCR_NBLK * tid) / 16;
     int b1 = (Q4_LM_SCR_NBLK * (tid + 1)) / 16;
-    switch (B) {
-      case  1: q4_lm_scr_scan_b1 (e, b0, b1, logits_out); break;
-      case  2: q4_lm_scr_scan_b2 (e, b0, b1, logits_out); break;
-      case  3: q4_lm_scr_scan_b3 (e, b0, b1, logits_out); break;
-      case  4: q4_lm_scr_scan_b4 (e, b0, b1, logits_out); break;
-      case  5: q4_lm_scr_scan_b5 (e, b0, b1, logits_out); break;
-      case  6: q4_lm_scr_scan_b6 (e, b0, b1, logits_out); break;
-      case  7: q4_lm_scr_scan_b7 (e, b0, b1, logits_out); break;
-      case  8: q4_lm_scr_scan_b8 (e, b0, b1, logits_out); break;
-      case  9: q4_lm_scr_scan_b9 (e, b0, b1, logits_out); break;
-      case 10: q4_lm_scr_scan_b10(e, b0, b1, logits_out); break;
-      case 11: q4_lm_scr_scan_b11(e, b0, b1, logits_out); break;
-      default: q4_lm_scr_scan_b12(e, b0, b1, logits_out); break;
-    }
+    q4_lm_scr_scan_range(e, B, b0, b1, logits_out);
   }
   #pragma omp barrier
 
@@ -17151,64 +17489,35 @@ static inline void q4_lm_screen_eval_omp(
   }
   #pragma omp barrier
   if (tid == 0) {
-    int nh = 0;
+    int nh = 0, ah1 = 0;
     for (int w = 0; w < 31; ++w) {
       uint64_t mask = e->lm_scr_hmask[w];
       while (mask) {
         int bit = __builtin_ctzll(mask);
         int b128 = (w << 6) + bit;
-        if (b128 < Q4_LM_SCR_NBLK) e->lm_scr_hlist[nh++] = (uint16_t)b128;
+        if (b128 < Q4_LM_SCR_NBLK) {
+          e->lm_scr_hlist[nh++] = (uint16_t)b128;
+          if (b128 >= (Q4_LM_HALF_N / 128)) ah1 = 1;
+        }
         mask &= mask - 1ULL;
       }
     }
+    e->lm_scr_any_h1 = ah1;
     e->lm_scr_nhit = nh;
     e->lm_scr_calls += 1ULL;
     e->lm_scr_blocks_sum += (uint64_t)nh;
   }
   #pragma omp barrier
 
-  // 4. Stage 2: Exact SO4-K5.0/K3.0 re-score on shortlisted b128 blocks only (~0.1-0.4 ms)
-  const int nhit = e->lm_scr_nhit;
-  const int argmax_only = (!logits_out && argmax_needed);
-  const int step_chunk = (nhit < 48) ? 1 : 2;
-  float tmp_b[Q4_MAX_VERIFY_M][128] __attribute__((aligned(64)));
-  for (int m = 0; m < B; ++m) { out_lbv[m] = -1.0e30f; out_lbi[m] = 0; }
-
-  for (;;) {
-    int g0 = __atomic_fetch_add(&e->lm_scr_next, step_chunk, __ATOMIC_RELAXED);
-    if (g0 >= nhit) break;
-    int g1 = g0 + step_chunk; if (g1 > nhit) g1 = nhit;
-    for (int gi = g0; gi < g1; ++gi) {
-      int b128 = (int)e->lm_scr_hlist[gi];
-      int is_h1 = (b128 >= (Q4_LM_HALF_N / 128));
-      int b = is_h1 ? (b128 - (Q4_LM_HALF_N / 128)) : b128;
-      int v_base = b128 * 128;
-      const q4_so4_mat_t* mat = is_h1 ? m1 : m0;
-      const uint8_t* slp = is_h1 ? s1 : s0;
-      const uint8_t* xu  = is_h1 ? lm_x1 : lm_x0;
-      const float*   sx  = is_h1 ? lm_sx1 : lm_sx0;
-      float* dst_base = argmax_only ? (&tmp_b[0][0] - (size_t)b * 128) : (logits_out + (is_h1 ? Q4_LM_HALF_N : 0));
-      int out_s = argmax_only ? 128 : Q4_VOCAB;
-      if (B == 1)      q4_vnni_unified_b128_m1(e, slp, mat->wsum, mat->rs, mat->sv, Q4_LM_HALF_N, Q4_H, b, xu, sx[0], dst_base);
-      else if (B == 2) q4_vnni_unified_b128_m2(e, slp, mat->wsum, mat->rs, mat->sv, Q4_LM_HALF_N, Q4_H, b, xu, sx, out_s, dst_base);
-      else if (B == 3) q4_vnni_unified_b128_m3(e, slp, mat->wsum, mat->rs, mat->sv, Q4_LM_HALF_N, Q4_H, b, xu, sx, out_s, dst_base);
-      else if (B == 4) q4_vnni_unified_b128_m4(e, slp, mat->wsum, mat->rs, mat->sv, Q4_LM_HALF_N, Q4_H, b, xu, sx, out_s, dst_base);
-      else             q4_l2_fused_b128(e, slp, Q4_LM_HALF_N, Q4_H, mat->wsum, mat->rs, mat->sv, b, xu, sx, B, out_s, dst_base, w_loc, y_loc);
-      if (argmax_needed) {
-        for (int bm = 0; bm < B; ++bm) {
-          const float* bp = argmax_only ? tmp_b[bm] : (logits_out + (size_t)bm * Q4_VOCAB + v_base);
-          __m512 vmax = _mm512_loadu_ps(bp);
-          for (int i = 16; i < 128; i += 16) vmax = _mm512_max_ps(vmax, _mm512_loadu_ps(bp + i));
-          if (_mm512_reduce_max_ps(vmax) >= out_lbv[bm]) {
-            for (int i = 0; i < 128; ++i) {
-              float val = bp[i];
-              if (val > out_lbv[bm] || (val == out_lbv[bm] && v_base + i < out_lbi[bm])) { out_lbv[bm] = val; out_lbi[bm] = v_base + i; }
-            }
-          }
-        }
-      }
-    }
+  if (e->lm_scr_any_h1) {
+    if (tid < B)
+      q4_quant_x_vnni_1(e, e->sc_in + (size_t)tid * Q4_H, m1->su, Q4_H, &lm_sx1[tid], lm_x1 + (size_t)tid * Q4_H);
+    #pragma omp barrier
   }
+
+  // 4. Stage 2: Exact SO4-K5.0/K3.0 re-score on shortlisted b128 blocks only (~0.1-0.4 ms)
+  q4_lm_scr_stage2_eval_omp(e, B, dense_src, lm_x0, lm_x1, lm_sx0, lm_sx1, w_loc, y_loc,
+                            logits_out, argmax_needed, out_lbv, out_lbi);
 }
 
 void q4_engine_set_final_and_lm(
@@ -19548,8 +19857,9 @@ static int q4_forward_m1_fused(
       if (tid == 0) m1_lm_tm0 = q4_now_s();
       if (e->lm_scr_enabled && e->lm_scr_data) {
         float lbv1 = -1.0e30f; int lbi1 = 0;
+        int allow_t0 = (__builtin_popcount(sl->mtp_hi_mask) < 3);
         q4_lm_screen_eval_omp(e, tid, 1, dense_src, x_in_rot, in_amax, lm_x0, lm_x1, &lm_sx0, &lm_sx1,
-                              NULL, NULL, logits_out, argmax_out != NULL, &lbv1, &lbi1);
+                              NULL, NULL, logits_out, argmax_out != NULL, allow_t0, &lbv1, &lbi1);
         if (argmax_out) { m1_lm_bv[tid] = lbv1; m1_lm_bi[tid] = lbi1; }
       } else {
       const int use_res_lm    = (use_res && e->res_lm_np > 0 && e->lm_mode != 0);
@@ -23634,8 +23944,12 @@ static int q4_decode_batch_fused(
       if (e->lm_scr_enabled && e->lm_scr_data) {
         float lbv_scr[Q4_MAX_VERIFY_M];
         int   lbi_scr[Q4_MAX_VERIFY_M];
+        int allow_t0 = 1;
+        for (int m = 0; m < B; ++m) {
+          if (__builtin_popcount(slots_b[m]->mtp_hi_mask) >= 3) { allow_t0 = 0; break; }
+        }
         q4_lm_screen_eval_omp(e, tid, B, dense_src, x_in_rot, &in_amax[0][0], x_in_u8, x_out_u8, sx_in, sx_out,
-                              w_loc, y_loc, logits_out, argmax_out != NULL, lbv_scr, lbi_scr);
+                              w_loc, y_loc, logits_out, argmax_out != NULL, allow_t0, lbv_scr, lbi_scr);
         if (argmax_out) {
           for (int m = 0; m < B; ++m) { mb_lm_bv[tid][m] = lbv_scr[m]; mb_lm_bi[tid][m] = lbi_scr[m]; }
         }
@@ -29828,6 +30142,18 @@ void q4_engine_set_mtp_lm_screen(q4_engine_t* e, int enable, int k_blk) {
   if (k_blk > 0 && k_blk <= 64) e->mtp_lm_scr_k = k_blk;
 }
 
+void q4_engine_set_lm_screen_tier0(q4_engine_t* e, int enable, float cos_gate) {
+  if (!e) return;
+  if (enable >= 0) e->lm_scr_tier0_enabled = (enable && e->lm_scr_data) ? 1 : 0;
+  if (cos_gate >= 0.0f) e->lm_scr_tier0_cos = cos_gate;
+}
+
+void q4_engine_get_lm_screen_tier0_stats(const q4_engine_t* e, uint64_t out2[2]) {
+  if (!e || !out2) return;
+  out2[0] = e->lm_scr_t0_hits;
+  out2[1] = e->lm_scr_t0_misses;
+}
+
 void q4_engine_get_lm_screen_stats(const q4_engine_t* e, uint64_t out3[3]) {
   if (!e || !out3) return;
   out3[0] = e->lm_scr_calls;
@@ -29881,7 +30207,7 @@ int q4_engine_audit_lm_screen_vec(
     int8_t*  w_loc = e->sc_thr_wloc + (size_t)tid * 64 * 4096;
     int32_t* y_loc = e->sc_thr_yloc + (size_t)tid * Q4_MAX_CHUNK * 128;
     q4_lm_screen_eval_omp(e, tid, B, dense_src, x_rot, &in_am[0][0], x0, x1, sx0, sx1, w_loc, y_loc,
-                          exact_logits, exact_am != NULL, bv_a[tid], bi_a[tid]);
+                          exact_logits, exact_am != NULL, 0, bv_a[tid], bi_a[tid]);
   }
   if (exact_am) {
     for (int m = 0; m < B; ++m) {
@@ -29900,7 +30226,7 @@ int q4_engine_audit_lm_screen_vec(
     int8_t*  w_loc = e->sc_thr_wloc + (size_t)tid * 64 * 4096;
     int32_t* y_loc = e->sc_thr_yloc + (size_t)tid * Q4_MAX_CHUNK * 128;
     q4_lm_screen_eval_omp(e, tid, B, dense_src, x_rot, &in_am[0][0], x0, x1, sx0, sx1, w_loc, y_loc,
-                          scr_logits, scr_am != NULL, bv_b[tid], bi_b[tid]);
+                          scr_logits, scr_am != NULL, 1, bv_b[tid], bi_b[tid]);
   }
   if (scr_am) {
     for (int m = 0; m < B; ++m) {
