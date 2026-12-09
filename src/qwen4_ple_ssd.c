@@ -13,6 +13,7 @@
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <math.h>
 #ifndef MADV_HUGEPAGE
 #define MADV_HUGEPAGE 0
 #endif
@@ -37,6 +38,7 @@
 #include <sys/types.h>
 #include <sys/uio.h>
 #include <unistd.h>
+#include <math.h>
 #endif
 
 #ifndef RWF_NOWAIT
@@ -259,6 +261,7 @@ typedef struct {
   const int64_t *sc_uidx;
   const char *sc_ubuf;
   int64_t sc_rb;
+  const uint16_t *sc_fp8g_lut;
 } job_t;
 
 typedef struct {
@@ -371,6 +374,24 @@ static long fwake(_Atomic uint32_t *addr, int n) {
 #endif
 
 
+
+static inline void ple_dequant_fp8g_row_bf16(char *dst_bf16, const char *src_u8, const uint16_t lut[256]) {
+  uint16_t *d = (uint16_t *)dst_bf16;
+  const uint8_t *s = (const uint8_t *)src_u8;
+  for (int j = 0; j < 128; ++j) {
+    d[j] = lut[s[j]];
+  }
+}
+
+static uint16_t ple_f32_to_bf16_rne(float f) {
+  uint32_t u;
+  memcpy(&u, &f, 4);
+  if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t)((u >> 16) | 0x0040u);
+  uint32_t lsb = (u >> 16) & 1u;
+  u += 0x7FFFu + lsb;
+  return (uint16_t)(u >> 16);
+}
+
 static void run_part(int part) {
   const int64_t b = g_job.n * part / g_nparts;
   const int64_t e = g_job.n * (part + 1) / g_nparts;
@@ -400,9 +421,17 @@ static void run_part(int part) {
     }
   } else {
     const int64_t rb = g_job.sc_rb;
-    for (int64_t i = b; i < e; i++) {
-      int64_t ui = g_job.sc_uidx[i];
-      if (ui >= 0) memcpy(g_job.out + g_job.sc_ip[i].pos * rb, g_job.sc_ubuf + ui * rb, (size_t)rb);
+    const uint16_t *lut = g_job.sc_fp8g_lut;
+    if (lut) {
+      for (int64_t i = b; i < e; i++) {
+        int64_t ui = g_job.sc_uidx[i];
+        if (ui >= 0) ple_dequant_fp8g_row_bf16(g_job.out + g_job.sc_ip[i].pos * 256, g_job.sc_ubuf + ui * 128, lut);
+      }
+    } else {
+      for (int64_t i = b; i < e; i++) {
+        int64_t ui = g_job.sc_uidx[i];
+        if (ui >= 0) memcpy(g_job.out + g_job.sc_ip[i].pos * rb, g_job.sc_ubuf + ui * rb, (size_t)rb);
+      }
     }
   }
 }
@@ -696,6 +725,11 @@ typedef struct qwen4_ple_ssd {
   uint32_t tail;
   int use_rc;
 
+  // Global-scaled FP8G E4M3FN decode LUT (row_bytes == 128 -> 256 B BF16 out)
+  int is_fp8g;
+  float fp8g_scale;
+  uint16_t fp8g_bf16_lut[256];
+
   // Reusable ngram id scratch buffer
   int64_t *id_scratch;
   size_t id_scratch_cap;
@@ -906,6 +940,29 @@ void qwen4_ple_close(qwen4_ple_ssd_t *c) {
   free(c);
 }
 
+
+void qwen4_ple_set_fp8g(qwen4_ple_ssd_t *c, float global_scale) {
+  if (!c) return;
+  c->is_fp8g = (global_scale > 0.0f && c->row_bytes == 128) ? 1 : 0;
+  c->fp8g_scale = global_scale;
+  if (!c->is_fp8g) return;
+  for (int b = 0; b < 256; ++b) {
+    float sign = (b & 0x80) ? -1.0f : 1.0f;
+    int exp = (b >> 3) & 0x0F;
+    int mant = b & 0x07;
+    float v = 0.0f;
+    if (exp == 15 && mant == 7) {
+      v = 0.0f;
+    } else if (exp == 0) {
+      v = sign * ((float)mant / 8.0f) * (1.0f / 64.0f);
+    } else {
+      float p = ldexpf(1.0f + (float)mant / 8.0f, exp - 7);
+      v = sign * p;
+    }
+    c->fp8g_bf16_lut[b] = ple_f32_to_bf16_rne(v * global_scale);
+  }
+}
+
 int qwen4_ple_gather_ids(
     qwen4_ple_ssd_t *c,
     const int64_t *ids,
@@ -1011,7 +1068,11 @@ int qwen4_ple_gather_ids(
       }
     }
     if (cur_rc_slot != PLE_RC_NIL) {
-      memcpy(out + ip[i].pos * rb, c->data + (size_t)cur_rc_slot * (size_t)rb, (size_t)rb);
+      if (c->is_fp8g) {
+        ple_dequant_fp8g_row_bf16(out + ip[i].pos * 256, c->data + (size_t)cur_rc_slot * 128, c->fp8g_bf16_lut);
+      } else {
+        memcpy(out + ip[i].pos * rb, c->data + (size_t)cur_rc_slot * (size_t)rb, (size_t)rb);
+      }
       uidx[i] = -1;
     } else {
       uidx[i] = cur_slot;
@@ -1051,10 +1112,18 @@ int qwen4_ple_gather_ids(
         g_job.sc_uidx = uidx;
         g_job.sc_ubuf = ubuf;
         g_job.sc_rb = rb;
+        g_job.sc_fp8g_lut = c->is_fp8g ? c->fp8g_bf16_lut : NULL;
         dispatch_pool(k_sc);
+      } else if (c->is_fp8g) {
+        for (int64_t i = 0; i < n; i++)
+          if (uidx[i] >= 0) ple_dequant_fp8g_row_bf16(out + ip[i].pos * 256, ubuf + uidx[i] * 128, c->fp8g_bf16_lut);
       } else {
         for (int64_t i = 0; i < n; i++)
           if (uidx[i] >= 0) memcpy(out + ip[i].pos * rb, ubuf + uidx[i] * rb, (size_t)rb);
+      }
+    } else if (c->is_fp8g) {
+      for (int64_t i = 0; i < n; i++) {
+        if (uidx[i] >= 0) ple_dequant_fp8g_row_bf16(out + ip[i].pos * 256, ubuf + uidx[i] * 128, c->fp8g_bf16_lut);
       }
     } else {
       for (int64_t i = 0; i < n; i++) {

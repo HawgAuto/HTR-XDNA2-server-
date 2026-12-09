@@ -33,6 +33,7 @@
 #include <unistd.h>
 #define q4_fseeko(f, off, wh) fseeko((f), (off_t)(off), (wh))
 #endif
+#include "q4_radix_select.h"
 
 // External XDNA HAL (libxdna_hal.so)
 extern void*    xdna_open(const char* uri);
@@ -57,6 +58,7 @@ extern qwen4_ple_ssd_t* qwen4_ple_open(
     int nparts, int64_t shard_stride, int64_t row_bytes, int64_t total_rows,
     uint64_t cache_bytes_override);
 extern void qwen4_ple_close(qwen4_ple_ssd_t* c);
+extern void qwen4_ple_set_fp8g(qwen4_ple_ssd_t* c, float global_scale);
 extern int  qwen4_ple_lookup_tokens_bf16(
     qwen4_ple_ssd_t* c, const int64_t* tokens, int num_tokens, const int64_t prev2[2],
     int64_t eos_token_id, const int64_t multipliers[3], const int64_t vocab_sizes[16],
@@ -3068,6 +3070,24 @@ typedef struct q4_engine {
   int          mtp_enabled;
   int          mtp_vocab_cap; // Wave 36B: 0-RAM adaptive vocab shortlist cap (multiple of 512 <= 124928; 0=full 248320, default 98304)
   int          mtp_lm_np;     // Wave 36B: override NPU LM passes for MTP shortlist (0=auto-scaled)
+  int          mtp_conf_mode;         // MTP confidence mode: 0=raw margin, 1=p1/cum_p, 2=isotonic spec_cost dynamic depth
+  int          mtp_dense_only;        // Optional ablation flag: 1=skip routed 256 experts in MTP draft (shared+dense only)
+  int          spec_cost_loaded;      // 1 if 50-bin PAV isotonic spec_cost curves are loaded
+  float        sc_cal_g[50];
+  float        sc_abar_g[8];
+  float        sc_cal_s[50];
+  float        sc_abar_s[8];
+  float        sc_t_g;
+  float        sc_t_s;
+  float        mtp_last_p1[8];        // last draft burst per-step p1 (for online calibration trace!)
+  int          mtp_last_n;
+  int          mtp_lm_k3_loaded;      // Opt-in draft-only SO4-K3.0 shortlist LM head (~49 MiB, auto K3 VNNI on K5 target)
+  int          mtp_lm_k3_vocab_cap;   // e.g. 65536 (multiple of 512 <= Q4_LM_HALF_N)
+  int          mtp_lm_k3_tail_vbase;  // e.g. 247936 (special tokens [247936..248191])
+  int          mtp_lm_k3_tail_nblks;  // 1..4 blocks of 128 rows inside the 512-row tail pass (default 2)
+  uint8_t*     mtp_lm_k3_slab;        // allocated OUTSIDE dense_cpu/bo_dense so q4_is_k5_slab() == 0 automatically!
+  q4_so4_mat_t mtp_lm_k3_0;
+  q4_so4_mat_t mtp_lm_k3_tail;
   uint8_t*     mtp_dense_cpu;
   size_t       mtp_dense_bytes;
   int32_t*     mtp_wsum_dense;
@@ -10370,80 +10390,9 @@ static inline void q4_apply_neox_rope(float* x, const float* cos_p, const float*
   }
 }
 
-typedef struct { float score; int blk; } q4_blk_sc_t;
-static int q4_cmp_blk_desc(const void* a, const void* b) {
-  float sa = ((const q4_blk_sc_t*)a)->score, sb = ((const q4_blk_sc_t*)b)->score;
-  return (sa < sb) ? 1 : ((sa > sb) ? -1 : 0);
-}
-
-// Wave 27A + 41B-2: AVX-512 branchless vpcompressps quickselect (descending) with median-of-3 pivot for sparse Indexer top-k!
-static inline float q4_quickselect_desc_scalar(float* a, int n, int k) {
-  int lo = 0, hi = n - 1;
-  while (lo < hi) {
-    int mid = lo + ((hi - lo) >> 1);
-    if (a[lo] < a[mid]) { float t = a[lo]; a[lo] = a[mid]; a[mid] = t; }
-    if (a[lo] < a[hi])  { float t = a[lo]; a[lo] = a[hi];  a[hi]  = t; }
-    if (a[mid] < a[hi]) { float t = a[mid]; a[mid] = a[hi]; a[hi] = t; }
-    float piv = a[mid];
-    int i = lo, j = hi;
-    while (i <= j) {
-      while (a[i] > piv) ++i;
-      while (a[j] < piv) --j;
-      if (i <= j) {
-        float t = a[i]; a[i] = a[j]; a[j] = t;
-        ++i; --j;
-      }
-    }
-    if (k <= j) hi = j;
-    else if (k >= i) lo = i;
-    else break;
-  }
-  return a[k];
-}
-
-static inline float q4_quickselect_desc(float* a, int n, int k) {
-  if (n > 4096 || n <= 32) return q4_quickselect_desc_scalar(a, n, k);
-  float buf[4096] __attribute__((aligned(64)));
-  float* cur = a;
-  float* alt = buf;
-  int cn = n;
-  while (cn > 32) {
-    float p0 = cur[0], p1 = cur[cn >> 1], p2 = cur[cn - 1];
-    float piv = (p0 < p1) ? ((p1 < p2) ? p1 : ((p0 < p2) ? p2 : p0))
-                          : ((p0 < p2) ? p0 : ((p1 < p2) ? p2 : p1));
-    __m512 vpiv = _mm512_set1_ps(piv);
-    int n_gt = 0, n_lt = 0;
-    int i = 0;
-    for (; i + 16 <= cn; i += 16) {
-      __m512 v = _mm512_loadu_ps(cur + i);
-      __mmask16 m_gt = _mm512_cmp_ps_mask(v, vpiv, _CMP_GT_OQ);
-      __mmask16 m_lt = _mm512_cmp_ps_mask(v, vpiv, _CMP_LT_OQ);
-      _mm512_mask_compressstoreu_ps(alt + n_gt, m_gt, v);
-      _mm512_mask_compressstoreu_ps(cur + n_lt, m_lt, v);
-      n_gt += __builtin_popcount((unsigned)m_gt);
-      n_lt += __builtin_popcount((unsigned)m_lt);
-    }
-    if (i < cn) {
-      __mmask16 m_tail = (__mmask16)((1u << (cn - i)) - 1u);
-      __m512 v = _mm512_maskz_loadu_ps(m_tail, cur + i);
-      __mmask16 m_gt = _mm512_cmp_ps_mask(v, vpiv, _CMP_GT_OQ) & m_tail;
-      __mmask16 m_lt = _mm512_cmp_ps_mask(v, vpiv, _CMP_LT_OQ) & m_tail;
-      _mm512_mask_compressstoreu_ps(alt + n_gt, m_gt, v);
-      _mm512_mask_compressstoreu_ps(cur + n_lt, m_lt, v);
-      n_gt += __builtin_popcount((unsigned)m_gt);
-      n_lt += __builtin_popcount((unsigned)m_lt);
-    }
-    if (k < n_gt) {
-      float* t = cur; cur = alt; alt = t;
-      cn = n_gt;
-    } else if (k < cn - n_lt) {
-      return piv;
-    } else {
-      k -= (cn - n_lt);
-      cn = n_lt;
-    }
-  }
-  return q4_quickselect_desc_scalar(cur, cn, k);
+// HTR-Opt: O(N) Max-Anchored 10-bit nobin0 Radix Top-K (replaces n > 4096 scalar quickselect cliff & qsort sites!)
+static inline float q4_quickselect_desc(const float* a, int n, int k) {
+  return q4_kth_desc_radix(a, n, k);
 }
 
 // Wave 15A: In-register AVX-512 16x16 FP32 matrix transpose (16 rows -> 16 cols)
@@ -12503,6 +12452,33 @@ static void q4_run_qsa(q4_engine_t* e, const q4_layer_t* L, q4_slot_t* sl, const
     }
     free(sel_blks_all);
   } else {
+  // HTR-Opt: Hoist sparse block scoring + O(N) nobin0 radix select out of the 16-head loop (eliminates 16x redundant scoring + malloc/qsort!)
+  int32_t sel_blks_fb[4][Q4_IDX_BUDGET / Q4_IDX_COMP];
+  int k_sel_fb[4] = {0, 0, 0, 0};
+  if (start_pos + M > Q4_IDX_BUDGET) {
+    const int top_blks = Q4_IDX_BUDGET / Q4_IDX_COMP;
+    int max_blks = (start_pos + M + Q4_IDX_COMP - 1) / Q4_IDX_COMP;
+    float sc_stk[4096] __attribute__((aligned(64)));
+    float* sc_buf = (max_blks <= 4096) ? sc_stk : (float*)malloc((size_t)max_blks * sizeof(float));
+    for (int m = 0; m < M; ++m) {
+      int kv_len = start_pos + m + 1;
+      if (kv_len <= Q4_IDX_BUDGET) continue;
+      int n_blks = (kv_len + Q4_IDX_COMP - 1) / Q4_IDX_COMP;
+      const float* iq_m = idx_q_all + (size_t)m * Q4_IDX_NQ * Q4_IDX_D;
+      #pragma omp parallel for schedule(static) if(n_blks >= 512)
+      for (int b = 0; b < n_blks; ++b) {
+        const uint16_t* ck = comp_k_cache + (size_t)b * Q4_IDX_D;
+        float sc = 0.0f;
+        for (int ih = 0; ih < Q4_IDX_NQ; ++ih) {
+          float dot = vec_dot_f32_fp16(iq_m + ih * Q4_IDX_D, ck, Q4_IDX_D);
+          if (dot > 0.0f) sc += dot;
+        }
+        sc_buf[b] = sc;
+      }
+      k_sel_fb[m] = q4_select_top_blks_radix(sc_buf, n_blks, top_blks, sel_blks_fb[m]);
+    }
+    if (sc_buf != sc_stk) free(sc_buf);
+  }
   #pragma omp parallel for schedule(dynamic, 1)
   for (int mt = 0; mt < M * Q4_QSA_NQ; ++mt) {
     int m = mt / Q4_QSA_NQ;
@@ -12582,26 +12558,12 @@ static void q4_run_qsa(q4_engine_t* e, const q4_layer_t* L, q4_slot_t* sl, const
         _mm512_storeu_ps(dst + i * 16, _mm512_mul_ps(_mm512_mul_ps(out_r[i], vinv_l), vg));
       }
     } else {
-      int n_blks = (kv_len + Q4_IDX_COMP - 1) / Q4_IDX_COMP;
-      int top_blks = Q4_IDX_BUDGET / Q4_IDX_COMP;
-      q4_blk_sc_t* bsc = (q4_blk_sc_t*)malloc((size_t)n_blks * sizeof(q4_blk_sc_t));
-      const float* iq_m = idx_q_all + (size_t)m * Q4_IDX_NQ * Q4_IDX_D;
-      for (int b = 0; b < n_blks; ++b) {
-        const uint16_t* ck = comp_k_cache + (size_t)b * Q4_IDX_D;
-        float sc = 0.0f;
-        for (int ih = 0; ih < Q4_IDX_NQ; ++ih) {
-          float dot = vec_dot_f32_fp16(iq_m + ih * Q4_IDX_D, ck, Q4_IDX_D);
-          if (dot > 0.0f) sc += dot;
-        }
-        bsc[b].score = sc;
-        bsc[b].blk = b;
-      }
-      qsort(bsc, (size_t)n_blks, sizeof(q4_blk_sc_t), q4_cmp_blk_desc);
-      int k_sel = (n_blks < top_blks) ? n_blks : top_blks;
+      const int k_sel = k_sel_fb[m];
+      const int32_t* sel_b = sel_blks_fb[m];
       float m_max = -1e30f;
       float l_sum = 0.0f;
       for (int bi = 0; bi < k_sel; ++bi) {
-        int t0 = bsc[bi].blk * Q4_IDX_COMP;
+        int t0 = sel_b[bi] * Q4_IDX_COMP;
         int t1 = t0 + Q4_IDX_COMP;
         if (t1 > kv_len) t1 = kv_len;
         for (int t = t0; t < t1; ++t) {
@@ -12628,7 +12590,6 @@ static void q4_run_qsa(q4_engine_t* e, const q4_layer_t* L, q4_slot_t* sl, const
           }
         }
       }
-      free(bsc);
       __m512 vinv_l = _mm512_set1_ps(1.0f / (l_sum + 1e-12f));
       float* dst = e->sc_attn_o + (size_t)m * (Q4_QSA_NQ * Q4_QSA_D) + (size_t)h * Q4_QSA_D;
       for (int i = 0; i < 16; ++i) {
@@ -16444,7 +16405,6 @@ static inline int q4_qsa_select_sparse_blks(
     return nb;
   }
   float scores[4096] __attribute__((aligned(64)));
-  float tmp[4096] __attribute__((aligned(64)));
   for (int bi = 0; bi < nb; ++bi) {
     const uint16_t* ck = comp_k_cache + (size_t)bi * Q4_IDX_D;
     float sc = 0.0f;
@@ -16453,9 +16413,8 @@ static inline int q4_qsa_select_sparse_blks(
       if (dot > 0.0f) sc += dot;
     }
     scores[bi] = sc;
-    tmp[bi] = sc;
   }
-  float thresh = q4_quickselect_desc(tmp, nb, k_sel - 1);
+  float thresh = q4_kth_desc_radix(scores, nb, k_sel - 1);
   int cnt = 0;
   for (int bi = 0; bi < nb; ++bi) {
     if (scores[bi] > thresh) sel_out[cnt++] = (uint16_t)bi;
@@ -17640,9 +17599,7 @@ static int q4_forward_m1_fused(
           #pragma omp barrier
           if (tid == 0) {
             int k_sel = (n_blks < top_blks) ? n_blks : top_blks;
-            float tmp_sc[4096] __attribute__((aligned(64)));
-            memcpy(tmp_sc, qsa_blk_sc, (size_t)n_blks * sizeof(float));
-            float thresh = q4_quickselect_desc(tmp_sc, n_blks, k_sel - 1);
+            float thresh = q4_kth_desc_radix(qsa_blk_sc, n_blks, k_sel - 1);
             int cnt = 0;
             for (int bi = 0; bi < n_blks; ++bi) {
               if (qsa_blk_sc[bi] > thresh) qsa_sel_blks[cnt++] = (uint16_t)bi;
@@ -19449,6 +19406,10 @@ static void q4_run_qsa_batch(q4_engine_t* e, const q4_layer_t* L, q4_slot_t** sl
   double t1 = q4_now_s();
   e->prof[4] += t1 - t0;
 
+  // HTR-Opt: Pre-selected sparse block indices per batch slot (hoisted out of 16-head loop!)
+  int32_t sel_blks_b[Q4_MAX_SLOTS][Q4_IDX_BUDGET / Q4_IDX_COMP];
+  int k_sel_b[Q4_MAX_SLOTS] = {0};
+
   #pragma omp parallel
   {
     #pragma omp for schedule(static)
@@ -19506,6 +19467,25 @@ static void q4_run_qsa_batch(q4_engine_t* e, const q4_layer_t* L, q4_slot_t** sl
       int first_pos = gblk * Q4_IDX_COMP;
       { const float *rc, *rs; q4_get_rope(e, sl, first_pos, &rc, &rs); q4_apply_neox_rope(pooled, rc, rs); }
       fp32_to_fp16_vec(pooled, comp_k_cache + (size_t)gblk * Q4_IDX_D, Q4_IDX_D);
+      if (pos + 1 > Q4_IDX_BUDGET) {
+        int kv_len_b = pos + 1;
+        int n_blks_b = (kv_len_b + Q4_IDX_COMP - 1) / Q4_IDX_COMP;
+        const int top_blks_b = Q4_IDX_BUDGET / Q4_IDX_COMP;
+        float sc_stk[4096] __attribute__((aligned(64)));
+        float* sc_buf = (n_blks_b <= 4096) ? sc_stk : (float*)malloc((size_t)n_blks_b * sizeof(float));
+        const float* iq_b = idx_q_all + (size_t)b * Q4_IDX_NQ * Q4_IDX_D;
+        for (int bi = 0; bi < n_blks_b; ++bi) {
+          const uint16_t* ck = comp_k_cache + (size_t)bi * Q4_IDX_D;
+          float sc = 0.0f;
+          for (int ih = 0; ih < Q4_IDX_NQ; ++ih) {
+            float dot = vec_dot_f32_fp16(iq_b + ih * Q4_IDX_D, ck, Q4_IDX_D);
+            if (dot > 0.0f) sc += dot;
+          }
+          sc_buf[bi] = sc;
+        }
+        k_sel_b[b] = q4_select_top_blks_radix(sc_buf, n_blks_b, top_blks_b, sel_blks_b[b]);
+        if (sc_buf != sc_stk) free(sc_buf);
+      }
     }
 
     const float scale = 1.0f / sqrtf((float)Q4_QSA_D);
@@ -19576,25 +19556,11 @@ static void q4_run_qsa_batch(q4_engine_t* e, const q4_layer_t* L, q4_slot_t** sl
         for (int i = 0; i < 16; ++i)
           _mm512_storeu_ps(dst + i * 16, _mm512_mul_ps(_mm512_mul_ps(out_r[i], vinv_l), q4_fast_sigmoid_avx512(_mm512_loadu_ps(gh + i * 16))));
       } else {
-        const uint16_t* comp_k_cache = sl->idx_comp_k + (size_t)qidx * comp_layer_stride;
-        int n_blks = (kv_len + Q4_IDX_COMP - 1) / Q4_IDX_COMP;
-        int top_blks = Q4_IDX_BUDGET / Q4_IDX_COMP;
-        q4_blk_sc_t* bsc = (q4_blk_sc_t*)malloc((size_t)n_blks * sizeof(q4_blk_sc_t));
-        const float* iq_b = idx_q_all + (size_t)b * Q4_IDX_NQ * Q4_IDX_D;
-        for (int bi = 0; bi < n_blks; ++bi) {
-          const uint16_t* ck = comp_k_cache + (size_t)bi * Q4_IDX_D;
-          float sc = 0.0f;
-          for (int ih = 0; ih < Q4_IDX_NQ; ++ih) {
-            float dot = vec_dot_f32_fp16(iq_b + ih * Q4_IDX_D, ck, Q4_IDX_D);
-            if (dot > 0.0f) sc += dot;
-          }
-          bsc[bi].score = sc; bsc[bi].blk = bi;
-        }
-        qsort(bsc, (size_t)n_blks, sizeof(q4_blk_sc_t), q4_cmp_blk_desc);
-        int k_sel = (n_blks < top_blks) ? n_blks : top_blks;
+        const int k_sel = k_sel_b[b];
+        const int32_t* sel_b = sel_blks_b[b];
         float m_max = -1e30f, l_sum = 0.0f;
         for (int bi = 0; bi < k_sel; ++bi) {
-          int t0 = bsc[bi].blk * Q4_IDX_COMP, t1 = t0 + Q4_IDX_COMP;
+          int t0 = sel_b[bi] * Q4_IDX_COMP, t1 = t0 + Q4_IDX_COMP;
           if (t1 > kv_len) t1 = kv_len;
           for (int t = t0; t < t1; ++t) {
             const int8_t* vt = kv.vq + (size_t)t * Q4_QSA_D;
@@ -19616,7 +19582,6 @@ static void q4_run_qsa_batch(q4_engine_t* e, const q4_layer_t* L, q4_slot_t** sl
             }
           }
         }
-        free(bsc);
         __m512 vinv_l = _mm512_set1_ps(1.0f / (l_sum + 1e-12f));
         float* dst = e->sc_attn_o + (size_t)b * (Q4_QSA_NQ * Q4_QSA_D) + (size_t)h * Q4_QSA_D;
         for (int i = 0; i < 16; ++i)
@@ -23039,6 +23004,43 @@ static void q4_run_qsa_prefill_batch(
   }
 
   if (any_rem) {
+    // HTR-Opt: Hoist sparse block scoring + O(N) nobin0 radix select out of the 2x KV-head loop (eliminates 2x redundant scoring + qsort!)
+    const int top_blks_rem = Q4_IDX_BUDGET / Q4_IDX_COMP;
+    int any_sparse_rem = 0;
+    for (int m = 0; m < total_M; ++m) {
+      if (!slot_done[tok_slot[m]] && tok_pos[m] + 1 > Q4_IDX_BUDGET) { any_sparse_rem = 1; break; }
+    }
+    int32_t* sel_blks_rem = NULL;
+    int* k_sel_rem = NULL;
+    if (any_sparse_rem) {
+      sel_blks_rem = (int32_t*)malloc((size_t)total_M * (size_t)top_blks_rem * sizeof(int32_t));
+      k_sel_rem    = (int*)calloc((size_t)total_M, sizeof(int));
+      #pragma omp parallel for schedule(dynamic, 1)
+      for (int m = 0; m < total_M; ++m) {
+        int b = tok_slot[m];
+        if (slot_done[b]) continue;
+        int kv_len = tok_pos[m] + 1;
+        if (kv_len <= Q4_IDX_BUDGET) continue;
+        q4_slot_t* sl = slots_b[b];
+        const uint16_t* comp_k_cache = sl->idx_comp_k + (size_t)qidx * comp_layer_stride;
+        int n_blks = (kv_len + Q4_IDX_COMP - 1) / Q4_IDX_COMP;
+        float sc_stk[4096] __attribute__((aligned(64)));
+        float* sc_buf = (n_blks <= 4096) ? sc_stk : (float*)malloc((size_t)n_blks * sizeof(float));
+        const float* iq_m = idx_q_all + (size_t)m * Q4_IDX_NQ * Q4_IDX_D;
+        for (int bi = 0; bi < n_blks; ++bi) {
+          const uint16_t* ck = comp_k_cache + (size_t)bi * Q4_IDX_D;
+          float sc = 0.0f;
+          for (int ih = 0; ih < Q4_IDX_NQ; ++ih) {
+            float dot = vec_dot_f32_fp16(iq_m + ih * Q4_IDX_D, ck, Q4_IDX_D);
+            if (dot > 0.0f) sc += dot;
+          }
+          sc_buf[bi] = sc;
+        }
+        k_sel_rem[m] = q4_select_top_blks_radix(sc_buf, n_blks, top_blks_rem,
+                                                sel_blks_rem + (size_t)m * top_blks_rem);
+        if (sc_buf != sc_stk) free(sc_buf);
+      }
+    }
     #pragma omp parallel for schedule(dynamic, 1)
     for (int mk = 0; mk < total_M * Q4_QSA_NKV; ++mk) {
       int m = mk >> 1, kvh = mk & 1, h0 = kvh * Q4_QSA_GQA;
@@ -23047,7 +23049,6 @@ static void q4_run_qsa_prefill_batch(
       int pos = tok_pos[m], kv_len = pos + 1;
       q4_slot_t* sl = slots_b[b];
       q4_kv_head_view_t kv = q4_slot_kv_view(sl, e->max_seq, qidx, kvh);
-      const uint16_t* comp_k_cache = sl->idx_comp_k + (size_t)qidx * comp_layer_stride;
       const float* g_ptrs[Q4_QSA_GQA];
       uint8_t q_u8[Q4_QSA_GQA][Q4_QSA_D] __attribute__((aligned(64)));
       float q_sc[Q4_QSA_GQA];
@@ -23128,26 +23129,13 @@ static void q4_run_qsa_prefill_batch(
           }
         }
       } else {
-        int n_blks = (kv_len + Q4_IDX_COMP - 1) / Q4_IDX_COMP;
-        int top_blks = Q4_IDX_BUDGET / Q4_IDX_COMP;
-        q4_blk_sc_t* bsc = (q4_blk_sc_t*)malloc((size_t)n_blks * sizeof(q4_blk_sc_t));
-        const float* iq_m = idx_q_all + (size_t)m * Q4_IDX_NQ * Q4_IDX_D;
-        for (int bi = 0; bi < n_blks; ++bi) {
-          const uint16_t* ck = comp_k_cache + (size_t)bi * Q4_IDX_D;
-          float sc = 0.0f;
-          for (int ih = 0; ih < Q4_IDX_NQ; ++ih) {
-            float dot = vec_dot_f32_fp16(iq_m + ih * Q4_IDX_D, ck, Q4_IDX_D);
-            if (dot > 0.0f) sc += dot;
-          }
-          bsc[bi].score = sc; bsc[bi].blk = bi;
-        }
-        qsort(bsc, (size_t)n_blks, sizeof(q4_blk_sc_t), q4_cmp_blk_desc);
-        int k_sel = (n_blks < top_blks) ? n_blks : top_blks;
+        const int k_sel = k_sel_rem[m];
+        const int32_t* sel_b = sel_blks_rem + (size_t)m * top_blks_rem;
         float v_tile[16][Q4_QSA_D] __attribute__((aligned(64)));
         int   t_idx[16];
         int t_cnt = 0;
         for (int bi = 0; bi < k_sel; ++bi) {
-          int t0 = bsc[bi].blk * Q4_IDX_COMP, t1 = t0 + Q4_IDX_COMP;
+          int t0 = sel_b[bi] * Q4_IDX_COMP, t1 = t0 + Q4_IDX_COMP;
           if (t1 > kv_len) t1 = kv_len;
           for (int t = t0; t < t1; ++t) {
             const int8_t* vt = kv.vq + (size_t)t * Q4_QSA_D;
@@ -23195,7 +23183,6 @@ static void q4_run_qsa_prefill_batch(
             }
           }
         }
-        free(bsc);
       }
 
       for (int g = 0; g < Q4_QSA_GQA; ++g) {
@@ -23206,6 +23193,8 @@ static void q4_run_qsa_prefill_batch(
                              dst, fuse_out ? &qsa_hamax[m][h * 2] : NULL);
       }
     }
+    free(sel_blks_rem);
+    free(k_sel_rem);
   }
 
   double t2 = q4_now_s();
@@ -24367,22 +24356,57 @@ static void q4_mtp_push_target_states(
 }
 
 // Single-OMP Fused M=1 Native MTP Draft Step (supports ANY thread count, optimized for 16 Zen 5 cores + 32-core Resident NPU LM head!)
+// Exact 128-row online-softmax accumulator update using q4_fast_exp_avx512 with -24.0f cold-block skip!
+static inline void q4_online_softmax_upd128(
+    const float* tmp128, int lim, float bmax, float* lmax, float* lsum
+) {
+  if (*lsum == 0.0f) {
+    *lmax = bmax;
+  } else if (bmax > *lmax) {
+    *lsum *= expf(*lmax - bmax);
+    *lmax = bmax;
+  } else if (bmax - *lmax <= -24.0f) {
+    return;
+  }
+  const __m512 vlmax = _mm512_set1_ps(*lmax);
+  float bsum = 0.0f;
+  if (__builtin_expect(lim == 128, 1)) {
+    __m512 vs0 = q4_fast_exp_avx512(_mm512_sub_ps(_mm512_load_ps(tmp128 +   0), vlmax));
+    __m512 vs1 = q4_fast_exp_avx512(_mm512_sub_ps(_mm512_load_ps(tmp128 +  16), vlmax));
+    __m512 vs2 = q4_fast_exp_avx512(_mm512_sub_ps(_mm512_load_ps(tmp128 +  32), vlmax));
+    __m512 vs3 = q4_fast_exp_avx512(_mm512_sub_ps(_mm512_load_ps(tmp128 +  48), vlmax));
+    vs0 = _mm512_add_ps(vs0, q4_fast_exp_avx512(_mm512_sub_ps(_mm512_load_ps(tmp128 +  64), vlmax)));
+    vs1 = _mm512_add_ps(vs1, q4_fast_exp_avx512(_mm512_sub_ps(_mm512_load_ps(tmp128 +  80), vlmax)));
+    vs2 = _mm512_add_ps(vs2, q4_fast_exp_avx512(_mm512_sub_ps(_mm512_load_ps(tmp128 +  96), vlmax)));
+    vs3 = _mm512_add_ps(vs3, q4_fast_exp_avx512(_mm512_sub_ps(_mm512_load_ps(tmp128 + 112), vlmax)));
+    bsum = _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(vs0, vs1), _mm512_add_ps(vs2, vs3)));
+  } else {
+    for (int i = 0; i < lim; ++i) bsum += expf(tmp128[i] - *lmax);
+  }
+  *lsum += bsum;
+}
+
 static void q4_mtp_step_m1_fused(
     q4_engine_t* e, q4_slot_t* sl, int64_t tok_id, const float* H_in, int pos,
     float* H_next_out, int32_t* tok_out, float* margin_out, int use_res_lm_in
 ) {
   const q4_layer_t* L = &e->mtp_layer;
   const q4_hc_t* final_hc = &e->mtp_final_hc;
-  const q4_so4_mat_t* m0 = &e->lm_head_0;
-  const q4_so4_mat_t* m1 = &e->lm_head_1;
+  const int vcap_cfg = e->mtp_vocab_cap;
+  const int use_short_m1 = (vcap_cfg >= 512 && vcap_cfg <= Q4_LM_HALF_N && (vcap_cfg & 511) == 0 &&
+                            __builtin_popcount(sl->mtp_hi_mask) < 3);
+  const int use_k3_draft = (e->mtp_lm_k3_loaded && use_short_m1 && vcap_cfg == e->mtp_lm_k3_vocab_cap);
+  const int want_p1 = (e->mtp_conf_mode >= 1 && margin_out != NULL);
+  const q4_so4_mat_t* m0 = use_k3_draft ? &e->mtp_lm_k3_0    : &e->lm_head_0;
+  const q4_so4_mat_t* m1 = use_k3_draft ? &e->mtp_lm_k3_tail : &e->lm_head_1;
   const uint8_t* mtp_dense = e->mtp_dense_cpu;
   const uint8_t* in_slab   = mtp_dense + L->in_proj.w_off;
   const uint8_t* out_slab  = mtp_dense + L->out_proj.w_off;
   const uint8_t* sh13_slab = mtp_dense + L->sh_w13.w_off;
   const uint8_t* sh2_slab  = mtp_dense + L->sh_w2.w_off;
   const uint8_t* lm_base   = e->dense_cpu ? e->dense_cpu : (const uint8_t*)xdna_buf_ptr(e->bo_dense);
-  const uint8_t* lm_s0     = lm_base + m0->w_off;
-  const uint8_t* lm_s1     = lm_base + m1->w_off;
+  const uint8_t* lm_s0     = use_k3_draft ? (e->mtp_lm_k3_slab + m0->w_off) : (lm_base + m0->w_off);
+  const uint8_t* lm_s1     = use_k3_draft ? (e->mtp_lm_k3_slab + m1->w_off) : (lm_base + m1->w_off);
 
   const int kv_len = pos + 1;
   const int need_sparse = (kv_len > Q4_IDX_BUDGET);
@@ -24426,7 +24450,9 @@ static void q4_mtp_step_m1_fused(
   struct { volatile int v; char pad[60]; } mtp_w13_done[8], mtp_x2_rdy[8];
   for (int i = 0; i < 8; ++i) { mtp_w13_done[i].v = 0; mtp_x2_rdy[i].v = 0; }
   float    lm_thr_bv[16], lm_thr_bv2[16];
+  float    lm_thr_lmax[16], lm_thr_lsum[16];
   int      lm_thr_bi[16];
+  for (int i = 0; i < 16; ++i) { lm_thr_lmax[i] = -1e30f; lm_thr_lsum[i] = 0.0f; }
 
   uint8_t  lm_x0[Q4_H] __attribute__((aligned(64)));
   uint8_t  lm_x1[Q4_H] __attribute__((aligned(64)));
@@ -24441,7 +24467,7 @@ static void q4_mtp_step_m1_fused(
 
   int n_thr = omp_get_max_threads();
   if (n_thr > 16) n_thr = 16;
-  const int use_res_lm = (use_res_lm_in && n_thr == 16 && e->res_sem != 0 &&
+  const int use_res_lm = (!use_k3_draft && use_res_lm_in && n_thr == 16 && e->res_sem != 0 &&
                           e->bo_dense && e->res_lm_np > 0 && m0->wsum && m1->wsum);
 
   #pragma omp parallel num_threads(n_thr)
@@ -24802,7 +24828,25 @@ static void q4_mtp_step_m1_fused(
     }
     {
       const uint32_t* x_u32 = (const uint32_t*)x_in_bf16;
-      if (nt == 16) {
+      if (nt == 16 && e->mtp_dense_only) {
+        // Optional ablation: dense-only MTP (shared expert only, 0 routed experts)
+        if (tid < 8) {
+          q4_vnni_unified_b128_m1(e, sh13_slab, L->sh_w13.wsum, L->sh_w13.rs, L->sh_w13.sv,
+                                  Q4_MOE_W13_N, Q4_H, tid, moe_x13[8], moe_sx13[8], moe_gu[8]);
+          if (__atomic_add_fetch(&mtp_sh_w13_done, 1, __ATOMIC_ACQ_REL) == 8) {
+            q4_swiglu_quant_x2_512(e, moe_gu[8], L->sh_w2.su, &moe_sx2[8], moe_x2[8]);
+          }
+        }
+        #pragma omp barrier
+        {
+          int blk = (tid & 3) * 4 + (tid >> 2);
+          __m512 acc_out[8];
+          q4_vnni_unified_b128_m1_fma(e, sh2_slab, L->sh_w2.wsum, L->sh_w2.rs, L->sh_w2.sv,
+                                      Q4_H, Q4_I_MOE, blk, moe_x2[8], moe_sx2[8], moe_w9[8], acc_out, 1);
+          float* dst = e->sc_out + blk * 128;
+          for (int i = 0; i < 8; ++i) _mm512_storeu_ps(dst + i * 16, acc_out[i]);
+        }
+      } else if (nt == 16) {
         if (tid < 8) {
           q4_vnni_unified_b128_m1(e, sh13_slab, L->sh_w13.wsum, L->sh_w13.rs, L->sh_w13.sv,
                                   Q4_MOE_W13_N, Q4_H, tid, moe_x13[8], moe_sx13[8], moe_gu[8]);
@@ -25050,9 +25094,8 @@ static void q4_mtp_step_m1_fused(
     // [247936..248191]; seamlessly falls back to full 248,320 rows whenever >=3 of last 32 non-special tokens >= cap!)
     {
       const int n_passes_all = Q4_LM_HALF_N / 512;
-      const int vcap = e->mtp_vocab_cap;
-      const int use_short = (vcap >= 512 && vcap <= Q4_LM_HALF_N && (vcap & 511) == 0 &&
-                             __builtin_popcount(sl->mtp_hi_mask) < 3);
+      const int vcap = vcap_cfg;
+      const int use_short = use_short_m1;
       const int n_passes_use = use_short ? (vcap / 512) : n_passes_all;
       int n_passes_npu = 0;
       if (use_res_lm) {
@@ -25069,7 +25112,7 @@ static void q4_mtp_step_m1_fused(
       const int nb_npu = n_passes_npu * 4;
       const int n_passes_cpu0 = n_passes_use - n_passes_npu;
       const int nb_cpu0 = n_passes_cpu0 * 4;
-      const int nb_cpu1 = use_short ? 2 : (Q4_LM_HALF_N / 128);
+      const int nb_cpu1 = use_k3_draft ? e->mtp_lm_k3_tail_nblks : (use_short ? 2 : (Q4_LM_HALF_N / 128));
       const int total_cpu_b = nb_cpu0 + nb_cpu1;
       const size_t y_bytes = (size_t)n_passes_npu * 32768u;
       uint8_t* res_x_ptr = use_res_lm_eff ? (uint8_t*)xdna_buf_ptr(e->res_x_bo) : NULL;
@@ -25138,6 +25181,7 @@ static void q4_mtp_step_m1_fused(
       }
 
       float lbv = -1e30f, lbv2 = -1e30f;
+      float lmax = -1e30f, lsum = 0.0f;
       int lbi = 0;
       float tmp128[128] __attribute__((aligned(64)));
       uint8_t lm_x1_loc[Q4_H] __attribute__((aligned(64)));
@@ -25156,35 +25200,43 @@ static void q4_mtp_step_m1_fused(
             lm_x1_ready = 1;
           }
           int b;
+          int v_base;
           if (!is_h1) {
             int cpair = gb / n_passes_cpu0;
             int np_i  = n_passes_npu + (gb % n_passes_cpu0);
             b = np_i * 4 + cpair;
+            v_base = b * 128;
+          } else if (use_k3_draft) {
+            b = gb - nb_cpu0;
+            v_base = e->mtp_lm_k3_tail_vbase + b * 128;
           } else if (use_short) {
             b = 961 + (gb - nb_cpu0); // [247936..248191]: covers <|endoftext|>=248044, <|im_end|>=248046, <think>, </think>!
+            v_base = Q4_LM_HALF_N + b * 128;
           } else {
             int loc = gb - nb_cpu0;
             int cpair = loc / n_passes_all;
             int np_i  = loc % n_passes_all;
             b = np_i * 4 + cpair;
+            v_base = Q4_LM_HALF_N + b * 128;
           }
-          int v_base = (is_h1 ? Q4_LM_HALF_N : 0) + b * 128;
           if (v_base >= Q4_VOCAB) continue;
           const q4_so4_mat_t* m = is_h1 ? m1 : m0;
           const uint8_t* slp = is_h1 ? lm_s1 : lm_s0;
           const uint8_t* xu = is_h1 ? (lazy_x1 ? lm_x1_loc : lm_x1) : lm_x0;
           float sx = is_h1 ? (lazy_x1 ? lm_sx1_loc : lm_sx1) : lm_sx0;
-          q4_vnni_unified_b128_m1(e, slp, m->wsum, m->rs, m->sv, Q4_LM_HALF_N, Q4_H, b, xu, sx, tmp128 - b * 128);
+          q4_vnni_unified_b128_m1(e, slp, m->wsum, m->rs, m->sv, m->N, Q4_H, b, xu, sx, tmp128 - b * 128);
           __m512 vmax = _mm512_set1_ps(-1e30f);
           for (int i = 0; i < 128; i += 16) vmax = _mm512_max_ps(vmax, _mm512_load_ps(tmp128 + i));
-          if (_mm512_reduce_max_ps(vmax) >= lbv2) {
-            int lim = Q4_VOCAB - v_base; if (lim > 128) lim = 128;
+          float bmax = _mm512_reduce_max_ps(vmax);
+          int lim = Q4_VOCAB - v_base; if (lim > 128) lim = 128;
+          if (bmax >= lbv2) {
             for (int i = 0; i < lim; ++i) {
               float val = tmp128[i];
               if (val > lbv || (val == lbv && v_base + i < lbi)) { lbv2 = lbv; lbv = val; lbi = v_base + i; }
               else if (val > lbv2) { lbv2 = val; }
             }
           }
+          if (want_p1) q4_online_softmax_upd128(tmp128, lim, bmax, &lmax, &lsum);
         }
       }
       if (use_res_lm_eff) {
@@ -25238,16 +25290,19 @@ static void q4_mtp_step_m1_fused(
             _mm512_store_ps(tmp128 + i * 16, yv);
             vmax = _mm512_max_ps(vmax, yv);
           }
-          if (_mm512_reduce_max_ps(vmax) >= lbv2) {
+          float bmax = _mm512_reduce_max_ps(vmax);
+          if (bmax >= lbv2) {
             for (int i = 0; i < 128; ++i) {
               float val = tmp128[i];
               if (val > lbv || (val == lbv && n_base + i < lbi)) { lbv2 = lbv; lbv = val; lbi = n_base + i; }
               else if (val > lbv2) { lbv2 = val; }
             }
           }
+          if (want_p1) q4_online_softmax_upd128(tmp128, 128, bmax, &lmax, &lsum);
         }
       }
       lm_thr_bv[tid] = lbv; lm_thr_bv2[tid] = lbv2; lm_thr_bi[tid] = lbi;
+      lm_thr_lmax[tid] = lmax; lm_thr_lsum[tid] = lsum;
     }
     }
   }
@@ -25271,7 +25326,18 @@ static void q4_mtp_step_m1_fused(
   }
 
   if (tok_out) *tok_out = lm_best_i;
-  if (margin_out) *margin_out = lm_best_v - lm_second_v;
+  if (margin_out) {
+    if (want_p1) {
+      double g_lsum = 0.0;
+      for (int t = 0; t < n_thr; ++t) {
+        if (lm_thr_lsum[t] > 0.0f)
+          g_lsum += (double)lm_thr_lsum[t] * exp((double)(lm_thr_lmax[t] - lm_best_v));
+      }
+      *margin_out = (g_lsum > 1.0) ? (float)(1.0 / g_lsum) : 1.0f;
+    } else {
+      *margin_out = lm_best_v - lm_second_v;
+    }
+  }
 }
 
 // Wave 40C: Multi-Slot KV-Only MTP Sync (1 <= M <= 8 across arbitrary slots, 0 B extra RAM!)
@@ -25370,16 +25436,23 @@ static void q4_mtp_step_batch_fused(
 
   const q4_layer_t* L = &e->mtp_layer;
   const q4_hc_t* final_hc = &e->mtp_final_hc;
-  const q4_so4_mat_t* m0 = &e->lm_head_0;
-  const q4_so4_mat_t* m1 = &e->lm_head_1;
+  const int vcap_b = e->mtp_vocab_cap;
+  int all_low_b = (vcap_b >= 512 && vcap_b <= Q4_LM_HALF_N && (vcap_b & 511) == 0);
+  for (int m = 0; m < B && all_low_b; ++m)
+    if (__builtin_popcount(slots_b[m]->mtp_hi_mask) >= 3) all_low_b = 0;
+  const int use_short_b  = all_low_b;
+  const int use_k3_draft = (e->mtp_lm_k3_loaded && use_short_b && vcap_b == e->mtp_lm_k3_vocab_cap);
+  const int want_p1      = (e->mtp_conf_mode >= 1 && margin_out != NULL);
+  const q4_so4_mat_t* m0 = use_k3_draft ? &e->mtp_lm_k3_0    : &e->lm_head_0;
+  const q4_so4_mat_t* m1 = use_k3_draft ? &e->mtp_lm_k3_tail : &e->lm_head_1;
   const uint8_t* mtp_dense = e->mtp_dense_cpu;
   const uint8_t* in_slab   = mtp_dense + L->in_proj.w_off;
   const uint8_t* out_slab  = mtp_dense + L->out_proj.w_off;
   const uint8_t* sh13_slab = mtp_dense + L->sh_w13.w_off;
   const uint8_t* sh2_slab  = mtp_dense + L->sh_w2.w_off;
   const uint8_t* lm_base   = e->dense_cpu ? e->dense_cpu : (const uint8_t*)xdna_buf_ptr(e->bo_dense);
-  const uint8_t* lm_s0     = lm_base + m0->w_off;
-  const uint8_t* lm_s1     = lm_base + m1->w_off;
+  const uint8_t* lm_s0     = use_k3_draft ? (e->mtp_lm_k3_slab + m0->w_off) : (lm_base + m0->w_off);
+  const uint8_t* lm_s1     = use_k3_draft ? (e->mtp_lm_k3_slab + m1->w_off) : (lm_base + m1->w_off);
 
   const float qsa_scale = 1.0f / sqrtf((float)Q4_QSA_D);
   const int qsa_in_np = Q4_QSA_QKV / 512;
@@ -25387,7 +25460,7 @@ static void q4_mtp_step_batch_fused(
   for (int m = 0; m < B; ++m) {
     if (pos_arr[m] + 1 > Q4_IDX_BUDGET) any_sparse = 1;
   }
-  const int use_res_lm = (use_res_lm_in && e->res_sem != 0 && e->bo_dense &&
+  const int use_res_lm = (!use_k3_draft && use_res_lm_in && e->res_sem != 0 && e->bo_dense &&
                           e->res_lm_np > 0 && m0->wsum && m1->wsum);
 
   float    H_mtp[4 * Q4_HC_H] __attribute__((aligned(64)));
@@ -25436,9 +25509,12 @@ static void q4_mtp_step_batch_fused(
   struct { int v; int pad[15]; } mmb_lm_done_s  __attribute__((aligned(64)));
   struct { int v; int pad[15]; } mmb_lm_next_s  __attribute__((aligned(64)));
   mmb_lm_claim_s.v = 0; mmb_lm_done_s.v = 0; mmb_lm_next_s.v = 0;
-  float    mmb_thr_bv[16][4]  __attribute__((aligned(64)));
-  float    mmb_thr_bv2[16][4] __attribute__((aligned(64)));
-  int      mmb_thr_bi[16][4]  __attribute__((aligned(64)));
+  float    mmb_thr_bv[16][4]   __attribute__((aligned(64)));
+  float    mmb_thr_bv2[16][4]  __attribute__((aligned(64)));
+  float    mmb_thr_lmax[16][4] __attribute__((aligned(64)));
+  float    mmb_thr_lsum[16][4] __attribute__((aligned(64)));
+  int      mmb_thr_bi[16][4]   __attribute__((aligned(64)));
+  for (int t = 0; t < 16; ++t) for (int m = 0; m < 4; ++m) { mmb_thr_lmax[t][m] = -1e30f; mmb_thr_lsum[t][m] = 0.0f; }
   double   mmb_tm0 = 0.0, mmb_tm1 = 0.0, mmb_tm2 = 0.0;
 
   #pragma omp parallel num_threads(16)
@@ -25994,11 +26070,8 @@ static void q4_mtp_step_batch_fused(
     // ---- Phase 7: Batched 1-Pass Shared LM Head Argmax + Margin (32-Core NPU || 16-Core Zen 5!) ----
     {
       const int n_passes_all = Q4_LM_HALF_N / 512;
-      const int vcap = e->mtp_vocab_cap;
-      int all_low = (vcap >= 512 && vcap <= Q4_LM_HALF_N && (vcap & 511) == 0);
-      for (int m = 0; m < B && all_low; ++m)
-        if (__builtin_popcount(slots_b[m]->mtp_hi_mask) >= 3) all_low = 0;
-      const int use_short = all_low;
+      const int vcap = vcap_b;
+      const int use_short = use_short_b;
       const int n_passes_use = use_short ? (vcap / 512) : n_passes_all;
       const int base_lm_np = (B >= 4) ? 164 : 160;
       int n_passes_npu = 0;
@@ -26017,7 +26090,7 @@ static void q4_mtp_step_batch_fused(
       const int nb_npu = n_passes_npu * 4;
       const int n_passes_cpu0 = n_passes_use - n_passes_npu;
       const int nb_cpu0 = n_passes_cpu0 * 4;
-      const int nb_cpu1 = use_short ? 2 : (Q4_LM_HALF_N / 128);
+      const int nb_cpu1 = use_k3_draft ? e->mtp_lm_k3_tail_nblks : (use_short ? 2 : (Q4_LM_HALF_N / 128));
       const int total_cpu_b = nb_cpu0 + nb_cpu1;
       uint8_t* res_x_ptr = use_res_lm_eff ? (uint8_t*)xdna_buf_ptr(e->res_x_bo) : NULL;
 
@@ -26066,9 +26139,9 @@ static void q4_mtp_step_batch_fused(
         #pragma omp barrier
       }
 
-      float lbv[4], lbv2[4];
+      float lbv[4], lbv2[4], lmax[4], lsum[4];
       int   lbi[4];
-      for (int m = 0; m < B; ++m) { lbv[m] = -1e30f; lbv2[m] = -1e30f; lbi[m] = 0; }
+      for (int m = 0; m < B; ++m) { lbv[m] = -1e30f; lbv2[m] = -1e30f; lmax[m] = -1e30f; lsum[m] = 0.0f; lbi[m] = 0; }
       float tmp_b[4][128] __attribute__((aligned(64)));
       uint8_t lm_x1_loc[4 * Q4_H] __attribute__((aligned(64)));
       float   lm_sx1_loc[4];
@@ -26087,39 +26160,47 @@ static void q4_mtp_step_batch_fused(
             lm_x1_ready = 1;
           }
           int b;
+          int v_base;
           if (!is_h1) {
             int cpair = gb / n_passes_cpu0;
             int np_i  = n_passes_npu + (gb % n_passes_cpu0);
             b = np_i * 4 + cpair;
+            v_base = b * 128;
+          } else if (use_k3_draft) {
+            b = gb - nb_cpu0;
+            v_base = e->mtp_lm_k3_tail_vbase + b * 128;
           } else if (use_short) {
             b = 961 + (gb - nb_cpu0);
+            v_base = Q4_LM_HALF_N + b * 128;
           } else {
             int loc = gb - nb_cpu0;
             int cpair = loc / n_passes_all;
             int np_i  = loc % n_passes_all;
             b = np_i * 4 + cpair;
+            v_base = Q4_LM_HALF_N + b * 128;
           }
-          int v_base = (is_h1 ? Q4_LM_HALF_N : 0) + b * 128;
           if (v_base >= Q4_VOCAB) continue;
           const q4_so4_mat_t* m = is_h1 ? m1 : m0;
           const uint8_t* slp = is_h1 ? lm_s1 : lm_s0;
           const uint8_t* xu  = is_h1 ? (lazy_x1 ? lm_x1_loc : lm_x1) : lm_x0;
           const float*   sx  = is_h1 ? (lazy_x1 ? lm_sx1_loc : lm_sx1) : lm_sx0;
           float* dst_tmp = &tmp_b[0][0] - (size_t)b * 128;
-          if (B == 2)      q4_vnni_unified_b128_m2(e, slp, m->wsum, m->rs, m->sv, Q4_LM_HALF_N, Q4_H, b, xu, sx, 128, dst_tmp);
-          else if (B == 3) q4_vnni_unified_b128_m3(e, slp, m->wsum, m->rs, m->sv, Q4_LM_HALF_N, Q4_H, b, xu, sx, 128, dst_tmp);
-          else             q4_vnni_unified_b128_m4(e, slp, m->wsum, m->rs, m->sv, Q4_LM_HALF_N, Q4_H, b, xu, sx, 128, dst_tmp);
+          if (B == 2)      q4_vnni_unified_b128_m2(e, slp, m->wsum, m->rs, m->sv, m->N, Q4_H, b, xu, sx, 128, dst_tmp);
+          else if (B == 3) q4_vnni_unified_b128_m3(e, slp, m->wsum, m->rs, m->sv, m->N, Q4_H, b, xu, sx, 128, dst_tmp);
+          else             q4_vnni_unified_b128_m4(e, slp, m->wsum, m->rs, m->sv, m->N, Q4_H, b, xu, sx, 128, dst_tmp);
           int lim = Q4_VOCAB - v_base; if (lim > 128) lim = 128;
           for (int bm = 0; bm < B; ++bm) {
             __m512 vmax = _mm512_load_ps(tmp_b[bm]);
             for (int i = 16; i < 128; i += 16) vmax = _mm512_max_ps(vmax, _mm512_load_ps(tmp_b[bm] + i));
-            if (_mm512_reduce_max_ps(vmax) >= lbv2[bm]) {
+            float bmax = _mm512_reduce_max_ps(vmax);
+            if (bmax >= lbv2[bm]) {
               for (int i = 0; i < lim; ++i) {
                 float val = tmp_b[bm][i];
                 if (val > lbv[bm] || (val == lbv[bm] && v_base + i < lbi[bm])) { lbv2[bm] = lbv[bm]; lbv[bm] = val; lbi[bm] = v_base + i; }
                 else if (val > lbv2[bm]) { lbv2[bm] = val; }
               }
             }
+            if (want_p1) q4_online_softmax_upd128(tmp_b[bm], lim, bmax, &lmax[bm], &lsum[bm]);
           }
         }
       }
@@ -26146,13 +26227,15 @@ static void q4_mtp_step_batch_fused(
             for (int bm = 0; bm < B; ++bm) {
               __m512 vmax = _mm512_load_ps(tmp_b[bm]);
               for (int i = 16; i < 128; i += 16) vmax = _mm512_max_ps(vmax, _mm512_load_ps(tmp_b[bm] + i));
-              if (_mm512_reduce_max_ps(vmax) >= lbv2[bm]) {
+              float bmax = _mm512_reduce_max_ps(vmax);
+              if (bmax >= lbv2[bm]) {
                 for (int i = 0; i < 128; ++i) {
                   float val = tmp_b[bm][i];
                   if (val > lbv[bm] || (val == lbv[bm] && n_base + i < lbi[bm])) { lbv2[bm] = lbv[bm]; lbv[bm] = val; lbi[bm] = n_base + i; }
                   else if (val > lbv2[bm]) { lbv2[bm] = val; }
                 }
               }
+              if (want_p1) q4_online_softmax_upd128(tmp_b[bm], 128, bmax, &lmax[bm], &lsum[bm]);
             }
           }
         }
@@ -26160,6 +26243,7 @@ static void q4_mtp_step_batch_fused(
 
       for (int bm = 0; bm < B; ++bm) {
         mmb_thr_bv[tid][bm] = lbv[bm]; mmb_thr_bv2[tid][bm] = lbv2[bm]; mmb_thr_bi[tid][bm] = lbi[bm];
+        mmb_thr_lmax[tid][bm] = lmax[bm]; mmb_thr_lsum[tid][bm] = lsum[bm];
       }
     }
     }
@@ -26187,7 +26271,18 @@ static void q4_mtp_step_batch_fused(
 
   for (int m = 0; m < B; ++m) {
     if (tok_out) tok_out[m] = lm_best_i[m];
-    if (margin_out) margin_out[m] = lm_best_v[m] - lm_second_v[m];
+    if (margin_out) {
+      if (want_p1) {
+        double g_lsum = 0.0;
+        for (int t = 0; t < 16; ++t) {
+          if (mmb_thr_lsum[t][m] > 0.0f)
+            g_lsum += (double)mmb_thr_lsum[t][m] * exp((double)(mmb_thr_lmax[t][m] - lm_best_v[m]));
+        }
+        margin_out[m] = (g_lsum > 1.0) ? (float)(1.0 / g_lsum) : 1.0f;
+      } else {
+        margin_out[m] = lm_best_v[m] - lm_second_v[m];
+      }
+    }
   }
 }
 
@@ -26351,6 +26446,144 @@ void q4_engine_set_mtp_opts(q4_engine_t* e, int vocab_cap, int lm_np) {
     e->mtp_lm_np = lm_np;
 }
 
+// Select MTP confidence gating mode: 0 = raw (z1 - z2) margin (default), 1 = online-softmax p1 + cum_p cutoff.
+void q4_engine_set_mtp_conf_mode(q4_engine_t* e, int mode) {
+  if (!e) return;
+  e->mtp_conf_mode = (mode >= 0 && mode <= 2) ? mode : 0;
+}
+
+void q4_engine_set_mtp_dense_only(q4_engine_t* e, int on) {
+  if (!e) return;
+  e->mtp_dense_only = on ? 1 : 0;
+}
+
+void q4_engine_set_ple_fp8g(q4_engine_t* e, float global_scale) {
+  if (!e || !e->ple_ssd) return;
+  qwen4_ple_set_fp8g(e->ple_ssd, global_scale);
+}
+
+void q4_engine_load_spec_cost(
+    q4_engine_t* e,
+    const float* cal_g50, const float* abar_g8,
+    const float* cal_s50, const float* abar_s8,
+    float t_g, float t_s
+) {
+  if (!e || !cal_g50 || !abar_g8) return;
+  memcpy(e->sc_cal_g, cal_g50, 50 * sizeof(float));
+  memcpy(e->sc_abar_g, abar_g8, 8 * sizeof(float));
+  memcpy(e->sc_cal_s, cal_s50 ? cal_s50 : cal_g50, 50 * sizeof(float));
+  memcpy(e->sc_abar_s, abar_s8 ? abar_s8 : abar_g8, 8 * sizeof(float));
+  e->sc_t_g = (t_g > 0.1f) ? t_g : 4.0f;
+  e->sc_t_s = (t_s > 0.1f) ? t_s : e->sc_t_g;
+  e->spec_cost_loaded = 1;
+}
+
+int q4_engine_get_mtp_last_p1(q4_engine_t* e, float* out8) {
+  if (!e || !out8) return 0;
+  int n = e->mtp_last_n;
+  if (n > 8) n = 8;
+  for (int i = 0; i < n; ++i) out8[i] = e->mtp_last_p1[i];
+  return n;
+}
+
+// Load opt-in draft-only SO4-K3.0 shortlist LM head binary (~49.1 MiB for 65,536 + 2x128 special rows).
+// File layout (little-endian, 64-byte header):
+//   [0..7]   magic "Q4MK3LM\0"
+//   [8..11]  uint32 version (1)
+//   [12..15] uint32 vocab_cap (multiple of 512, <= Q4_LM_HALF_N, e.g. 65536)
+//   [16..19] uint32 K (must == Q4_H == 2048)
+//   [20..23] uint32 tail_vbase (e.g. 247936)
+//   [24..27] uint32 tail_nblks (1..4, default 2)
+//   [28..63] reserved (0)
+// Followed immediately by:
+//   w0_slab  : (vocab_cap / 512) * 8 * (K / 64) * 1536 bytes
+//   w0_su    : K * float32
+//   w0_sv    : vocab_cap * float32
+//   w0_rs    : vocab_cap * float32
+//   w0_wsum  : vocab_cap * int32
+//   wt_slab  : 1 * 8 * (K / 64) * 1536 bytes (one 512-row SO4-K3.0 pass holding tail_nblks x 128 rows)
+//   wt_su    : K * float32
+//   wt_sv    : 512 * float32
+//   wt_rs    : 512 * float32
+//   wt_wsum  : 512 * int32
+int q4_engine_load_mtp_draft_lm_k3(q4_engine_t* e, const char* path) {
+  if (!e || !path) return -1;
+  if (e->mtp_lm_k3_loaded) return -2;
+  FILE* f = fopen(path, "rb");
+  if (!f) return -3;
+
+  struct {
+    char     magic[8];
+    uint32_t version;
+    uint32_t vocab_cap;
+    uint32_t K;
+    uint32_t tail_vbase;
+    uint32_t tail_nblks;
+    uint32_t reserved[9];
+  } hdr;
+  if (fread(&hdr, 1, sizeof(hdr), f) != sizeof(hdr)) { fclose(f); return -4; }
+  if (memcmp(hdr.magic, "Q4MK3LM\0", 8) != 0 || hdr.version != 1u) { fclose(f); return -5; }
+  if (hdr.K != (uint32_t)Q4_H || hdr.vocab_cap < 512u || hdr.vocab_cap > (uint32_t)Q4_LM_HALF_N || (hdr.vocab_cap & 511u) != 0u) {
+    fclose(f); return -6;
+  }
+  if (hdr.tail_nblks < 1u || hdr.tail_nblks > 4u || (int)hdr.tail_vbase < 0 || (int)hdr.tail_vbase >= Q4_VOCAB) {
+    fclose(f); return -7;
+  }
+
+  const size_t k_tiles = (size_t)Q4_H / 64u;
+  const size_t w0_bytes = (size_t)(hdr.vocab_cap / 512u) * 8u * k_tiles * 1536u;
+  const size_t wt_bytes = 8u * k_tiles * 1536u;
+  const size_t slab_bytes = w0_bytes + wt_bytes;
+
+  uint8_t* slab = (uint8_t*)q4_alloc_huge(slab_bytes);
+  float*   w0_su   = (float*)aligned_alloc(64, (size_t)Q4_H * sizeof(float));
+  float*   w0_sv   = (float*)aligned_alloc(64, (size_t)hdr.vocab_cap * sizeof(float));
+  float*   w0_rs   = (float*)aligned_alloc(64, (size_t)hdr.vocab_cap * sizeof(float));
+  int32_t* w0_wsum = (int32_t*)aligned_alloc(64, (size_t)hdr.vocab_cap * sizeof(int32_t));
+  float*   wt_su   = (float*)aligned_alloc(64, (size_t)Q4_H * sizeof(float));
+  float*   wt_sv   = (float*)aligned_alloc(64, 512u * sizeof(float));
+  float*   wt_rs   = (float*)aligned_alloc(64, 512u * sizeof(float));
+  int32_t* wt_wsum = (int32_t*)aligned_alloc(64, 512u * sizeof(int32_t));
+  if (!slab || !w0_su || !w0_sv || !w0_rs || !w0_wsum || !wt_su || !wt_sv || !wt_rs || !wt_wsum) {
+    free(slab); free(w0_su); free(w0_sv); free(w0_rs); free(w0_wsum);
+    free(wt_su); free(wt_sv); free(wt_rs); free(wt_wsum);
+    fclose(f); return -8;
+  }
+
+  int ok = 1;
+  ok &= (fread(slab,            1, w0_bytes, f) == w0_bytes);
+  ok &= (fread(w0_su,   sizeof(float),   (size_t)Q4_H, f) == (size_t)Q4_H);
+  ok &= (fread(w0_sv,   sizeof(float),   (size_t)hdr.vocab_cap, f) == (size_t)hdr.vocab_cap);
+  ok &= (fread(w0_rs,   sizeof(float),   (size_t)hdr.vocab_cap, f) == (size_t)hdr.vocab_cap);
+  ok &= (fread(w0_wsum, sizeof(int32_t), (size_t)hdr.vocab_cap, f) == (size_t)hdr.vocab_cap);
+  ok &= (fread(slab + w0_bytes, 1, wt_bytes, f) == wt_bytes);
+  ok &= (fread(wt_su,   sizeof(float),   (size_t)Q4_H, f) == (size_t)Q4_H);
+  ok &= (fread(wt_sv,   sizeof(float),   512u, f) == 512u);
+  ok &= (fread(wt_rs,   sizeof(float),   512u, f) == 512u);
+  ok &= (fread(wt_wsum, sizeof(int32_t), 512u, f) == 512u);
+  fclose(f);
+  if (!ok) {
+    free(slab); free(w0_su); free(w0_sv); free(w0_rs); free(w0_wsum);
+    free(wt_su); free(wt_sv); free(wt_rs); free(wt_wsum);
+    return -9;
+  }
+
+  q4_track_ptr(e, w0_su); q4_track_ptr(e, w0_sv); q4_track_ptr(e, w0_rs); q4_track_ptr(e, w0_wsum);
+  q4_track_ptr(e, wt_su); q4_track_ptr(e, wt_sv); q4_track_ptr(e, wt_rs); q4_track_ptr(e, wt_wsum);
+  e->mtp_lm_k3_slab       = slab;
+  e->mtp_lm_k3_vocab_cap  = (int)hdr.vocab_cap;
+  e->mtp_lm_k3_tail_vbase = (int)hdr.tail_vbase;
+  e->mtp_lm_k3_tail_nblks = (int)hdr.tail_nblks;
+  e->mtp_lm_k3_0 = (q4_so4_mat_t){
+    (int)hdr.vocab_cap, Q4_H, 0u, w0_bytes, w0_su, w0_sv, w0_rs, w0_wsum, NULL, NULL, NULL
+  };
+  e->mtp_lm_k3_tail = (q4_so4_mat_t){
+    512, Q4_H, w0_bytes, wt_bytes, wt_su, wt_sv, wt_rs, wt_wsum, NULL, NULL, NULL
+  };
+  e->mtp_lm_k3_loaded = 1;
+  return 0;
+}
+
 void q4_engine_set_res_batch_moe(q4_engine_t* e, float w13_cost, float w2_cost) {
   if (!e) return;
   if (w13_cost >= 0.0f) e->res_b_w13_cost = w13_cost;
@@ -26412,20 +26645,53 @@ static int q4_engine_mtp_draft_ex(
   int n_out = 0;
 
   int n_pre_used = 0;
+  float cum_p = 1.0f;
+  float sc_cum_s = 1.0f;
+  float sc_exp_tok = 1.0f;
+  e->mtp_last_n = 0;
   for (int k = 0; k < K; ++k) {
     float* h_nxt = (k + 1 < K) ? ((k & 1) ? h_buf0 : h_buf1) : NULL;
     int is_pre = (preset_draft && k < n_preset && preset_draft[k] >= 0);
     int32_t pred = is_pre ? (int32_t)preset_draft[k] : 0;
     float margin = 1e9f;
+    int sc_stop = 0;
     if (is_pre) {
       q4_mtp_step_m1_fused(e, sl, tok_cur, h_cur, base_pos + k, h_nxt, NULL, NULL, use_res);
       n_pre_used++;
+      if (k < 8) { e->mtp_last_p1[k] = 1.0f; e->mtp_last_n = k + 1; }
     } else {
       q4_mtp_step_m1_fused(e, sl, tok_cur, h_cur, base_pos + k, h_nxt, &pred, &margin, use_res);
+      if (k < 8) { e->mtp_last_p1[k] = margin; e->mtp_last_n = k + 1; }
+      if (e->mtp_conf_mode == 1) {
+        cum_p *= margin;
+      } else if (e->mtp_conf_mode == 2 && e->spec_cost_loaded) {
+        int b = (int)(margin * 50.0f);
+        if (b < 0) b = 0; else if (b > 49) b = 49;
+        int st1 = (k - n_pre_used) + 1;
+        if (st1 > 7) st1 = 7;
+        float p_hat = e->sc_cal_g[b];
+        if (e->sc_abar_g[1] > 1e-6f) {
+          p_hat *= (e->sc_abar_g[st1] / e->sc_abar_g[1]);
+          if (p_hat > 1.0f) p_hat = 1.0f;
+          if (p_hat < 0.0f) p_hat = 0.0f;
+        }
+        sc_cum_s *= p_hat;
+        sc_exp_tok += sc_cum_s;
+        int nxt_st = (st1 + 1 <= 7) ? (st1 + 1) : 7;
+        float t_rat = e->sc_t_g;
+        float cur_rate = sc_exp_tok / (t_rat + (float)st1);
+        float nxt_rate = (sc_exp_tok + sc_cum_s * e->sc_abar_g[nxt_st]) / (t_rat + (float)(st1 + 1));
+        if (nxt_rate <= cur_rate) sc_stop = 1;
+      }
     }
     draft_out[n_out++] = (int64_t)pred;
+    const int conf_fail_k0 = (e->mtp_conf_mode == 2 && e->spec_cost_loaded)
+        ? sc_stop
+        : ((e->mtp_conf_mode == 1)
+            ? (min_margin > 0.0f && cum_p < min_margin)
+            : (min_margin > 0.0f && margin < min_margin));
     if (k == 0 && commit_k0 && K > 1 && pred != 248046 && pred != 248044 &&
-        (is_pre || !(min_margin > 0.0f && margin < min_margin))) {
+        (is_pre || !conf_fail_k0)) {
       b0 = (base_pos + 1) / Q4_IDX_COMP;
       int b1 = (base_pos + K - 1) / Q4_IDX_COMP;
       nb = b1 - b0 + 1; if (nb > 4) nb = 4;
@@ -26434,8 +26700,18 @@ static int q4_engine_mtp_draft_ex(
       bak_valid = 1;
     }
     if (pred == 248046 || pred == 248044) break;
-    // Wave 37C + 67A: Escalating per-step confidence threshold for MTP steps (preset N-gram steps bypass!)
-    if (!is_pre && min_margin > 0.0f && margin < min_margin * (1.0f + 0.8f * (float)(k - n_pre_used))) break;
+    // Wave 37C + 67A: mode 0 raw margin, mode 1 cum_p, mode 2 isotonic spec_cost
+    if (!is_pre) {
+      if (e->mtp_conf_mode == 2 && e->spec_cost_loaded) {
+        if (sc_stop) break;
+      } else if (min_margin > 0.0f) {
+        if (e->mtp_conf_mode == 1) {
+          if (cum_p < min_margin) break;
+        } else {
+          if (margin < min_margin * (1.0f + 0.8f * (float)(k - n_pre_used))) break;
+        }
+      }
+    }
     tok_cur = (int64_t)pred;
     h_cur = h_nxt;
   }
@@ -26680,11 +26956,13 @@ int q4_engine_mspec_draft_verify_k(
     int bak_nb[Q4_MSPEC_MAX_SLOTS] = {0, 0, 0, 0};
     int bak_valid[Q4_MSPEC_MAX_SLOTS] = {0, 0, 0, 0};
 
+    float cum_p_b[Q4_MSPEC_MAX_SLOTS];
     for (int s = 0; s < B_slots; ++s) {
       q4_slot_t* sl = &e->slots[slot_ids[s]];
       base_pos[s] = sl->seq_len - 1;
       tok_cur[s]  = last_toks[s];
       h_cur[s]    = sl->mtp_pend_h;
+      cum_p_b[s]  = 1.0f;
     }
 
     for (int k = 0; k < max_need_k; ++k) {
@@ -26752,13 +27030,12 @@ int q4_engine_mspec_draft_verify_k(
       }
 
       int drop_k = 0;
-      if (k > 0 && min_margin > 0.0f) {
-        for (int a = 0; a < n_act; ++a) {
-          int s = act_s[a];
-          if (draft_io[s * K_per_slot + k] < 0 && margins[a] < min_margin) {
-            drop_k = 1;
-            break;
-          }
+      for (int a = 0; a < n_act; ++a) {
+        int s = act_s[a];
+        if (draft_io[s * K_per_slot + k] < 0) {
+          if (e->mtp_conf_mode == 1) cum_p_b[s] *= margins[a];
+          float eff_conf = (e->mtp_conf_mode == 1) ? cum_p_b[s] : margins[a];
+          if (k > 0 && min_margin > 0.0f && eff_conf < min_margin) drop_k = 1;
         }
       }
       if (drop_k) {
@@ -26771,8 +27048,9 @@ int q4_engine_mspec_draft_verify_k(
         if (draft_io[s * K_per_slot + k] < 0) {
           draft_io[s * K_per_slot + k] = (int64_t)preds[a];
           if (used_mtp_out) used_mtp_out[s]++;
+          float eff_conf = (e->mtp_conf_mode == 1) ? cum_p_b[s] : margins[a];
           if (k + 1 < K_per_slot && (preds[a] == 248046 || preds[a] == 248044 ||
-              (min_margin > 0.0f && margins[a] < min_margin)))
+              (min_margin > 0.0f && eff_conf < min_margin)))
             stop_early = 1;
         }
         tok_cur[s] = draft_io[s * K_per_slot + k];
@@ -27197,6 +27475,9 @@ void q4_engine_destroy(q4_engine_t* e) {
     free(e->mtp_dense_cpu);
     free(e->mtp_wsum_dense);
     free(e->mtp_spec_h);
+  }
+  if (e->mtp_lm_k3_loaded) {
+    free(e->mtp_lm_k3_slab);
   }
   for (int l = 0; l < Q4_N_LAYERS; ++l) {
     if (!e->layers[l].moe_w_is_bo) free(e->layers[l].moe_w);

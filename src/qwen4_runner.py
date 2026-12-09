@@ -525,7 +525,12 @@ class Qwen4NpuModel:
 
         t0 = time.perf_counter()
         self.manifest = json.loads((self.model_dir / "manifest_qwen4.json").read_text())
-        self.ple_manifest = json.loads((self.model_dir / "ple_ssd_manifest.json").read_text())
+        ple_fp8g_dir = self.model_dir / "ple_fp8g"
+        if os.environ.get("HTR_PLE_FP8G", "0") == "1" and (ple_fp8g_dir / "ple_ssd_manifest.json").exists():
+            self.ple_base_dir = ple_fp8g_dir
+        else:
+            self.ple_base_dir = self.model_dir
+        self.ple_manifest = json.loads((self.ple_base_dir / "ple_ssd_manifest.json").read_text())
         self.protocol = Qwen4ChatProtocol(self.model_dir)
 
         self._dll_dirs = []
@@ -584,7 +589,7 @@ class Qwen4NpuModel:
         # 1. Register SSD PLE + Hot-Row LRU Cache + Layer-1 PLE weights
         parts = self.ple_manifest["parts"]
         nparts = len(parts)
-        c_paths = (ctypes.c_char_p * nparts)(*[(p["path"] if os.path.isabs(p["path"]) else str(self.model_dir / p["path"])).encode() for p in parts])
+        c_paths = (ctypes.c_char_p * nparts)(*[(p["path"] if os.path.isabs(p["path"]) else str(self.ple_base_dir / p["path"])).encode() for p in parts])
         c_bases = np.ascontiguousarray([p["offset"] for p in parts], dtype=np.int64)
         c_rows = np.ascontiguousarray([p["rows"] for p in parts], dtype=np.int64)
         cache_b = (
@@ -615,6 +620,8 @@ class Qwen4NpuModel:
         )
         if rc != 0:
             raise RuntimeError(f"q4_engine_init_ple_ssd failed rc={rc}")
+        if self.ple_manifest.get("dtype") == "FP8G" and hasattr(self.lib, "q4_engine_set_ple_fp8g"):
+            self.lib.q4_engine_set_ple_fp8g(self.eng, ctypes.c_float(float(self.ple_manifest["global_scale"])))
 
         # 2. Register Final HC Mixer & LM Head
         fhc_n = f32("final_hc.norm")
@@ -800,6 +807,22 @@ class Qwen4NpuModel:
             raise RuntimeError(f"q4_engine_load_mtp failed rc={rc}")
         self.mtp_loaded = True
         self.mtp_enabled = True
+        k3_lm_path = os.environ.get("HTR_MTP_DRAFT_LM_K3", "").strip()
+        if k3_lm_path and os.path.exists(k3_lm_path) and hasattr(self.lib, "q4_engine_load_mtp_draft_lm_k3"):
+            if self.lib.q4_engine_load_mtp_draft_lm_k3(self.eng, k3_lm_path.encode()) == 0:
+                self.set_mtp_opts(vocab_cap=65536, lm_np=0)
+        sc_path = os.environ.get("HTR_SPEC_COST_JSON", "").strip()
+        if sc_path and os.path.exists(sc_path) and hasattr(self.lib, "q4_engine_load_spec_cost"):
+            _scd = json.loads(Path(sc_path).read_text())
+            _cg = np.ascontiguousarray(_scd["cal_g"], dtype=np.float32)
+            _ag = np.ascontiguousarray(_scd["abar_g"], dtype=np.float32)
+            _cs = np.ascontiguousarray(_scd.get("cal_s", _scd["cal_g"]), dtype=np.float32)
+            _as = np.ascontiguousarray(_scd.get("abar_s", _scd["abar_g"]), dtype=np.float32)
+            self.lib.q4_engine_load_spec_cost(
+                self.eng, _cg.ctypes.data, _ag.ctypes.data, _cs.ctypes.data, _as.ctypes.data,
+                ctypes.c_float(float(_scd["t"][0])), ctypes.c_float(float(_scd["t"][1])),
+            )
+            self.lib.q4_engine_set_mtp_conf_mode(self.eng, 2)
 
     def _bind_ctypes(self) -> None:
         L = self.lib
@@ -828,6 +851,24 @@ class Qwen4NpuModel:
             ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
         ]
         L.q4_engine_init_ple_ssd.restype = ctypes.c_int
+        if hasattr(L, "q4_engine_set_ple_fp8g"):
+            L.q4_engine_set_ple_fp8g.argtypes = [ctypes.c_void_p, ctypes.c_float]
+            L.q4_engine_set_ple_fp8g.restype = None
+        if hasattr(L, "q4_engine_set_mtp_conf_mode"):
+            L.q4_engine_set_mtp_conf_mode.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            L.q4_engine_set_mtp_conf_mode.restype = None
+        if hasattr(L, "q4_engine_load_mtp_draft_lm_k3"):
+            L.q4_engine_load_mtp_draft_lm_k3.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+            L.q4_engine_load_mtp_draft_lm_k3.restype = ctypes.c_int
+        if hasattr(L, "q4_engine_load_spec_cost"):
+            L.q4_engine_load_spec_cost.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float, ctypes.c_float,
+            ]
+            L.q4_engine_load_spec_cost.restype = None
+        if hasattr(L, "q4_engine_get_mtp_last_p1"):
+            L.q4_engine_get_mtp_last_p1.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            L.q4_engine_get_mtp_last_p1.restype = ctypes.c_int
         L.q4_engine_set_final_and_lm.argtypes = [
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t,
             ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
