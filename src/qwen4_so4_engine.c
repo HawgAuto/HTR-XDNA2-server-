@@ -2819,6 +2819,7 @@ typedef struct q4_engine {
   void* res_dec_exec;     // Wave 34B v2: 32-core epoch-scoped resident SO4-3.00 decode (6 bindings)
   void* res_dec_moe_exec; // Wave 34B v2: 32-core resident SO4-3.00 dense + zero-copy MoE (12 bindings)
   void* res_dec_k5bb_moe_exec; // Wave 61: 32-core Dual-LUT resident SO4-K5.0 dense + SO4-3.00 MoE (12 bindings)
+  void* res_pf_moe_exec;       // Coalesced multi-slice (nsl=1..4 -> 8..32 tok/cmd) resident SO4-3.00 prefill MoE (12 bindings)
 
   void* pf_1024x2048;
   void* pf_2048x512;
@@ -2898,7 +2899,9 @@ typedef struct q4_engine {
   float res_b_w2_cost;       // Wave 38A: tunable B=2..8 NPU MoE W2 cost factor (default 19.0f)
   int npu_moe_pf_min_cc;     // Wave 34C v2: max token count for zero-copy res_dec_moe tail-steal in q4_run_moe_lo (0=off, default 16)
   int npu_moe_pf_dec_min_cc; // Wave 34C v2: max token count for zero-copy res_dec_moe tail-steal in q4_run_moe (0=off, default 8)
-  int npu_moe_pf_head_min_cc;// Wave 38B: min token count for i8_pf512 double-buffered NPU head-steal (0=off, default 96)
+  int npu_moe_pf_head_min_cc;// Wave 38B: min cc for i8_pf512 NPU head-steal (-1=auto 256@M>=4096, 0=off)
+  int npu_pf_moe_mode;       // 0=legacy M=8 tail-steal, 1=coalesced nsl=1..4 resident_so4_pf_moe (HTR_NPU_PF_MOE)
+  int npu_pf_moe_max_cc;     // max cc for coalesced resident_so4_pf_moe tail-steal (default 256, HTR_NPU_PF_MOE_MAX_CC)
   int hc_mc_cap;             // Wave 35A: per-core L2 tile size in prefill HC (default 24 = 4x6x4, 0-tail!)
   int res_epoch_open;        // Wave 35B: 1 when 1-epoch resident NPU is open across M=2..63 forward/prefill_batch
   int res_spf_enabled;       // Wave 35B: enable 1-epoch resident hybrid short-prefill (default 1)
@@ -2909,6 +2912,7 @@ typedef struct q4_engine {
   int pf_gdn_in_n;           // Wave 35D-1 / 40B: NPU channels for GDN in_proj prefill (0=auto: 9216@M>=384 else 8192)
   int pf_qsa_in_n;           // Wave 35D-1 / 40B: NPU channels for QSA in_proj prefill (0=auto: 8192)
   int pf_out_n;              // Wave 35D-1 / 40B: NPU channels for GDN/QSA out_proj prefill (0=auto: 2048@M>=256 else 1024)
+  int pf_gdn_out_n;          // GDN-only out_proj NPU channels (0=auto: 1024@K5&M>=4096 else pf_out_n; HTR_PF_GDN_OUT_N)
   int pf_ref_m;              // Wave 40B: reference chunk M for consistent M-adaptive pf_splits across a layer
   int pf_predeq_min_m;       // Wave 35D-1: min tail chunk M reusing already-predeq w_pf_buf/w_pf_buf_b (default 64)
   int pf_fuse_gdn;           // Wave 35D-1: bitmask (1=fused unpack+conv1d, 2=fused GDN_s out_proj.su+FWHT+hamax; default 3)
@@ -3442,6 +3446,48 @@ static inline void q4_res_write_slot(
   _mm_clflushopt((void*)cp);
 }
 
+static inline int q4_res_pf_moe_epoch_begin(q4_engine_t* e) {
+  if (!e->res_dec_enabled || !e->res_ctrl_bo || !e->bo_dense || !e->has_bo_moe || !e->res_pf_moe_exec || e->res_sem != 0)
+    return 0;
+  uint8_t* cp = (uint8_t*)xdna_buf_ptr(e->res_ctrl_bo);
+  uint8_t* dp = (uint8_t*)xdna_buf_ptr(e->res_done_bo);
+  memset(cp, 0, 4096);
+  memset(dp, 0, 1024);
+  for (size_t o = 0; o < 4096u; o += 64u) _mm_clflushopt((void*)(cp + o));
+  for (int p = 0; p < 16; ++p) _mm_clflushopt((void*)(dp + (size_t)p * 64u));
+  _mm_sfence();
+  e->res_gen = 0;
+  void* bufs[12] = {
+    e->res_ctrl_bo, e->res_lut_bo, e->res_x_bo, e->bo_dense, e->y_dec, e->res_done_bo,
+    e->bo_moe[0], e->bo_moe[1], e->bo_moe[2], e->bo_moe[3], e->bo_moe[4], e->bo_moe[5]
+  };
+  e->res_sem = xdna_dispatch_async(e->ctx, e->res_pf_moe_exec, bufs, NULL, NULL, 12, 0);
+  if (!e->res_sem) return 0;
+  e->npu_dispatches++;
+  return 1;
+}
+
+static inline void q4_res_pf_moe_write_slot(
+    q4_engine_t* e, uint32_t g, uint32_t cmd, size_t w_off, size_t w_len,
+    uint32_t np_start, uint32_t n_passes, uint32_t x_slot, uint32_t nsl,
+    uint32_t y_pass_off, uint32_t w_sel, uint32_t sig_done
+) {
+  uint32_t slot = g & 63u;
+  uint32_t* cp = (uint32_t*)((uint8_t*)xdna_buf_ptr(e->res_ctrl_bo) + (size_t)slot * 64u);
+  cp[1]  = cmd;
+  cp[2]  = (uint32_t)(w_off >> 12);
+  cp[3]  = (uint32_t)((w_len >> 3) >> 12);
+  cp[4]  = np_start;
+  cp[5]  = n_passes;
+  cp[6]  = x_slot * 8u;
+  cp[7]  = nsl;
+  cp[8]  = y_pass_off;
+  cp[9]  = w_sel;
+  cp[10] = sig_done;
+  cp[0]  = g;
+  _mm_clflushopt((void*)cp);
+}
+
 static inline void q4_res_ring(
     q4_engine_t* e, uint32_t cmd, const q4_so4_mat_t* mat,
     uint32_t np_start, uint32_t n_passes, uint32_t x_slot, uint32_t reload_x, uint32_t y_pass_off
@@ -3727,6 +3773,78 @@ static inline void q4_res_epilogue_b128_mb_fma_acc(
     for (int i = 0; i < 8; ++i)
       _mm512_store_ps(dst + i * 16, _mm512_fmadd_ps(_mm512_mul_ps(v[i], sv_v[i]), vw, _mm512_load_ps(dst + i * 16)));
   }
+}
+
+static inline void q4_res_epilogue_b128_mb_dst(
+    const int32_t* y_raw, int y_pass_off, const float* rs, const float* sv,
+    int b128, const float* sx, int B, float* dst_base, int dst_stride
+) {
+  const int np_i = y_pass_off + (b128 >> 2), cpair = b128 & 3, n_base = b128 * 128;
+  const float* rs_p = rs + n_base;
+  const float* sv_p = sv + n_base;
+  __m512 rs_v[8], sv_v[8];
+  for (int i = 0; i < 8; ++i) {
+    rs_v[i] = _mm512_loadu_ps(rs_p + i * 16);
+    sv_v[i] = _mm512_loadu_ps(sv_p + i * 16);
+  }
+  const int32_t* p_base = y_raw + (size_t)np_i * 8192u;
+  for (int m = 0; m < B; ++m) {
+    const __m512 vscm = _mm512_set1_ps(sx[m] * (1.0f / 32.0f));
+    __m512 v[8];
+    for (int dc = 0; dc < 2; ++dc) {
+      int col = cpair * 2 + dc;
+      const int32_t* p0 = p_base + (size_t)(col * 2 + 0) * 512u;
+      const int32_t* p1 = p_base + (size_t)(col * 2 + 1) * 512u;
+      for (int nh_i = 0; nh_i < 2; ++nh_i) {
+        for (int g = 0; g < 2; ++g) {
+          int off0 = (nh_i * 4 + g * 2) * 64 + m * 8;
+          int off1 = (nh_i * 4 + g * 2 + 1) * 64 + m * 8;
+          __m256i a0 = _mm256_add_epi32(_mm256_loadu_si256((const __m256i*)(p0 + off0)),
+                                        _mm256_loadu_si256((const __m256i*)(p1 + off0)));
+          __m256i a1 = _mm256_add_epi32(_mm256_loadu_si256((const __m256i*)(p0 + off1)),
+                                        _mm256_loadu_si256((const __m256i*)(p1 + off1)));
+          __m512i a16 = _mm512_inserti64x4(_mm512_castsi256_si512(a0), a1, 1);
+          int vi = dc * 4 + nh_i * 2 + g;
+          v[vi] = _mm512_mul_ps(_mm512_cvtepi32_ps(a16), _mm512_mul_ps(rs_v[vi], vscm));
+        }
+      }
+    }
+    q4_fwht128_regs(v);
+    float* dst = dst_base + (size_t)m * dst_stride;
+    for (int i = 0; i < 8; ++i)
+      _mm512_storeu_ps(dst + i * 16, _mm512_mul_ps(v[i], sv_v[i]));
+  }
+}
+
+static inline void q4_res_pack_tile_mb_u8_stride_avx512(
+    uint8_t* res_x_ptr, int x_slot, int kt, int q_shift,
+    const uint8_t* x_u8_base, size_t row_stride, int io_off, int B
+) {
+  const int r = kt >> q_shift;
+  const int qt = kt & ((1 << q_shift) - 1);
+  uint8_t* dst = res_x_ptr + (size_t)x_slot * 32768u + (size_t)r * 8192u + (size_t)qt * 512u;
+  const __m512i vflip = _mm512_set1_epi8((char)0x80);
+  const __m512i vz    = _mm512_setzero_si512();
+  __m512i rr[8];
+  for (int m = 0; m < B; ++m)
+    rr[m] = _mm512_xor_si512(_mm512_loadu_si512((const void*)(x_u8_base + (size_t)m * row_stride + (size_t)io_off)), vflip);
+  for (int m = B; m < 8; ++m) rr[m] = vz;
+  __m512i t0 = _mm512_unpacklo_epi64(rr[0], rr[1]), t1 = _mm512_unpackhi_epi64(rr[0], rr[1]);
+  __m512i t2 = _mm512_unpacklo_epi64(rr[2], rr[3]), t3 = _mm512_unpackhi_epi64(rr[2], rr[3]);
+  __m512i t4 = _mm512_unpacklo_epi64(rr[4], rr[5]), t5 = _mm512_unpackhi_epi64(rr[4], rr[5]);
+  __m512i t6 = _mm512_unpacklo_epi64(rr[6], rr[7]), t7 = _mm512_unpackhi_epi64(rr[6], rr[7]);
+  __m512i u0 = _mm512_shuffle_i64x2(t0, t2, 0x88), u1 = _mm512_shuffle_i64x2(t1, t3, 0x88);
+  __m512i u2 = _mm512_shuffle_i64x2(t0, t2, 0xDD), u3 = _mm512_shuffle_i64x2(t1, t3, 0xDD);
+  __m512i u4 = _mm512_shuffle_i64x2(t4, t6, 0x88), u5 = _mm512_shuffle_i64x2(t5, t7, 0x88);
+  __m512i u6 = _mm512_shuffle_i64x2(t4, t6, 0xDD), u7 = _mm512_shuffle_i64x2(t5, t7, 0xDD);
+  _mm512_stream_si512((__m512i*)(dst + 0 * 64u), _mm512_shuffle_i64x2(u0, u4, 0x88));
+  _mm512_stream_si512((__m512i*)(dst + 1 * 64u), _mm512_shuffle_i64x2(u1, u5, 0x88));
+  _mm512_stream_si512((__m512i*)(dst + 2 * 64u), _mm512_shuffle_i64x2(u2, u6, 0x88));
+  _mm512_stream_si512((__m512i*)(dst + 3 * 64u), _mm512_shuffle_i64x2(u3, u7, 0x88));
+  _mm512_stream_si512((__m512i*)(dst + 4 * 64u), _mm512_shuffle_i64x2(u0, u4, 0xDD));
+  _mm512_stream_si512((__m512i*)(dst + 5 * 64u), _mm512_shuffle_i64x2(u1, u5, 0xDD));
+  _mm512_stream_si512((__m512i*)(dst + 6 * 64u), _mm512_shuffle_i64x2(u2, u6, 0xDD));
+  _mm512_stream_si512((__m512i*)(dst + 7 * 64u), _mm512_shuffle_i64x2(u3, u7, 0xDD));
 }
 
 static inline void q4_res_pack_tile_mb_u8_stride(
@@ -9592,8 +9710,11 @@ static inline void q4_pick_pf_out_split(
 ) {
   int n_npu = L->out_proj.N;
   void* pf_k = L->out_proj.pf_exec;
-  int out_n = e->pf_out_n;
-  if (out_n == 0) out_n = (e->pf_ref_m >= 256) ? 2048 : 1024;
+  int out_n = (!L->is_qsa && e->pf_gdn_out_n > 0) ? e->pf_gdn_out_n : e->pf_out_n;
+  if (out_n == 0) {
+    if (!L->is_qsa && e->dense_bpw == 5 && e->pf_ref_m >= 4096) out_n = 1024;
+    else out_n = (e->pf_ref_m >= 256) ? 2048 : 1024;
+  }
   if (out_n == 1024 && e->pf_1024x4096 != NULL && L->out_proj.N == 2048 && L->out_proj.K == 4096 && L->out_proj.wsum != NULL) {
     n_npu = 1024;
     pf_k = e->pf_1024x4096;
@@ -13076,6 +13197,267 @@ static void q4_res_moe_tail_steal(
 }
 
 // =========================================================================
+// Coalesced Multi-Slice (nsl=1..4 -> 8..32 tok/cmd) Zero-Copy NPU Prefill MoE
+// Uses resident_so4_pf_moe.xdna (4x fewer weight reads & SO4 dequants vs M=8),
+// L1D-hot AVX-512 8x8 transpose packing, and zero-yo_loc 16 KiB 4-lock scatter!
+// =========================================================================
+static inline void q4_res_pf_batch_pop_pack_x13(
+    const q4_engine_t* e, const q4_layer_t* L,
+    const float* x_in, const uint16_t* x_fp16, int use_fp16,
+    q4_moe_item_t* items, volatile uint8_t* q_lock, int* q_head, int* q_tail,
+    int max_cc, const int* tok_list, uint8_t* res_x_ptr, int bank, q4_res_batch_t* b
+) {
+  b->n_ex = 0; b->n_sl = 0; b->tot_tok = 0;
+  while (__atomic_test_and_set(q_lock, __ATOMIC_ACQUIRE)) _mm_pause();
+  int rem_q = *q_tail - *q_head;
+  int max_sl = (rem_q > 12) ? 8 : ((rem_q > 5) ? 4 : ((rem_q > 2) ? 2 : 0));
+  while (*q_tail > *q_head && b->n_sl < max_sl && b->n_ex < 8) {
+    int idx = *q_tail - 1;
+    int cc = items[idx].cc;
+    if (cc <= 0) { (*q_tail)--; continue; }
+    if (cc > max_cc) break;
+    int rem_sl = max_sl - b->n_sl;
+    int cap_tok = rem_sl * 8;
+    if (b->tot_tok + cap_tok > 64) cap_tok = 64 - b->tot_tok;
+    if (cap_tok <= 0) break;
+    int take = cc;
+    int base_take = items[idx].base;
+    if (cc > cap_tok) {
+      if (cap_tok < 32) break;
+      take = (cap_tok >= 64) ? 64 : 32;
+      items[idx].cc -= take;
+      base_take = items[idx].base + items[idx].cc;
+    } else {
+      (*q_tail)--;
+    }
+    int nsl = (take + 7) >> 3;
+    int k = b->n_ex++;
+    b->ex[k]      = items[idx].ex;
+    b->base[k]    = base_take;
+    b->cc[k]      = take;
+    b->sl0[k]     = b->n_sl;
+    b->nsl[k]     = nsl;
+    b->tok_off[k] = b->tot_tok;
+    b->n_sl      += nsl;
+    b->tot_tok   += take;
+  }
+  __atomic_clear(q_lock, __ATOMIC_RELEASE);
+  if (b->n_ex == 0) return;
+
+  uint8_t x13_s[8][Q4_H] __attribute__((aligned(64)));
+  const int slot_base = bank * 8;
+  for (int k = 0; k < b->n_ex; ++k) {
+    const float* su13 = L->moe_scales + (size_t)b->ex[k] * Q4_MOE_SC_F;
+    int base = b->base[k], cc = b->cc[k], toff = b->tok_off[k];
+    for (int s = 0; s < b->nsl[k]; ++s) {
+      int c0 = s * 8, cc_s = cc - c0; if (cc_s > 8) cc_s = 8;
+      if (use_fp16) {
+        for (int i = 0; i < cc_s; ++i) {
+          const uint16_t* cur_x = x_fp16 + (size_t)tok_list[base + c0 + i] * Q4_H;
+          const uint16_t* nxt_x = (i + 1 < cc_s) ? (x_fp16 + (size_t)tok_list[base + c0 + i + 1] * Q4_H) : NULL;
+          q4_quant_x_vnni_1_fp16_pf(e, cur_x, nxt_x, su13, Q4_H, &b->sx[toff + c0 + i], x13_s[i]);
+        }
+      } else {
+        for (int i = 0; i < cc_s; ++i) {
+          const float* cur_x = x_in + (size_t)tok_list[base + c0 + i] * Q4_H;
+          const float* nxt_x = (i + 1 < cc_s) ? (x_in + (size_t)tok_list[base + c0 + i + 1] * Q4_H) : NULL;
+          q4_quant_x_vnni_1_pf(e, cur_x, nxt_x, su13, Q4_H, &b->sx[toff + c0 + i], x13_s[i]);
+        }
+      }
+      int xslot = slot_base + b->sl0[k] + s;
+      for (int io = 0; io < 32; ++io)
+        q4_res_pack_tile_mb_u8_stride_avx512(res_x_ptr, xslot, e->kt_map_2048[io], 3, &x13_s[0][0], Q4_H, io * 64, cc_s);
+    }
+  }
+  _mm_sfence();
+}
+
+static inline void q4_res_pf_batch_fire_w13(
+    q4_engine_t* e, size_t l_base, uint32_t w_sel_m, int bank, const q4_res_batch_t* b
+) {
+  const int slot_base = bank * 8;
+  const int yp_base = bank * 16;
+  int rem_cmd = 0;
+  for (int k = 0; k < b->n_ex; ++k) rem_cmd += (b->nsl[k] + 3) >> 2;
+  for (int k = 0; k < b->n_ex; ++k) {
+    size_t woff13 = l_base + (size_t)b->ex[k] * Q4_MOE_STRIDE;
+    for (int s0 = 0; s0 < b->nsl[k]; s0 += 4) {
+      int nsl_c = b->nsl[k] - s0; if (nsl_c > 4) nsl_c = 4;
+      --rem_cmd;
+      int sl = b->sl0[k] + s0;
+      uint32_t g = ++e->res_gen;
+      q4_res_pf_moe_write_slot(e, g, 1u, woff13, (size_t)Q4_MOE_W13_B, 0u, 2u,
+                               (uint32_t)(slot_base + sl), (uint32_t)nsl_c,
+                               (uint32_t)(yp_base + sl * 2), w_sel_m, (rem_cmd == 0) ? 1u : 0u);
+    }
+  }
+  _mm_sfence();
+}
+
+static inline void q4_res_pf_batch_w13_swiglu_pack_x2(
+    const q4_engine_t* e, const q4_layer_t* L,
+    uint8_t* y_res_u8, const int32_t* y_res_raw,
+    uint8_t* res_x_ptr, int bank, q4_res_batch_t* b
+) {
+  float gu8[8][Q4_MOE_W13_N + 16] __attribute__((aligned(64)));
+  uint8_t x2_s[8][Q4_I_MOE] __attribute__((aligned(64)));
+  const int slot_base = bank * 8;
+  const int yp_base = bank * 16;
+  for (int sl = 0; sl < b->n_sl; ++sl) {
+    int ypo = yp_base + sl * 2;
+    for (int b128 = 0; b128 < 8; ++b128) q4_res_inv_b128(y_res_u8, (ypo << 2) + b128);
+  }
+  _mm_mfence();
+  for (int k = 0; k < b->n_ex; ++k) {
+    const float* sc   = L->moe_scales + (size_t)b->ex[k] * Q4_MOE_SC_F;
+    const float* sv13 = sc + Q4_H;
+    const float* rs13 = sv13 + Q4_MOE_W13_N;
+    const float* su2  = rs13 + Q4_MOE_W13_N;
+    int cc = b->cc[k], toff = b->tok_off[k];
+    for (int s = 0; s < b->nsl[k]; ++s) {
+      int c0 = s * 8, cc_s = cc - c0; if (cc_s > 8) cc_s = 8;
+      int sl = b->sl0[k] + s;
+      int ypo = yp_base + sl * 2;
+      for (int b128 = 0; b128 < 8; ++b128)
+        q4_res_epilogue_b128_mb_dst(y_res_raw, ypo, rs13, sv13, b128, b->sx + toff + c0, cc_s,
+                                    &gu8[0][0] + b128 * 128, Q4_MOE_W13_N + 16);
+      for (int i = 0; i < cc_s; ++i)
+        q4_swiglu_quant_x2_512(e, gu8[i], su2, &b->sx[toff + c0 + i], x2_s[i]);
+      int xslot = slot_base + sl;
+      for (int io = 0; io < 8; ++io)
+        q4_res_pack_tile_mb_u8_stride_avx512(res_x_ptr, xslot, e->kt_map_512[io], 1, &x2_s[0][0], Q4_I_MOE, io * 64, cc_s);
+    }
+  }
+  _mm_sfence();
+}
+
+static inline void q4_res_pf_batch_fire_w2(
+    q4_engine_t* e, size_t l_base, uint32_t w_sel_m, int bank, const q4_res_batch_t* b
+) {
+  const int slot_base = bank * 8;
+  const int yp_base = 32 + bank * 32;
+  int rem_cmd = 0;
+  for (int k = 0; k < b->n_ex; ++k) rem_cmd += (b->nsl[k] + 3) >> 2;
+  for (int k = 0; k < b->n_ex; ++k) {
+    size_t woff2 = l_base + (size_t)b->ex[k] * Q4_MOE_STRIDE + Q4_MOE_W13_B;
+    for (int s0 = 0; s0 < b->nsl[k]; s0 += 4) {
+      int nsl_c = b->nsl[k] - s0; if (nsl_c > 4) nsl_c = 4;
+      --rem_cmd;
+      int sl = b->sl0[k] + s0;
+      uint32_t g = ++e->res_gen;
+      q4_res_pf_moe_write_slot(e, g, 2u, woff2, (size_t)Q4_MOE_W2_B, 0u, 4u,
+                               (uint32_t)(slot_base + sl), (uint32_t)nsl_c,
+                               (uint32_t)(yp_base + sl * 4), w_sel_m, (rem_cmd == 0) ? 1u : 0u);
+    }
+  }
+  _mm_sfence();
+}
+
+static inline void q4_res_pf_batch_w2_scatter(
+    const q4_layer_t* L, uint8_t* y_res_u8, const int32_t* y_res_raw,
+    const int* tok_list, const float* w_list, q4_tok_lock_t* tok_locks, int lock_stride,
+    float* y_out, int bank, const q4_res_batch_t* b
+) {
+  float gbuf[8][512] __attribute__((aligned(64)));
+  const int yp_base = 32 + bank * 32;
+  for (int sl = 0; sl < b->n_sl; ++sl) {
+    int ypo = yp_base + sl * 4;
+    for (int b128 = 0; b128 < 16; ++b128) q4_res_inv_b128(y_res_u8, (ypo << 2) + b128);
+  }
+  _mm_mfence();
+  for (int k = 0; k < b->n_ex; ++k) {
+    const float* sc  = L->moe_scales + (size_t)b->ex[k] * Q4_MOE_SC_F;
+    const float* sv2 = sc + Q4_H + 2 * Q4_MOE_W13_N + Q4_I_MOE;
+    const float* rs2 = sv2 + Q4_H;
+    int base = b->base[k], cc = b->cc[k], toff = b->tok_off[k];
+    for (int s = 0; s < b->nsl[k]; ++s) {
+      int c0 = s * 8, cc_s = cc - c0; if (cc_s > 8) cc_s = 8;
+      int sl = b->sl0[k] + s;
+      int ypo = yp_base + sl * 4;
+      int tids[8]; float tws[8];
+      for (int i = 0; i < cc_s; ++i) { tids[i] = tok_list[base + c0 + i]; tws[i] = w_list[base + c0 + i]; }
+      for (int g = 0; g < 4; ++g) {
+        int g_off = g * 512, b0 = g * 4;
+        for (int db = 0; db < 4; ++db)
+          q4_res_epilogue_b128_mb_dst(y_res_raw, ypo, rs2, sv2, b0 + db, b->sx + toff + c0, cc_s,
+                                      &gbuf[0][0] + db * 128, 512);
+        if (cc_s > 0) {
+          const char* pf0 = (const char*)(y_out + (size_t)tids[0] * Q4_H + g_off);
+          for (int po = 0; po < 512; po += 64) _mm_prefetch(pf0 + po, _MM_HINT_T0);
+        }
+        q4_tok_lock_t* lk_row = (tok_locks && lock_stride > 0) ? (tok_locks + (size_t)g * (size_t)lock_stride) : tok_locks;
+        for (int i = 0; i < cc_s; ++i) {
+          if (i + 1 < cc_s) {
+            const char* pfn = (const char*)(y_out + (size_t)tids[i + 1] * Q4_H + g_off);
+            for (int po = 0; po < 512; po += 64) _mm_prefetch(pfn + po, _MM_HINT_T0);
+          }
+          int m = tids[i];
+          __m512 vw = _mm512_set1_ps(tws[i]);
+          const float* yi = gbuf[i];
+          float* dst = y_out + (size_t)m * Q4_H + g_off;
+          if (lk_row) {
+            q4_tok_lock_t* lk = lk_row + m;
+            while (__atomic_test_and_set(&lk->lock, __ATOMIC_ACQUIRE)) _mm_pause();
+            for (int j = 0; j < 512; j += 16)
+              _mm512_storeu_ps(dst + j, _mm512_fmadd_ps(vw, _mm512_load_ps(yi + j), _mm512_loadu_ps(dst + j)));
+            __atomic_clear(&lk->lock, __ATOMIC_RELEASE);
+          } else {
+            for (int j = 0; j < 512; j += 16)
+              _mm512_storeu_ps(dst + j, _mm512_fmadd_ps(vw, _mm512_load_ps(yi + j), _mm512_loadu_ps(dst + j)));
+          }
+        }
+      }
+    }
+  }
+}
+
+static void q4_res_pf_moe_steal(
+    q4_engine_t* e, const q4_layer_t* L, int layer_idx,
+    const float* x_in, const uint16_t* x_fp16, int use_fp16,
+    q4_moe_item_t* items, volatile uint8_t* q_lock, int* q_head, int* q_tail,
+    int max_cc, const int* tok_list, const float* w_list,
+    q4_tok_lock_t* tok_locks, int lock_stride, float* y_out
+) {
+  uint8_t* res_x_ptr = (uint8_t*)xdna_buf_ptr(e->res_x_bo);
+  uint8_t* y_res_u8  = (uint8_t*)xdna_buf_ptr(e->y_dec);
+  const int32_t* y_res_raw = (const int32_t*)y_res_u8;
+  const uint32_t w_sel_m = (uint32_t)(1 + layer_idx / 7);
+  const size_t l_base = (size_t)(layer_idx % 7) * (size_t)Q4_N_EXPERTS * Q4_MOE_STRIDE;
+
+  q4_res_batch_t ba, bb;
+  q4_res_pf_batch_pop_pack_x13(e, L, x_in, x_fp16, use_fp16, items, q_lock, q_head, q_tail,
+                               max_cc, tok_list, res_x_ptr, 0, &ba);
+  if (ba.n_ex == 0) return;
+  q4_res_pf_batch_fire_w13(e, l_base, w_sel_m, 0, &ba);
+
+  while (ba.n_ex > 0) {
+    q4_res_pf_batch_pop_pack_x13(e, L, x_in, x_fp16, use_fp16, items, q_lock, q_head, q_tail,
+                                 max_cc, tok_list, res_x_ptr, 1, &bb);
+    q4_res_wait(e);
+    if (bb.n_ex > 0) q4_res_pf_batch_fire_w13(e, l_base, w_sel_m, 1, &bb);
+
+    q4_res_pf_batch_w13_swiglu_pack_x2(e, L, y_res_u8, y_res_raw, res_x_ptr, 0, &ba);
+    if (bb.n_ex > 0) q4_res_wait(e);
+    q4_res_pf_batch_fire_w2(e, l_base, w_sel_m, 0, &ba);
+
+    if (bb.n_ex > 0)
+      q4_res_pf_batch_w13_swiglu_pack_x2(e, L, y_res_u8, y_res_raw, res_x_ptr, 1, &bb);
+    q4_res_wait(e);
+    if (bb.n_ex > 0) q4_res_pf_batch_fire_w2(e, l_base, w_sel_m, 1, &bb);
+
+    q4_res_pf_batch_w2_scatter(L, y_res_u8, y_res_raw, tok_list, w_list, tok_locks, lock_stride, y_out, 0, &ba);
+    if (bb.n_ex == 0) break;
+
+    q4_res_pf_batch_pop_pack_x13(e, L, x_in, x_fp16, use_fp16, items, q_lock, q_head, q_tail,
+                                 max_cc, tok_list, res_x_ptr, 0, &ba);
+    q4_res_wait(e);
+    if (ba.n_ex > 0) q4_res_pf_batch_fire_w13(e, l_base, w_sel_m, 0, &ba);
+
+    q4_res_pf_batch_w2_scatter(L, y_res_u8, y_res_raw, tok_list, w_list, tok_locks, lock_stride, y_out, 1, &bb);
+  }
+}
+
+// =========================================================================
 // Wave 38B: Double-Buffered i8_pf512 32-Core NPU Head-Steal for Hot Routed Experts!
 // Zero extra RAM: reuses w_pf_buf_sh (2 MiB, W13) + w_pf_buf_b (8 MiB, W2) + x_pf_buf + y_pf_buf!
 // Overlaps cur.W2 dequant behind NPU cur.W13, and nxt.W13 dequant + nxt.X13 quant behind NPU cur.W2!
@@ -13125,7 +13507,7 @@ static void q4_pf_moe_head_steal(
     q4_engine_t* e, const q4_layer_t* L,
     const float* x_in, const uint16_t* x_fp16, int use_fp16,
     const q4_moe_item_t* items, volatile uint8_t* q_lock, int* q_head, int* q_tail,
-    int min_cc, const int* tok_list, const float* w_list, q4_tok_lock_t* tok_locks,
+    int min_cc, const int* tok_list, const float* w_list, q4_tok_lock_t* tok_locks, int lock_stride,
     uint8_t* x13_u8, float* yo_loc, float* y_out,
     int has_pre, q4_moe_item_t pre_item, float* sx13_pre, int pre_xq_stride
 ) {
@@ -13244,16 +13626,35 @@ static void q4_pf_moe_head_steal(
             }
           }
         }
-        for (int li = 0; li < cnt16; ++li) {
-          int idx_t = cur.base + tm_base + li;
-          int m = tok_list[idx_t];
-          __m512 vw = _mm512_set1_ps(w_list[idx_t]);
-          const float* yi = yo_loc + (size_t)li * (Q4_H + 16);
-          float* dst = y_out + (size_t)m * Q4_H;
-          while (__atomic_test_and_set(&tok_locks[m].lock, __ATOMIC_ACQUIRE)) _mm_pause();
-          for (int j = 0; j < Q4_H; j += 16)
-            _mm512_storeu_ps(dst + j, _mm512_fmadd_ps(vw, _mm512_load_ps(yi + j), _mm512_loadu_ps(dst + j)));
-          __atomic_clear(&tok_locks[m].lock, __ATOMIC_RELEASE);
+        if (lock_stride > 0) {
+          for (int g = 0; g < 4; ++g) {
+            int g_off = g * 512;
+            q4_tok_lock_t* lk_row = tok_locks + (size_t)g * (size_t)lock_stride;
+            for (int li = 0; li < cnt16; ++li) {
+              int idx_t = cur.base + tm_base + li;
+              int m = tok_list[idx_t];
+              __m512 vw = _mm512_set1_ps(w_list[idx_t]);
+              const float* yi = yo_loc + (size_t)li * (Q4_H + 16) + g_off;
+              float* dst = y_out + (size_t)m * Q4_H + g_off;
+              q4_tok_lock_t* lk = lk_row + m;
+              while (__atomic_test_and_set(&lk->lock, __ATOMIC_ACQUIRE)) _mm_pause();
+              for (int j = 0; j < 512; j += 16)
+                _mm512_storeu_ps(dst + j, _mm512_fmadd_ps(vw, _mm512_load_ps(yi + j), _mm512_loadu_ps(dst + j)));
+              __atomic_clear(&lk->lock, __ATOMIC_RELEASE);
+            }
+          }
+        } else {
+          for (int li = 0; li < cnt16; ++li) {
+            int idx_t = cur.base + tm_base + li;
+            int m = tok_list[idx_t];
+            __m512 vw = _mm512_set1_ps(w_list[idx_t]);
+            const float* yi = yo_loc + (size_t)li * (Q4_H + 16);
+            float* dst = y_out + (size_t)m * Q4_H;
+            while (__atomic_test_and_set(&tok_locks[m].lock, __ATOMIC_ACQUIRE)) _mm_pause();
+            for (int j = 0; j < Q4_H; j += 16)
+              _mm512_storeu_ps(dst + j, _mm512_fmadd_ps(vw, _mm512_load_ps(yi + j), _mm512_loadu_ps(dst + j)));
+            __atomic_clear(&tok_locks[m].lock, __ATOMIC_RELEASE);
+          }
         }
       }
     }
@@ -14382,7 +14783,7 @@ static void q4_run_moe(q4_engine_t* e, const q4_layer_t* L, const float* x_in, i
         }
         if (use_npu_head_dec) {
           q4_pf_moe_head_steal(e, L, x_in, NULL, 0, items, &q_lock, &q_head, &q_tail,
-                               head_min_cc, tok_list, w_list, tok_locks, x13_u8, yo_loc, y_out,
+                               head_min_cc, tok_list, w_list, tok_locks, 0, x13_u8, yo_loc, y_out,
                                head_has_pre, head_pre_item, head_pre_sx, head_pre_xs);
         }
         if (use_npu_moe_dec) {
@@ -14718,12 +15119,12 @@ static void q4_run_moe_lo(q4_engine_t* e, const q4_layer_t* L, const float* x_in
     }
   }
 
-  // Wave 29A + 35D-2: Adaptive Hot-Expert Sub-Chunk Work Queue
+  // Adaptive Hot-Expert Sub-Chunk Work Queue (256 @ M<4096, 448 @ M>=4096 for lower weight amp & fuller i8_pf512 chunks)
   struct { int ex, c0, cc; } work[2048];
   int n_work = 0;
-  int avg_c = (M * Q4_TOP_K) / Q4_N_EXPERTS;
-  int sub_lim = (e->moe_lo_sub_tgt > 0) ? e->moe_lo_sub_tgt : ((avg_c * 2 > 160) ? (avg_c * 2) : 160);
-  int sub_tgt = (e->moe_lo_sub_tgt > 0) ? e->moe_lo_sub_tgt : ((sub_lim > 160) ? 192 : 128);
+  int eff_sub = (e->moe_lo_sub_tgt > 0) ? e->moe_lo_sub_tgt : ((M >= 4096) ? 448 : 256);
+  int sub_lim = eff_sub;
+  int sub_tgt = eff_sub;
   for (int ex = 0; ex < Q4_N_EXPERTS; ++ex) {
     int c = counts[ex];
     if (c <= 0) continue;
@@ -14763,12 +15164,14 @@ static void q4_run_moe_lo(q4_engine_t* e, const q4_layer_t* L, const float* x_in
     int q_head = 0, q_tail = n_work;
     const int layer_idx = (int)(L - e->layers);
     const int lo_max_cc = e->npu_moe_pf_min_cc;
-    const int head_min_cc = e->npu_moe_pf_head_min_cc;
+    const int head_min_cc = (e->npu_moe_pf_head_min_cc >= 0) ? e->npu_moe_pf_head_min_cc : ((M >= 4096) ? 256 : 0);
     const int use_npu_head_lo = (n_work > 0 && !e->use_so4_pf && L->sh_w13.pf_exec && L->sh_w2.pf_exec &&
                                  head_min_cc > 0 && items[0].cc >= head_min_cc && items[0].cc <= 512);
-    const int use_npu_moe_lo = (n_work > 0 && e->has_bo_moe && e->res_dec_enabled &&
-                                e->res_dec_moe_exec && lo_max_cc > 0 && items[n_work - 1].cc <= lo_max_cc);
-    const int use_4lock = (!use_npu_head_lo); // Wave 48C: 4-way striped W2 locks active alongside NPU tail-steal!
+    const int use_pf_moe_lo = (n_work > 0 && M >= 1024 && e->has_bo_moe && e->res_dec_enabled &&
+                               e->npu_pf_moe_mode > 0 && e->res_pf_moe_exec != NULL);
+    const int use_npu_moe_lo = use_pf_moe_lo || (n_work > 0 && e->has_bo_moe && e->res_dec_enabled &&
+                               e->res_dec_moe_exec && lo_max_cc > 0 && items[n_work - 1].cc <= lo_max_cc);
+    const int use_4lock = 1; // 4-way striped W2 locks stay active for BOTH i8_pf512 head-steal and resident tail-steal!
     if (use_4lock) {
       for (int g = 0; g < 4; ++g)
         for (int m = 0; m < M; ++m) tok_locks_g[g][m].lock = 0;
@@ -14848,9 +15251,9 @@ static void q4_run_moe_lo(q4_engine_t* e, const q4_layer_t* L, const float* x_in
             if (!use_npu_head_lo && use_npu_moe_lo && (c0 + mc >= M) && !got_res) {
               int has_small = 0;
               while (__atomic_test_and_set(&q_lock, __ATOMIC_ACQUIRE)) _mm_pause();
-              has_small = (q_tail > q_head && items[q_tail - 1].cc <= lo_max_cc);
+              has_small = (q_tail > q_head && items[q_tail - 1].cc <= (use_pf_moe_lo ? e->npu_pf_moe_max_cc : lo_max_cc));
               __atomic_clear(&q_lock, __ATOMIC_RELEASE);
-              if (has_small) got_res = q4_res_epoch_begin(e);
+              if (has_small) got_res = use_pf_moe_lo ? q4_res_pf_moe_epoch_begin(e) : q4_res_epoch_begin(e);
             }
             // Wave 29A: L2-resident 16-tok unpack + fused sh_gate FMA directly into y_out (ZERO 4 MiB sc_sh_out DRAM roundtrip!)
             const int16_t* y_raw = (const int16_t*)xdna_buf_ptr(e->y_pf_buf);
@@ -14985,26 +15388,33 @@ static void q4_run_moe_lo(q4_engine_t* e, const q4_layer_t* L, const float* x_in
         }
       }
 
-      // Wave 38B: tid=0 double-buffered i8_pf512 32-core NPU head-steal on hot routed experts (cc >= head_min_cc)!
+      // Wave 38B: tid=0 double-buffered i8_pf512 32-core NPU head-steal on hot routed experts (4-lock active!)
       if (tid == 0 && use_npu_head_lo) {
         q4_pf_moe_head_steal(e, L, x_in, e->sc_xbf16, use_fp16_xin, items, &q_lock, &q_head, &q_tail,
-                             head_min_cc, tok_list, w_list, tok_locks, x13_u8, yo_loc, y_out,
+                             head_min_cc, tok_list, w_list, use_4lock ? &tok_locks_g[0][0] : tok_locks,
+                             use_4lock ? Q4_MAX_LO_M : 0, x13_u8, yo_loc, y_out,
                              head_has_pre, head_pre_item, head_pre_sx, head_pre_xs);
       }
 
-      // Wave 34C v2: tid=0 double-ended ping-pong NPU tail-steal on cold experts (cc <= lo_max_cc)!
+      // Coalesced nsl=1..4 NPU prefill MoE (resident_so4_pf_moe) or legacy M=8 tail-steal on remaining cold/medium experts!
       if (tid == 0 && use_npu_moe_lo) {
         if (!got_res) {
           int has_small = 0;
           while (__atomic_test_and_set(&q_lock, __ATOMIC_ACQUIRE)) _mm_pause();
-          has_small = (q_tail > q_head && items[q_tail - 1].cc <= lo_max_cc);
+          has_small = (q_tail > q_head && items[q_tail - 1].cc <= (use_pf_moe_lo ? e->npu_pf_moe_max_cc : lo_max_cc));
           __atomic_clear(&q_lock, __ATOMIC_RELEASE);
-          if (has_small) got_res = q4_res_epoch_begin(e);
+          if (has_small) got_res = use_pf_moe_lo ? q4_res_pf_moe_epoch_begin(e) : q4_res_epoch_begin(e);
         }
         if (got_res) {
-          q4_res_moe_tail_steal(e, L, layer_idx, x_in, e->sc_xbf16, use_fp16_xin, items, &q_lock, &q_head, &q_tail,
-                                lo_max_cc, tok_list, w_list, use_4lock ? &tok_locks_g[0][0] : tok_locks,
-                                use_4lock ? Q4_MAX_LO_M : 0, x13_u8, x2_u8, gu_loc, yo_loc, y_out);
+          if (use_pf_moe_lo) {
+            q4_res_pf_moe_steal(e, L, layer_idx, x_in, e->sc_xbf16, use_fp16_xin, items, &q_lock, &q_head, &q_tail,
+                                e->npu_pf_moe_max_cc, tok_list, w_list,
+                                use_4lock ? &tok_locks_g[0][0] : tok_locks, use_4lock ? Q4_MAX_LO_M : 0, y_out);
+          } else {
+            q4_res_moe_tail_steal(e, L, layer_idx, x_in, e->sc_xbf16, use_fp16_xin, items, &q_lock, &q_head, &q_tail,
+                                  lo_max_cc, tok_list, w_list, use_4lock ? &tok_locks_g[0][0] : tok_locks,
+                                  use_4lock ? Q4_MAX_LO_M : 0, x13_u8, x2_u8, gu_loc, yo_loc, y_out);
+          }
           q4_res_epoch_end(e);
         }
       }
@@ -15577,6 +15987,10 @@ q4_engine_t* q4_engine_create(
   e->dec_lm_split    = q4_load_kernel(e->ctx, kernel_dir, "so4_dec32_81920x2048_s244");
   e->res_dec_exec     = q4_load_kernel(e->ctx, kernel_dir, "resident_so4_dec32");
   e->res_dec_moe_exec = q4_load_kernel(e->ctx, kernel_dir, "resident_so4_dec32_moe");
+  e->res_pf_moe_exec  = q4_load_kernel(e->ctx, kernel_dir, "resident_so4_pf_moe");
+  e->npu_pf_moe_mode  = (e->res_pf_moe_exec != NULL) ? 1 : 0;
+  e->npu_pf_moe_max_cc = 256;
+  e->pf_gdn_out_n     = 0;
   e->res_dec_enabled  = (e->res_dec_exec != NULL || e->res_dec_moe_exec != NULL) ? 1 : 0;
   e->res_gdn_in_np    = 5;   // Wave 59: post-barrier-free Zen 5 crossover (5 vs 8 -> -0.48ms/tok combined, 60.3+ t/s B=1, 0.000e+00!)
   e->res_qsa_in_np    = 3;   // Wave 59: post-barrier-free Zen 5 crossover (3 vs 6 -> -0.24ms QSAl, 0.000e+00!)
@@ -15591,7 +16005,14 @@ q4_engine_t* q4_engine_create(
   e->mtp_lm_np        = 0;
   e->npu_moe_pf_min_cc     = 64; // Wave 48C: raised 32->64 for zero-copy ping-pong res_dec_moe tail-steal in q4_run_moe_lo (-3.8ms PF2048, -6.9ms PF3584)
   e->npu_moe_pf_dec_min_cc = 32; // Wave 48C: raised 16->32 for zero-copy ping-pong res_dec_moe tail-steal in q4_run_moe (-0.5ms PF512)
-  e->npu_moe_pf_head_min_cc = 0; // Wave 38B silicon-verified: i8_pf512 14.4 MiB/ex DRAM amp loses to Zen 5 VNNI (keep 0!)
+  e->npu_moe_pf_head_min_cc = -1; // -1=auto: i8_pf512 head-steal (cc>=256) w/ 4-lock at M>=4096, 0 at M<4096
+  {
+    const char* s;
+    if ((s = getenv("HTR_NPU_PF_MOE"))) e->npu_pf_moe_mode = (atoi(s) > 0 && e->res_pf_moe_exec) ? 1 : 0;
+    if ((s = getenv("HTR_NPU_PF_MOE_MAX_CC")) && atoi(s) > 0) e->npu_pf_moe_max_cc = atoi(s);
+    if ((s = getenv("HTR_NPU_PF_MOE_HEAD_MIN_CC"))) e->npu_moe_pf_head_min_cc = atoi(s);
+    if ((s = getenv("HTR_PF_GDN_OUT_N")) && atoi(s) > 0) e->pf_gdn_out_n = atoi(s);
+  }
   e->vnni_kt_chunk         = 8;  // Wave 39A: L1D K-tile chunk size for q4_l2_fused_b128 (tunable 4..32)
   e->hc_mc_cap             = 24; // Wave 35A: optimal 24-tok L2 tile (4 x 6x4, beat 30 on PF4096 & PF1683!)
   e->res_spf_enabled       = 1;  // Wave 35B+41A: 1-epoch resident hybrid short-prefill (M = 2..128)
@@ -15608,7 +16029,7 @@ q4_engine_t* q4_engine_create(
   e->ple_key_predeq        = 0;
   e->ple_macro_pipe        = 1;    // Wave 69A: async pipelined macro PLE + 1x key/val dequant reuse + L1.in_proj overlap
   e->moe_lo_opts           = 3;    // Wave 35D-2: bit0=anti-alias strides, bit1=direct-FMA W2 (beat bit2 on PF512 paired A/B)
-  e->moe_lo_sub_tgt        = 256;  // Wave 35D-2b: silicon-optimal L2-fit sub_tgt=256 (-26..-36 ms on PF1683/PF2048!)
+  e->moe_lo_sub_tgt        = 0;    // 0=auto (448 @ M>=4096 for lower weight amp + i8_pf512 head-steal, 256 @ M<4096)
 
   e->pf_1024x2048  = q4_load_kernel(e->ctx, kernel_dir, "i8_pf512_128_1024x2048");
   e->pf_2048x512   = q4_load_kernel(e->ctx, kernel_dir, "i8_pf512_128_2048x512");
@@ -28740,7 +29161,18 @@ void q4_engine_set_npu_moe_pf(q4_engine_t* e, int lo_max_cc, int dec_max_cc) {
 
 void q4_engine_set_npu_moe_pf_head(q4_engine_t* e, int head_min_cc) {
   if (!e) return;
-  if (head_min_cc >= 0 && head_min_cc <= 512) e->npu_moe_pf_head_min_cc = head_min_cc;
+  if (head_min_cc >= -1 && head_min_cc <= 512) e->npu_moe_pf_head_min_cc = head_min_cc;
+}
+
+void q4_engine_set_npu_pf_moe(q4_engine_t* e, int mode, int max_cc) {
+  if (!e) return;
+  if (mode >= 0) e->npu_pf_moe_mode = (mode > 0 && e->res_pf_moe_exec) ? 1 : 0;
+  if (max_cc > 0) e->npu_pf_moe_max_cc = max_cc;
+}
+
+void q4_engine_set_pf_gdn_out_n(q4_engine_t* e, int gdn_out_n) {
+  if (!e) return;
+  if (gdn_out_n == 0 || gdn_out_n == 1024 || gdn_out_n == 2048) e->pf_gdn_out_n = gdn_out_n;
 }
 
 void q4_engine_set_vnni_kt_chunk(q4_engine_t* e, int kt_chunk) {
@@ -29021,6 +29453,7 @@ void q4_engine_destroy(q4_engine_t* e) {
   if (e->res_dec_exec)     xdna_free_elf(e->res_dec_exec);
   if (e->res_dec_moe_exec) xdna_free_elf(e->res_dec_moe_exec);
   if (e->res_dec_k5bb_moe_exec) xdna_free_elf(e->res_dec_k5bb_moe_exec);
+  if (e->res_pf_moe_exec)       xdna_free_elf(e->res_pf_moe_exec);
   if (e->pf_1024x2048)    xdna_free_elf(e->pf_1024x2048);
   if (e->pf_2048x512)     xdna_free_elf(e->pf_2048x512);
   if (e->pf_2048x2048)    xdna_free_elf(e->pf_2048x2048);
