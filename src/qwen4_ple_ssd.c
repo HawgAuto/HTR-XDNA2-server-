@@ -262,6 +262,12 @@ typedef struct {
   const char *sc_ubuf;
   int64_t sc_rb;
   const uint16_t *sc_fp8g_lut;
+  // kind == 2: direct UMA-resident mmap gather (zero io_uring, zero LRU!)
+  const int64_t *uma_ids;
+  const uint8_t * const *uma_pmap;
+  int64_t uma_stride;
+  int uma_nparts;
+  int64_t uma_total_rows;
 } job_t;
 
 typedef struct {
@@ -417,6 +423,44 @@ static void run_part(int part) {
         const int r = read_rest(g_job.fds[i], g_job.out + g_job.outs[i],
                                 g_job.lens[i], g_job.offs[i], g_job.done0[k]);
         if (r) atomic_store_explicit(&g_err, r, memory_order_relaxed);
+      }
+    }
+  } else if (g_job.kind == 2) {
+    const int64_t *ids = g_job.uma_ids;
+    const uint8_t * const *pmap = g_job.uma_pmap;
+    const int64_t stride = g_job.uma_stride;
+    const int64_t rb = g_job.sc_rb;
+    const int64_t total_rows = g_job.uma_total_rows;
+    const int nparts = g_job.uma_nparts;
+    const uint16_t *lut = g_job.sc_fp8g_lut;
+    const int64_t out_rb = lut ? 256 : rb;
+    for (int64_t i = b; i < e; i++) {
+      if (i + 4 < e) {
+        int64_t pid = ids[i + 4];
+        if (pid >= 0 && pid < total_rows) {
+          int pp = (int)(pid / stride);
+          if (pp < nparts) {
+            const uint8_t *psrc = pmap[pp] + (pid - (int64_t)pp * stride) * rb;
+            __builtin_prefetch(psrc, 0, 0);
+            __builtin_prefetch(psrc + 64, 0, 0);
+          }
+        }
+      }
+      int64_t id = ids[i];
+      if (id < 0 || id >= total_rows) {
+        memset(g_job.out + i * out_rb, 0, (size_t)out_rb);
+        continue;
+      }
+      int pt = (int)(id / stride);
+      if (pt >= nparts) {
+        memset(g_job.out + i * out_rb, 0, (size_t)out_rb);
+        continue;
+      }
+      const uint8_t *src = pmap[pt] + (id - (int64_t)pt * stride) * rb;
+      if (lut) {
+        ple_dequant_fp8g_row_bf16(g_job.out + i * 256, (const char *)src, lut);
+      } else {
+        memcpy(g_job.out + i * rb, src, (size_t)rb);
       }
     }
   } else {
@@ -730,6 +774,18 @@ typedef struct qwen4_ple_ssd {
   float fp8g_scale;
   uint16_t fp8g_bf16_lut[256];
 
+  // UMA-resident read-only file mmap (HTR_PLE_UMA=1: zero SSD I/O, zero 2 GiB LRU anon RAM!)
+  int uma_active;
+  void *uma_maps[PLE_RC_PART_MAX];
+  size_t uma_map_lens[PLE_RC_PART_MAX];
+  int uma_n_maps;
+  const uint8_t *pmap[PLE_RC_PART_MAX];
+#ifndef _WIN32
+  pthread_t uma_warm_thr;
+  int uma_warm_started;
+  _Atomic int uma_warm_stop;
+#endif
+
   // Reusable ngram id scratch buffer
   int64_t *id_scratch;
   size_t id_scratch_cap;
@@ -863,6 +919,41 @@ static int rc_alloc_arena(qwen4_ple_ssd_t *c, uint64_t budget) {
 // -----------------------------------------------------------------------------
 // Public C API
 // -----------------------------------------------------------------------------
+
+#ifndef _WIN32
+static uint64_t ple_linux_mem_available_bytes(void) {
+  FILE *f = fopen("/proc/meminfo", "r");
+  if (!f) return 0;
+  char line[256];
+  uint64_t kb = 0;
+  while (fgets(line, sizeof(line), f)) {
+    if (strncmp(line, "MemAvailable:", 13) == 0) {
+      unsigned long long v = 0;
+      if (sscanf(line + 13, "%llu", &v) == 1) kb = (uint64_t)v;
+      break;
+    }
+  }
+  fclose(f);
+  return kb * 1024ULL;
+}
+
+static void *ple_uma_warm_fn(void *arg) {
+  qwen4_ple_ssd_t *c = (qwen4_ple_ssd_t *)arg;
+  const size_t step = 64ULL * 1024ULL * 1024ULL;
+  for (int i = 0; i < c->uma_n_maps; ++i) {
+    if (atomic_load_explicit(&c->uma_warm_stop, memory_order_acquire)) break;
+    uint8_t *base = (uint8_t *)c->uma_maps[i];
+    size_t len = c->uma_map_lens[i];
+    for (size_t off = 0; off < len; off += step) {
+      if (atomic_load_explicit(&c->uma_warm_stop, memory_order_acquire)) break;
+      size_t chunk = (len - off < step) ? (len - off) : step;
+      (void)madvise(base + off, chunk, MADV_WILLNEED);
+    }
+  }
+  return NULL;
+}
+#endif
+
 qwen4_ple_ssd_t *qwen4_ple_open(
     const char **shard_paths,
     const int64_t *base_offsets,
@@ -907,25 +998,96 @@ qwen4_ple_ssd_t *qwen4_ple_open(
     c->prows[i] = shard_rows[i];
   }
 
-  uint64_t budget = cache_bytes_override;
-  if (budget == UINT64_MAX) {
-    const char *e = getenv("HTR_PLE_ROW_CACHE_BYTES");
-    if (e && *e) {
-      budget = strtoull(e, NULL, 10);
-    } else {
-      budget = PLE_DEFAULT_CACHE_BYTES;
+#ifndef _WIN32
+  {
+    int want_uma = -1;
+    const char *ev = getenv("HTR_PLE_UMA");
+    if (ev && *ev) want_uma = (atoi(ev) != 0) ? 1 : 0;
+    if (want_uma < 0) {
+      // Auto-enable zero-I/O read-only UMA mmap for compact FP8G PLE (19.07 GiB) when >= 48 GiB RAM is free!
+      uint64_t avail = ple_linux_mem_available_bytes();
+      uint64_t need = (uint64_t)total_rows * (uint64_t)row_bytes;
+      if (row_bytes <= 128 && avail >= need + (28ULL << 30)) want_uma = 1;
+      else want_uma = 0;
+    }
+    if (want_uma) {
+      int ok = 1;
+      int unique_idx[PLE_RC_PART_MAX];
+      for (int i = 0; i < nparts && ok; ++i) {
+        int found = -1;
+        for (int j = 0; j < i; ++j) {
+          if (strcmp(shard_paths[i], shard_paths[j]) == 0) { found = unique_idx[j]; break; }
+        }
+        if (found >= 0) {
+          unique_idx[i] = found;
+          size_t end_off = (size_t)base_offsets[i] + (size_t)shard_rows[i] * (size_t)row_bytes;
+          if (end_off > c->uma_map_lens[found]) { ok = 0; break; }
+          c->pmap[i] = (const uint8_t *)c->uma_maps[found] + (size_t)base_offsets[i];
+        } else {
+          struct stat st;
+          if (fstat(c->pfd[i], &st) != 0 || st.st_size <= 0) { ok = 0; break; }
+          size_t mlen = (size_t)st.st_size;
+          void *addr = mmap(NULL, mlen, PROT_READ, MAP_SHARED, c->pfd[i], 0);
+          if (addr == MAP_FAILED) { ok = 0; break; }
+          (void)madvise(addr, mlen, MADV_RANDOM);
+          int mi = c->uma_n_maps++;
+          c->uma_maps[mi] = addr;
+          c->uma_map_lens[mi] = mlen;
+          unique_idx[i] = mi;
+          size_t end_off = (size_t)base_offsets[i] + (size_t)shard_rows[i] * (size_t)row_bytes;
+          if (end_off > mlen) { ok = 0; break; }
+          c->pmap[i] = (const uint8_t *)addr + (size_t)base_offsets[i];
+        }
+      }
+      if (ok) {
+        c->uma_active = 1;
+        c->stats[0] = 0;
+        c->stats[1] = (uint64_t)total_rows;
+        c->stats[2] = (uint64_t)total_rows;
+        c->stats[3] = 0;
+        atomic_init(&c->uma_warm_stop, 0);
+        if (pthread_create(&c->uma_warm_thr, NULL, ple_uma_warm_fn, c) == 0) {
+          c->uma_warm_started = 1;
+        }
+      } else {
+        for (int k = 0; k < c->uma_n_maps; ++k) munmap(c->uma_maps[k], c->uma_map_lens[k]);
+        c->uma_n_maps = 0;
+        c->uma_active = 0;
+      }
     }
   }
-  if (rc_alloc_arena(c, budget) != 0) {
-    for (int i = 0; i < nparts; i++) ple_file_close(c->pfd[i]);
-    free(c);
-    return NULL;
+#endif
+  if (!c->uma_active) {
+    uint64_t budget = cache_bytes_override;
+    if (budget == UINT64_MAX) {
+      const char *e = getenv("HTR_PLE_ROW_CACHE_BYTES");
+      if (e && *e) {
+        budget = strtoull(e, NULL, 10);
+      } else {
+        budget = PLE_DEFAULT_CACHE_BYTES;
+      }
+    }
+    if (rc_alloc_arena(c, budget) != 0) {
+      for (int i = 0; i < nparts; i++) ple_file_close(c->pfd[i]);
+      free(c);
+      return NULL;
+    }
   }
   return c;
 }
 
 void qwen4_ple_close(qwen4_ple_ssd_t *c) {
   if (!c) return;
+#ifndef _WIN32
+  if (c->uma_warm_started) {
+    atomic_store_explicit(&c->uma_warm_stop, 1, memory_order_release);
+    pthread_join(c->uma_warm_thr, NULL);
+    c->uma_warm_started = 0;
+  }
+  for (int i = 0; i < c->uma_n_maps; ++i) {
+    if (c->uma_maps[i]) munmap(c->uma_maps[i], c->uma_map_lens[i]);
+  }
+#endif
   for (int i = 0; i < c->nparts; i++) {
     ple_file_close(c->pfd[i]);
   }
@@ -975,6 +1137,64 @@ int qwen4_ple_gather_ids(
   if (n == 0) return 0;
   for (int64_t i = 0; i < n; i++) {
     if (ids[i] < 0 || ids[i] >= c->total_rows) return -3;
+  }
+
+  if (c->uma_active) {
+    const int64_t rb = c->row_bytes;
+    const int64_t stride = c->shard_stride;
+    const int64_t total_rows = c->total_rows;
+    const int nparts = c->nparts;
+    const uint16_t *lut = c->is_fp8g ? c->fp8g_bf16_lut : NULL;
+    const int64_t out_rb = lut ? 256 : rb;
+    c->stats[4]++;
+    c->stats[5] += (uint64_t)n;
+    c->stats[6] += (uint64_t)n;
+    if (n >= 256) {
+      pthread_mutex_lock(&g_mu);
+      int k_u = get_max_threads_cap() - 1;
+      if (k_u > 15) k_u = 15;
+      if (k_u > (int)(n / 64) - 1) k_u = (int)(n / 64) - 1;
+      if (k_u > 0) {
+        g_job.kind = 2;
+        g_job.out = out;
+        g_job.n = n;
+        g_job.sc_rb = rb;
+        g_job.sc_fp8g_lut = lut;
+        g_job.uma_ids = ids;
+        g_job.uma_pmap = c->pmap;
+        g_job.uma_stride = stride;
+        g_job.uma_nparts = nparts;
+        g_job.uma_total_rows = total_rows;
+        dispatch_pool(k_u);
+        pthread_mutex_unlock(&g_mu);
+        return 0;
+      }
+      pthread_mutex_unlock(&g_mu);
+    }
+    for (int64_t i = 0; i < n; ++i) {
+      if (i + 4 < n) {
+        int64_t pid = ids[i + 4];
+        int pp = (int)(pid / stride);
+        if (pp < nparts) {
+          const uint8_t *psrc = c->pmap[pp] + (pid - (int64_t)pp * stride) * rb;
+          __builtin_prefetch(psrc, 0, 0);
+          __builtin_prefetch(psrc + 64, 0, 0);
+        }
+      }
+      int64_t id = ids[i];
+      int pt = (int)(id / stride);
+      if (pt >= nparts) {
+        memset(out + i * out_rb, 0, (size_t)out_rb);
+        continue;
+      }
+      const uint8_t *src = c->pmap[pt] + (id - (int64_t)pt * stride) * rb;
+      if (lut) {
+        ple_dequant_fp8g_row_bf16(out + i * 256, (const char *)src, lut);
+      } else {
+        memcpy(out + i * rb, src, (size_t)rb);
+      }
+    }
+    return 0;
   }
 
   pthread_mutex_lock(&g_mu);
