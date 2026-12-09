@@ -123,7 +123,7 @@ extern void qwen4_ple_get_stats(const qwen4_ple_ssd_t* c, uint64_t out18[18]);
 #define Q4_RMS_EPS       1.0e-6f
 #define Q4_PF_SH_OUT     6
 #define Q4_MAX_CHUNK     512
-#define Q4_MAX_LO_M      4096
+#define Q4_MAX_LO_M      8192
 #define Q4_MAX_SLOTS     8
 #define Q4_MSPEC_MAX_SLOTS 4
 #define Q4_MTP_PEND_CAP  16
@@ -2787,6 +2787,11 @@ typedef struct {
   float*    vis_embeds;      // [vis_cap][Q4_H]
 } q4_slot_t;
 
+typedef struct {
+  volatile uint8_t lock;
+  uint8_t pad[63];
+} __attribute__((aligned(64))) q4_tok_lock_t;
+
 typedef struct q4_engine {
   void* ctx;
   int max_seq;
@@ -3017,6 +3022,19 @@ typedef struct q4_engine {
   uint32_t* sc_qsa_sp_vp; // Wave 24B: Lazy sparse [2][cap_blks][2][256] V_blk_pair
   uint32_t* sc_qsa_sp_ck; // Wave 27A: Lazy sparse [cap_blks/16][64][16] blocked comp_k_bf16_T
   int       sc_qsa_sp_cap_blks;
+  // Persistent sparse indexer scratch (eliminates 16384 cliff and per-iter heap allocs in QSA!)
+  float*    sc_idx_scores;     // [32 * 4 * sc_idx_blk_stride]
+  int       sc_idx_blk_stride; // ((max_seq / Q4_IDX_COMP) + 32) rounded up to multiple of 16
+  int32_t*  sc_qsa_sel_blks;   // [Q4_MAX_CHUNK * (Q4_IDX_BUDGET / Q4_IDX_COMP)]
+  // Persistent Layer-Outer MoE scratch (avoids >3 MiB stack frame at Q4_MAX_LO_M=8192!)
+  int*           sc_lo_top_idx;     // [Q4_MAX_LO_M * Q4_TOP_K]
+  float*         sc_lo_top_w;       // [Q4_MAX_LO_M * Q4_TOP_K]
+  float*         sc_lo_sh_gate;     // [Q4_MAX_LO_M]
+  int*           sc_lo_tok_list;    // [Q4_MAX_LO_M * Q4_TOP_K]
+  float*         sc_lo_w_list;      // [Q4_MAX_LO_M * Q4_TOP_K]
+  q4_tok_lock_t* sc_lo_tok_locks;   // [Q4_MAX_LO_M]
+  q4_tok_lock_t* sc_lo_tok_locks_g; // [4 * Q4_MAX_LO_M]
+  int            prefill_lo_m;      // Macro-prefill chunk cap (default Q4_MAX_LO_M, HTR_LO_M override)
 
   // Wave 7: Persistent speculative verify backup + replay buffers (ZERO malloc during decode!)
   int spec_recording;
@@ -4874,11 +4892,6 @@ static void q4_init_lx_pf_buf(void* ctx, int K, int m_per_row, const uint8_t* lu
   *out_buf = bo;
   *out_row_b = row_b;
 }
-
-typedef struct {
-  volatile uint8_t lock;
-  uint8_t pad[63];
-} __attribute__((aligned(64))) q4_tok_lock_t;
 
 static void q4_so4_pf512_dispatch(
     q4_engine_t* e, void* w_bo, size_t w_off, size_t w_len, void* spf_exec,
@@ -11063,7 +11076,7 @@ static inline void q4_qsa_sp_pv_6x4_2x4(
 // Wave 31B + 35D-3b: 1-token (8 GQA heads) sparse block list processor (pre-scaled qb + 6x4/2x4 4-pass PV + padded out_g!)
 static inline void q4_qsa_sp_run_1tok_blks(
     const uint32_t (*qb)[Q4_QSA_D / 2],
-    const uint16_t* blks, int n_blks_in, int kv_len,
+    const int32_t* blks, int n_blks_in, int kv_len,
     const uint32_t* kt_head, const uint32_t* vp_head,
     float (*out_g)[Q4_QSA_OD], float* m_max, float* l_sum
 ) {
@@ -11169,7 +11182,7 @@ static inline void q4_qsa_sp_run_2tok_nomask(
     const uint32_t (*qb_a)[Q4_QSA_D / 2], const uint32_t (*qb_b)[Q4_QSA_D / 2],
     float (*out_a)[Q4_QSA_OD], float (*out_b)[Q4_QSA_OD],
     float* m_a, float* l_a, float* m_b, float* l_b,
-    const uint16_t* blks, int n_blks,
+    const int32_t* blks, int n_blks,
     const uint32_t* kt_head, const uint32_t* vp_head
 ) {
   if (n_blks <= 0) return;
@@ -11350,11 +11363,11 @@ static inline void q4_qsa_sp_run_2tok_nomask(
 }
 
 static inline void q4_qsa_sp_merge3(
-    const uint16_t* s0, const uint16_t* s1, const uint16_t* s2,
+    const int32_t* s0, const int32_t* s1, const int32_t* s2,
     int top_blks, int max_nomask,
-    uint16_t* c3, int* n_c3,
-    uint16_t* p01, int* n_p01, uint16_t* p02, int* n_p02, uint16_t* p12, int* n_p12,
-    uint16_t* u0, int* n_u0, uint16_t* u1, int* n_u1, uint16_t* u2, int* n_u2
+    int32_t* c3, int* n_c3,
+    int32_t* p01, int* n_p01, int32_t* p02, int* n_p02, int32_t* p12, int* n_p12,
+    int32_t* u0, int* n_u0, int32_t* u1, int* n_u1, int32_t* u2, int* n_u2
 ) {
   int i0 = 0, i1 = 0, i2 = 0;
   int nc3 = 0, np01 = 0, np02 = 0, np12 = 0, nu0 = 0, nu1 = 0, nu2 = 0;
@@ -11369,19 +11382,19 @@ static inline void q4_qsa_sp_merge3(
     if (m & 2) ++i1;
     if (m & 4) ++i2;
     if ((int)mn < max_nomask) {
-      if      (m == 7) c3[nc3++]   = (uint16_t)mn;
-      else if (m == 3) p01[np01++] = (uint16_t)mn;
-      else if (m == 5) p02[np02++] = (uint16_t)mn;
-      else if (m == 6) p12[np12++] = (uint16_t)mn;
+      if      (m == 7) c3[nc3++]   = (int32_t)mn;
+      else if (m == 3) p01[np01++] = (int32_t)mn;
+      else if (m == 5) p02[np02++] = (int32_t)mn;
+      else if (m == 6) p12[np12++] = (int32_t)mn;
       else {
-        if (m & 1) u0[nu0++] = (uint16_t)mn;
-        if (m & 2) u1[nu1++] = (uint16_t)mn;
-        if (m & 4) u2[nu2++] = (uint16_t)mn;
+        if (m & 1) u0[nu0++] = (int32_t)mn;
+        if (m & 2) u1[nu1++] = (int32_t)mn;
+        if (m & 4) u2[nu2++] = (int32_t)mn;
       }
     } else {
-      if (m & 1) u0[nu0++] = (uint16_t)mn;
-      if (m & 2) u1[nu1++] = (uint16_t)mn;
-      if (m & 4) u2[nu2++] = (uint16_t)mn;
+      if (m & 1) u0[nu0++] = (int32_t)mn;
+      if (m & 2) u1[nu1++] = (int32_t)mn;
+      if (m & 4) u2[nu2++] = (int32_t)mn;
     }
   }
   *n_c3 = nc3; *n_p01 = np01; *n_p02 = np02; *n_p12 = np12;
@@ -11860,7 +11873,7 @@ static void q4_run_qsa(q4_engine_t* e, const q4_layer_t* L, q4_slot_t* sl, const
     //   - 4-Way (R=32) + 2-Way Pair (R=16) + 1-Way (R=8, 6x4+2x4 4-pass PV) Exact Block Intersection
     //   - Anti-aliased K_tile[128][4][16] & out_g[*][272] + pre-scaled qb + fused out_proj.su * 2x FWHT-128!
     const int has_sparse = (start_pos + M > Q4_IDX_BUDGET);
-    uint16_t* sel_blks_all = NULL;
+    int32_t* sel_blks_all = NULL;
     int total_blks = (start_pos + M + Q4_IDX_COMP - 1) / Q4_IDX_COMP;
     const int top_blks = Q4_IDX_BUDGET / Q4_IDX_COMP;
     if (has_sparse) {
@@ -11882,7 +11895,7 @@ static void q4_run_qsa(q4_engine_t* e, const q4_layer_t* L, q4_slot_t* sl, const
         b16_start = blk_start >> 4;
       }
       const int n_blks_pack = total_blks - blk_start;
-      sel_blks_all = (uint16_t*)aligned_alloc(64, (size_t)M * (size_t)top_blks * sizeof(uint16_t));
+      sel_blks_all = e->sc_qsa_sel_blks;
       const int total_kv = start_pos + M;
       const size_t sp_kt_head = (size_t)e->sc_qsa_sp_cap_blks * (Q4_QSA_D / 2) * Q4_IDX_COMP;
       const size_t sp_vp_head = (size_t)e->sc_qsa_sp_cap_blks * (Q4_IDX_COMP / 2) * Q4_QSA_D;
@@ -11892,8 +11905,10 @@ static void q4_run_qsa(q4_engine_t* e, const q4_layer_t* L, q4_slot_t* sl, const
       };
       const __m512i v_interleave_sp = _mm512_load_si512((const void*)V_INTERLEAVE_SP);
       const int n_m4_idx = (M + 3) >> 2;
+      int n_thr_sp = omp_get_max_threads();
+      if (n_thr_sp > 32) n_thr_sp = 32;
 
-      #pragma omp parallel
+      #pragma omp parallel num_threads(n_thr_sp)
       {
         // Step A1 (Wave 31B + 35D-3b + 58): SIMD 16x16 transpose NEW comp_k_cache blocks FP16 -> blocked BF16! (disjoint from A2)
         #pragma omp for schedule(static) nowait
@@ -11991,10 +12006,8 @@ static void q4_run_qsa(q4_engine_t* e, const q4_layer_t* L, q4_slot_t* sl, const
               }
             }
             const int sc_stride = n_b16_max * 16;
-            float sc_stk[4 * 2048] __attribute__((aligned(64)));
-            float tm_stk[2048]     __attribute__((aligned(64)));
-            float* scores_4 = (sc_stride <= 2048) ? sc_stk : (float*)aligned_alloc(64, (size_t)4 * sc_stride * sizeof(float));
-            float* tmp_sc   = (sc_stride <= 2048) ? tm_stk : (float*)aligned_alloc(64, (size_t)sc_stride * sizeof(float));
+            const int tid_sp = omp_get_thread_num();
+            float* scores_4 = e->sc_idx_scores + (size_t)tid_sp * 4 * (size_t)e->sc_idx_blk_stride;
             for (int b16 = 0; b16 < n_b16_max; ++b16) {
               const uint32_t* ckb = e->sc_qsa_sp_ck + (size_t)b16 * (Q4_IDX_D / 2) * 16;
               __m512 a00=vzero_f, a01=vzero_f, a02=vzero_f, a03=vzero_f;
@@ -12037,36 +12050,12 @@ static void q4_run_qsa(q4_engine_t* e, const q4_layer_t* L, q4_slot_t* sl, const
               int m = m0 + dm;
               int n_blks = (start_pos + m + 1 + Q4_IDX_COMP - 1) / Q4_IDX_COMP;
               const float* scores = scores_4 + (size_t)dm * sc_stride;
-              memcpy(tmp_sc, scores, (size_t)n_blks * sizeof(float));
-              float thresh = q4_quickselect_desc(tmp_sc, n_blks, top_blks - 1);
-              __m512 vth = _mm512_set1_ps(thresh);
-              int n_gt = 0, b = 0;
-              for (; b + 16 <= n_blks; b += 16)
-                n_gt += __builtin_popcount((unsigned)_mm512_cmp_ps_mask(_mm512_load_ps(scores + b), vth, _CMP_GT_OQ));
-              for (; b < n_blks; ++b) if (scores[b] > thresh) ++n_gt;
-              int ties_rem = top_blks - n_gt;
-              uint16_t* dst_sel = sel_blks_all + (size_t)m * top_blks;
-              int cnt = 0, bb = 0;
-              for (; bb + 16 <= n_blks; bb += 16) {
-                __m512 vs = _mm512_load_ps(scores + bb);
-                unsigned m_gt = (unsigned)_mm512_cmp_ps_mask(vs, vth, _CMP_GT_OQ);
-                unsigned m_eq = (ties_rem > 0) ? (unsigned)_mm512_cmp_ps_mask(vs, vth, _CMP_EQ_OQ) : 0u;
-                if (!m_eq) {
-                  while (m_gt) { dst_sel[cnt++] = (uint16_t)(bb + __builtin_ctz(m_gt)); m_gt &= m_gt - 1u; }
-                } else {
-                  for (int j = 0; j < 16; ++j) {
-                    if (m_gt & (1u << j)) dst_sel[cnt++] = (uint16_t)(bb + j);
-                    else if ((m_eq & (1u << j)) && ties_rem > 0) { dst_sel[cnt++] = (uint16_t)(bb + j); --ties_rem; }
-                  }
-                }
-              }
-              for (; bb < n_blks; ++bb) {
-                if (scores[bb] > thresh) dst_sel[cnt++] = (uint16_t)bb;
-                else if (scores[bb] == thresh && ties_rem > 0) { dst_sel[cnt++] = (uint16_t)bb; --ties_rem; }
-              }
+              int32_t* dst_sel = sel_blks_all + (size_t)m * top_blks;
+              q4_select_top_blks_radix(scores, n_blks, top_blks, dst_sel);
             }
-            if (scores_4 != sc_stk) { free(scores_4); free(tmp_sc); }
           } else {
+            const int tid_sp = omp_get_thread_num();
+            float* scores = e->sc_idx_scores + (size_t)tid_sp * 4 * (size_t)e->sc_idx_blk_stride;
             for (int dm = 0; dm < bm; ++dm) {
               int m = m0 + dm;
               int kv_len = start_pos + m + 1;
@@ -12083,10 +12072,6 @@ static void q4_run_qsa(q4_engine_t* e, const q4_layer_t* L, q4_slot_t* sl, const
                   _mm512_store_si512((void*)(iq_u32[ih] + (d >> 1)), (__m512i)_mm512_cvtne2ps_pbh(f1, f0));
                 }
               }
-              float sc_stk[4096] __attribute__((aligned(64)));
-              float tm_stk[4096] __attribute__((aligned(64)));
-              float* scores = (n_b16 * 16 <= 4096) ? sc_stk : (float*)aligned_alloc(64, (size_t)n_b16 * 16 * sizeof(float));
-              float* tmp_sc = (n_b16 * 16 <= 4096) ? tm_stk : (float*)aligned_alloc(64, (size_t)n_b16 * 16 * sizeof(float));
               for (int b16 = 0; b16 < n_b16; ++b16) {
                 const uint32_t* ckb = e->sc_qsa_sp_ck + (size_t)b16 * (Q4_IDX_D / 2) * 16;
                 __m512 d0 = vzero_f, d1 = vzero_f, d2 = vzero_f, d3 = vzero_f;
@@ -12101,34 +12086,8 @@ static void q4_run_qsa(q4_engine_t* e, const q4_layer_t* L, q4_slot_t* sl, const
                                           _mm512_add_ps(_mm512_max_ps(d2, vzero_f), _mm512_max_ps(d3, vzero_f)));
                 _mm512_store_ps(scores + b16 * 16, sc);
               }
-              memcpy(tmp_sc, scores, (size_t)n_blks * sizeof(float));
-              float thresh = q4_quickselect_desc(tmp_sc, n_blks, top_blks - 1);
-              __m512 vth = _mm512_set1_ps(thresh);
-              int n_gt = 0, b = 0;
-              for (; b + 16 <= n_blks; b += 16)
-                n_gt += __builtin_popcount((unsigned)_mm512_cmp_ps_mask(_mm512_load_ps(scores + b), vth, _CMP_GT_OQ));
-              for (; b < n_blks; ++b) if (scores[b] > thresh) ++n_gt;
-              int ties_rem = top_blks - n_gt;
-              uint16_t* dst_sel = sel_blks_all + (size_t)m * top_blks;
-              int cnt = 0, bb = 0;
-              for (; bb + 16 <= n_blks; bb += 16) {
-                __m512 vs = _mm512_load_ps(scores + bb);
-                unsigned m_gt = (unsigned)_mm512_cmp_ps_mask(vs, vth, _CMP_GT_OQ);
-                unsigned m_eq = (ties_rem > 0) ? (unsigned)_mm512_cmp_ps_mask(vs, vth, _CMP_EQ_OQ) : 0u;
-                if (!m_eq) {
-                  while (m_gt) { dst_sel[cnt++] = (uint16_t)(bb + __builtin_ctz(m_gt)); m_gt &= m_gt - 1u; }
-                } else {
-                  for (int j = 0; j < 16; ++j) {
-                    if (m_gt & (1u << j)) dst_sel[cnt++] = (uint16_t)(bb + j);
-                    else if ((m_eq & (1u << j)) && ties_rem > 0) { dst_sel[cnt++] = (uint16_t)(bb + j); --ties_rem; }
-                  }
-                }
-              }
-              for (; bb < n_blks; ++bb) {
-                if (scores[bb] > thresh) dst_sel[cnt++] = (uint16_t)bb;
-                else if (scores[bb] == thresh && ties_rem > 0) { dst_sel[cnt++] = (uint16_t)bb; --ties_rem; }
-              }
-              if (scores != sc_stk) { free(scores); free(tmp_sc); }
+              int32_t* dst_sel = sel_blks_all + (size_t)m * top_blks;
+              q4_select_top_blks_radix(scores, n_blks, top_blks, dst_sel);
             }
           }
         }
@@ -12154,8 +12113,8 @@ static void q4_run_qsa(q4_engine_t* e, const q4_layer_t* L, q4_slot_t* sl, const
 
       if (has_sparse && bm == 3 && start_pos + m0 + 1 > Q4_IDX_BUDGET) {
         const int max_nomask = (start_pos + m0 + 1) / Q4_IDX_COMP;
-        uint16_t common[512], p01[512], p02[512], p12[512];
-        uint16_t rem[3][512];
+        int32_t common[512], p01[512], p02[512], p12[512];
+        int32_t rem[3][512];
         int n_common = 0, n_p01 = 0, n_p02 = 0, n_p12 = 0, rem_n[3] = {0, 0, 0};
         q4_qsa_sp_merge3(sel_blks_all + (size_t)(m0 + 0) * top_blks,
                          sel_blks_all + (size_t)(m0 + 1) * top_blks,
@@ -12165,7 +12124,7 @@ static void q4_run_qsa(q4_engine_t* e, const q4_layer_t* L, q4_slot_t* sl, const
                          rem[0], &rem_n[0], rem[1], &rem_n[1], rem[2], &rem_n[2]);
         int n_common_16 = n_common & ~15;
         for (int ci = n_common_16; ci < n_common; ++ci) {
-          uint16_t b = common[ci];
+          int32_t b = common[ci];
           p01[n_p01++] = b; rem[2][rem_n[2]++] = b;
         }
 
@@ -12466,7 +12425,6 @@ static void q4_run_qsa(q4_engine_t* e, const q4_layer_t* L, q4_slot_t* sl, const
         }
       }
     }
-    free(sel_blks_all);
   } else {
   // HTR-Opt: Hoist sparse block scoring + O(N) nobin0 radix select out of the 16-head loop (eliminates 16x redundant scoring + malloc/qsort!)
   int32_t sel_blks_fb[4][Q4_IDX_BUDGET / Q4_IDX_COMP];
@@ -14434,9 +14392,9 @@ static void q4_run_moe(q4_engine_t* e, const q4_layer_t* L, const float* x_in, i
 // =========================================================================
 static void q4_run_moe_lo(q4_engine_t* e, const q4_layer_t* L, const float* x_in, int M, float* y_out) {
   const uint8_t* dense_src = e->dense_cpu ? e->dense_cpu : (const uint8_t*)xdna_buf_ptr(e->bo_dense);
-  int   top_idx[Q4_MAX_LO_M][Q4_TOP_K];
-  float top_w[Q4_MAX_LO_M][Q4_TOP_K];
-  float sh_gate_arr[Q4_MAX_LO_M];
+  int   (*top_idx)[Q4_TOP_K] = (int (*)[Q4_TOP_K])e->sc_lo_top_idx;
+  float (*top_w)[Q4_TOP_K]   = (float (*)[Q4_TOP_K])e->sc_lo_top_w;
+  float* sh_gate_arr         = e->sc_lo_sh_gate;
 
   // Wave 29A: Single-OMP L1D-Resident 6x4 vdpbf16ps Router + Zero-Exp 16-ZMM Top-8
   // + Adaptive L3-Fit FP16(x_in) when M > 2048 (16 MiB fits in 32 MiB L3, 10-bit mantissa cos=0.9987, -85 ms on PF4096!)
@@ -14575,9 +14533,9 @@ static void q4_run_moe_lo(q4_engine_t* e, const q4_layer_t* L, const float* x_in
   offsets[0] = 0;
   for (int ex = 0; ex < Q4_N_EXPERTS; ++ex) offsets[ex + 1] = offsets[ex] + counts[ex];
 
-  int   tok_list[Q4_MAX_LO_M * Q4_TOP_K];
-  float w_list[Q4_MAX_LO_M * Q4_TOP_K];
-  int   cur[Q4_N_EXPERTS]; memcpy(cur, offsets, Q4_N_EXPERTS * sizeof(int));
+  int*   tok_list = e->sc_lo_tok_list;
+  float* w_list   = e->sc_lo_w_list;
+  int    cur[Q4_N_EXPERTS]; memcpy(cur, offsets, Q4_N_EXPERTS * sizeof(int));
   for (int m = 0; m < M; ++m) {
     for (int k = 0; k < Q4_TOP_K; ++k) {
       int ex = top_idx[m][k];
@@ -14588,7 +14546,7 @@ static void q4_run_moe_lo(q4_engine_t* e, const q4_layer_t* L, const float* x_in
   }
 
   // Wave 29A + 35D-2: Adaptive Hot-Expert Sub-Chunk Work Queue
-  struct { int ex, c0, cc; } work[1024];
+  struct { int ex, c0, cc; } work[2048];
   int n_work = 0;
   int avg_c = (M * Q4_TOP_K) / Q4_N_EXPERTS;
   int sub_lim = (e->moe_lo_sub_tgt > 0) ? e->moe_lo_sub_tgt : ((avg_c * 2 > 160) ? (avg_c * 2) : 160);
@@ -14597,12 +14555,12 @@ static void q4_run_moe_lo(q4_engine_t* e, const q4_layer_t* L, const float* x_in
     int c = counts[ex];
     if (c <= 0) continue;
     if (c <= sub_lim) {
-      work[n_work].ex = ex; work[n_work].c0 = 0; work[n_work].cc = c;
-      ++n_work;
+      if (n_work < 2048) { work[n_work].ex = ex; work[n_work].c0 = 0; work[n_work].cc = c; ++n_work; }
     } else {
       int n_sub = (c + sub_tgt - 1) / sub_tgt;
+      if (n_work + n_sub > 2048) n_sub = (2048 - n_work > 0) ? (2048 - n_work) : 1;
       int base_c = 0;
-      for (int s = 0; s < n_sub; ++s) {
+      for (int s = 0; s < n_sub && n_work < 2048; ++s) {
         int cc = (c - base_c + (n_sub - s) - 1) / (n_sub - s);
         work[n_work].ex = ex; work[n_work].c0 = base_c; work[n_work].cc = cc;
         ++n_work;
@@ -14620,9 +14578,9 @@ static void q4_run_moe_lo(q4_engine_t* e, const q4_layer_t* L, const float* x_in
   if (n_work > 0 || can_npu_sh) {
     int n_thr = omp_get_max_threads();
     if (n_thr > 32) n_thr = 32;
-    q4_tok_lock_t tok_locks[Q4_MAX_LO_M];
-    q4_tok_lock_t tok_locks_g[4][Q4_MAX_LO_M];
-    q4_moe_item_t items[1024];
+    q4_tok_lock_t* tok_locks = e->sc_lo_tok_locks;
+    q4_tok_lock_t (*tok_locks_g)[Q4_MAX_LO_M] = (q4_tok_lock_t (*)[Q4_MAX_LO_M])e->sc_lo_tok_locks_g;
+    q4_moe_item_t items[2048];
     for (int i = 0; i < n_work; ++i) {
       items[i].ex   = work[i].ex;
       items[i].base = offsets[work[i].ex] + work[i].c0;
@@ -15648,6 +15606,24 @@ q4_engine_t* q4_engine_create(
   e->sc_xbf16        = (uint16_t*)q4_alloc_huge((size_t)Q4_MAX_LO_M * Q4_H * 2);
   e->sc_qsa_kt       = (uint32_t*)q4_alloc_huge((size_t)Q4_QSA_NKV * (Q4_IDX_BUDGET / 16) * (Q4_QSA_D / 2) * 16 * sizeof(uint32_t));
   e->sc_qsa_vp       = (uint32_t*)q4_alloc_huge((size_t)Q4_QSA_NKV * (Q4_IDX_BUDGET / 2) * Q4_QSA_D * sizeof(uint32_t));
+  e->sc_idx_blk_stride = ((((e->max_seq + Q4_IDX_COMP - 1) / Q4_IDX_COMP) + 32 + 15) / 16) * 16;
+  e->sc_idx_scores     = (float*)q4_alloc_huge((size_t)32 * 4 * (size_t)e->sc_idx_blk_stride * sizeof(float));
+  e->sc_qsa_sel_blks   = (int32_t*)q4_alloc_huge((size_t)Q4_MAX_CHUNK * (Q4_IDX_BUDGET / Q4_IDX_COMP) * sizeof(int32_t));
+  e->sc_lo_top_idx     = (int*)aligned_alloc(64, (size_t)Q4_MAX_LO_M * Q4_TOP_K * sizeof(int));
+  e->sc_lo_top_w       = (float*)aligned_alloc(64, (size_t)Q4_MAX_LO_M * Q4_TOP_K * sizeof(float));
+  e->sc_lo_sh_gate     = (float*)aligned_alloc(64, (size_t)Q4_MAX_LO_M * sizeof(float));
+  e->sc_lo_tok_list    = (int*)aligned_alloc(64, (size_t)Q4_MAX_LO_M * Q4_TOP_K * sizeof(int));
+  e->sc_lo_w_list      = (float*)aligned_alloc(64, (size_t)Q4_MAX_LO_M * Q4_TOP_K * sizeof(float));
+  e->sc_lo_tok_locks   = (q4_tok_lock_t*)aligned_alloc(64, (size_t)Q4_MAX_LO_M * sizeof(q4_tok_lock_t));
+  e->sc_lo_tok_locks_g = (q4_tok_lock_t*)aligned_alloc(64, (size_t)4 * Q4_MAX_LO_M * sizeof(q4_tok_lock_t));
+  e->prefill_lo_m      = Q4_MAX_LO_M;
+  {
+    const char* env_lo = getenv("HTR_LO_M");
+    if (env_lo && *env_lo) {
+      int lv = atoi(env_lo);
+      if (lv > Q4_MAX_CHUNK && lv <= Q4_MAX_LO_M) e->prefill_lo_m = lv;
+    }
+  }
 
   return e;
 }
@@ -16412,47 +16388,29 @@ void q4_snapshot_free_pooled(q4_engine_t* e, q4_snapshot_t* sn) {
 // Wave 30A: Zero-Malloc O(N) Sparse Indexer Block Selector + GQA-Grouped Sparse FlashAttention-2 Decode!
 // Eliminates 163-OMP-fork fallback AND 128x malloc+qsort+scalar-expf for all long-context (2K..16K) B=1..8 & Spec Decode!
 static inline int q4_qsa_select_sparse_blks(
-    const float* iq_slot, const uint16_t* comp_k_cache, int n_blks, int top_blks, uint16_t* sel_out
+    const float* iq_slot, const uint16_t* comp_k_cache, int n_blks, int top_blks,
+    int32_t* sel_out, float* scores_buf
 ) {
-  int nb = (n_blks <= 4096) ? n_blks : 4096;
-  int k_sel = (nb < top_blks) ? nb : top_blks;
-  if (nb <= top_blks) {
-    for (int bi = 0; bi < nb; ++bi) sel_out[bi] = (uint16_t)bi;
-    return nb;
+  if (n_blks <= top_blks) {
+    for (int bi = 0; bi < n_blks; ++bi) sel_out[bi] = bi;
+    return n_blks;
   }
-  float scores[4096] __attribute__((aligned(64)));
-  for (int bi = 0; bi < nb; ++bi) {
+  for (int bi = 0; bi < n_blks; ++bi) {
     const uint16_t* ck = comp_k_cache + (size_t)bi * Q4_IDX_D;
     float sc = 0.0f;
     for (int ih = 0; ih < Q4_IDX_NQ; ++ih) {
       float dot = vec_dot_f32_fp16(iq_slot + ih * Q4_IDX_D, ck, Q4_IDX_D);
       if (dot > 0.0f) sc += dot;
     }
-    scores[bi] = sc;
+    scores_buf[bi] = sc;
   }
-  float thresh = q4_kth_desc_radix(scores, nb, k_sel - 1);
-  int cnt = 0;
-  for (int bi = 0; bi < nb; ++bi) {
-    if (scores[bi] > thresh) sel_out[cnt++] = (uint16_t)bi;
-  }
-  if (cnt < k_sel) {
-    for (int bi = 0; bi < nb && cnt < k_sel; ++bi) {
-      if (scores[bi] == thresh) sel_out[cnt++] = (uint16_t)bi;
-    }
-    for (int i = 1; i < cnt; ++i) {
-      uint16_t key = sel_out[i];
-      int j = i - 1;
-      while (j >= 0 && sel_out[j] > key) { sel_out[j + 1] = sel_out[j]; --j; }
-      sel_out[j + 1] = key;
-    }
-  }
-  return cnt;
+  return q4_select_top_blks_radix(scores_buf, n_blks, top_blks, sel_out);
 }
 
 static inline void q4_qsa_decode_gqa_group_sparse(
     q4_kv_head_view_t kv, int kv_len,
     const float* qkv_slot, int h0, int nh_grp, float scale,
-    const uint16_t* sel_blks, int n_sel,
+    const int32_t* sel_blks, int n_sel,
     const float* out_proj_su, float* x_out_rot_slot, float* head_amax_slot, float* attn_o_slot
 ) {
   // Wave 42A: Zero-stack register-direct sparse QSA for single-head decode (eliminates 16 KiB/core kv_tile eviction!)
@@ -16870,10 +16828,10 @@ static int q4_forward_m1_fused(
   float    m1_lm_bv[16] __attribute__((aligned(64)));
   int      m1_lm_bi[16] __attribute__((aligned(64)));
   double   m1_lm_tm0 = 0.0;
-  uint16_t qsa_sel_blks[Q4_IDX_BUDGET / Q4_IDX_COMP];
+  int32_t  qsa_sel_blks[Q4_IDX_BUDGET / Q4_IDX_COMP];
   int      qsa_n_sel = 0;
   float    qsa_idx_q[Q4_IDX_NQ * Q4_IDX_D] __attribute__((aligned(64)));
-  float    qsa_blk_sc[4096] __attribute__((aligned(64)));
+  float*   qsa_blk_sc = e->sc_idx_scores;
   const int need_sparse_qsa = (kv_len > Q4_IDX_BUDGET);
 
   const float inv_sqrt_h = 1.0f / sqrtf((float)Q4_H);
@@ -17614,23 +17572,7 @@ static int q4_forward_m1_fused(
           }
           #pragma omp barrier
           if (tid == 0) {
-            int k_sel = (n_blks < top_blks) ? n_blks : top_blks;
-            float thresh = q4_kth_desc_radix(qsa_blk_sc, n_blks, k_sel - 1);
-            int cnt = 0;
-            for (int bi = 0; bi < n_blks; ++bi) {
-              if (qsa_blk_sc[bi] > thresh) qsa_sel_blks[cnt++] = (uint16_t)bi;
-            }
-            if (cnt < k_sel) {
-              for (int bi = 0; bi < n_blks && cnt < k_sel; ++bi) {
-                if (qsa_blk_sc[bi] == thresh) qsa_sel_blks[cnt++] = (uint16_t)bi;
-              }
-              for (int i = 1; i < cnt; ++i) {
-                uint16_t key = qsa_sel_blks[i]; int j = i - 1;
-                while (j >= 0 && qsa_sel_blks[j] > key) { qsa_sel_blks[j + 1] = qsa_sel_blks[j]; --j; }
-                qsa_sel_blks[j + 1] = key;
-              }
-            }
-            qsa_n_sel = cnt;
+            qsa_n_sel = q4_select_top_blks_radix(qsa_blk_sc, n_blks, top_blks, qsa_sel_blks);
           }
           #pragma omp barrier
           int h = tid, kvh = h / Q4_QSA_GQA;
@@ -18393,18 +18335,19 @@ int q4_engine_forward(
   e->dense_pack_layer = -1; e->dense_pack_kv = 0; e->dense_pack_slot = NULL;
 
   if (num_tokens == 1 && e->hybrid_dec_m1 && e->hc_int8 && e->lm_mode == 2 &&
-      e->moe_dec_mode == 0 && !e->spec_recording && sl->seq_len + 1 <= 16384 &&
+      e->moe_dec_mode == 0 && !e->spec_recording &&
       e->lm_head_0.wsum && e->lm_head_1.wsum && e->final_hc.down_i8 && e->final_hc.up_i8 &&
       omp_get_max_threads() == 16) {
     return q4_forward_m1_fused(e, sl, token_ids[0], logits_out, argmax_out);
   }
 
-  // Wave 24A: Layer-Outer Macro-Prefill (up to Q4_MAX_LO_M=2048 tokens/macro-chunk)!
-  // Reads all 40 layers of MoE (11.52 GiB), HC (340 MiB), and NPU in_proj/out_proj weights ONLY ONCE per 2048 tokens!
+  // Layer-Outer Macro-Prefill (up to prefill_lo_m <= Q4_MAX_LO_M tokens/macro-chunk)
   if (num_tokens > Q4_MAX_CHUNK && e->hc_int8 && e->moe_dec_mode == 0) {
-    for (int off = 0; off < num_tokens; off += Q4_MAX_LO_M) {
+    const int lo_cap = (e->prefill_lo_m > Q4_MAX_CHUNK && e->prefill_lo_m <= Q4_MAX_LO_M)
+                       ? e->prefill_lo_m : Q4_MAX_LO_M;
+    for (int off = 0; off < num_tokens; off += lo_cap) {
       int M = num_tokens - off;
-      if (M > Q4_MAX_LO_M) M = Q4_MAX_LO_M;
+      if (M > lo_cap) M = lo_cap;
       if (M <= Q4_MAX_CHUNK) {
         // Tail chunk <= 512: delegate to standard 512-tok path!
         int rc = q4_engine_forward(e, slot_id, token_ids + off, M,
@@ -20114,7 +20057,7 @@ static int q4_decode_batch_fused(
   int      mb_lm_bi[16][Q4_MAX_SLOTS] __attribute__((aligned(64)));
   float    pair_w[72];
   const int P_tot = B * 9;
-  uint16_t qsa_sel_blks[Q4_MAX_SLOTS][Q4_IDX_BUDGET / Q4_IDX_COMP];
+  int32_t  qsa_sel_blks[Q4_MAX_SLOTS][Q4_IDX_BUDGET / Q4_IDX_COMP];
   int      qsa_n_sel[Q4_MAX_SLOTS];
   int      any_sparse_qsa = 0;
   for (int b = 0; b < B; ++b) {
@@ -21588,7 +21531,8 @@ static int q4_decode_batch_fused(
               int n_blks = (kv_len + Q4_IDX_COMP - 1) / Q4_IDX_COMP;
               qsa_n_sel[b] = q4_qsa_select_sparse_blks(
                   e->sc_idx_q + (size_t)b * Q4_IDX_NQ * Q4_IDX_D,
-                  comp_k_cache, n_blks, Q4_IDX_BUDGET / Q4_IDX_COMP, qsa_sel_blks[b]);
+                  comp_k_cache, n_blks, Q4_IDX_BUDGET / Q4_IDX_COMP,
+                  qsa_sel_blks[b], e->sc_idx_scores + (size_t)b * (size_t)e->sc_idx_blk_stride);
             } else {
               qsa_n_sel[b] = 0;
             }
@@ -22292,18 +22236,16 @@ int q4_engine_decode_batch(
   if (B == 1) return q4_engine_forward(e, slot_ids[0], token_ids, 1, logits_out, argmax_out);
 
   q4_slot_t* slots_b[Q4_MAX_SLOTS];
-  int all_short_kv = 1;
   for (int b = 0; b < B; ++b) {
     int sid = slot_ids[b];
     if (sid < 0 || sid >= Q4_MAX_SLOTS) return -1;
     q4_slot_t* sl = &e->slots[sid];
     if (!sl->active) q4_slot_reset(e, sid);
     if (sl->seq_len + 1 > e->max_seq) return -2;
-    if (sl->seq_len + 1 > 16384) all_short_kv = 0;
     slots_b[b] = sl;
   }
 
-  if (all_short_kv && e->hybrid_dec_m1 && e->hc_int8 && e->moe_dec_mode == 0 &&
+  if (e->hybrid_dec_m1 && e->hc_int8 && e->moe_dec_mode == 0 &&
       e->final_hc.down_i8 && e->final_hc.up_i8 && omp_get_max_threads() == 16) {
     return q4_decode_batch_fused(e, slots_b, token_ids, B, logits_out, argmax_out, 0);
   }
@@ -23468,9 +23410,8 @@ int q4_engine_spec_verify(
            (size_t)nb * Q4_IDX_D * sizeof(uint16_t));
   }
 
-  // Wave 22A + 30A: Persistent single-OMP fused verify (dense OR sparse up to 16K!) with in-L2 NT-stream SSM backup!
-  // Eliminates 180 MiB upfront SSM backup + ~160 OMP fork/joins!
-  if (sl->seq_len + M <= 16384 && e->hybrid_dec_m1 && e->hc_int8 && e->moe_dec_mode == 0 &&
+  // Persistent single-OMP fused verify (dense OR sparse up to max_seq) with in-L2 NT-stream SSM backup
+  if (e->hybrid_dec_m1 && e->hc_int8 && e->moe_dec_mode == 0 &&
       e->final_hc.down_i8 && e->final_hc.up_i8 && omp_get_max_threads() == 16) {
     q4_slot_t* slots_b[Q4_MAX_SLOTS];
     for (int m = 0; m < M; ++m) slots_b[m] = sl;
@@ -23786,7 +23727,6 @@ int q4_engine_spec_verify_multi_ex(
     q4_slot_t* sl = &e->slots[sid];
     if (!sl->active) q4_slot_reset(e, sid);
     if (sl->seq_len + ms_step > e->max_seq) return -2;
-    if (sl->seq_len + ms_step > 16384) return -4;
     for (int j = 0; j < ms_step; ++j) slots_b[s * ms_step + j] = sl;
   }
 
@@ -24466,7 +24406,7 @@ static void q4_mtp_step_m1_fused(
   float    head_amax[Q4_QSA_NQ] __attribute__((aligned(64)));
   uint8_t  x_out_u8[Q4_QSA_NQ * Q4_QSA_D] __attribute__((aligned(64)));
   float    sx_out = 1.0f;
-  uint16_t qsa_sel_blks[Q4_IDX_BUDGET / Q4_IDX_COMP];
+  int32_t  qsa_sel_blks[Q4_IDX_BUDGET / Q4_IDX_COMP];
   int      qsa_n_sel = 0;
   float    qsa_idx_q[Q4_IDX_NQ * Q4_IDX_D] __attribute__((aligned(64)));
 
@@ -24695,7 +24635,8 @@ static void q4_mtp_step_m1_fused(
       #pragma omp single
       {
         int n_blks = (kv_len + Q4_IDX_COMP - 1) / Q4_IDX_COMP;
-        qsa_n_sel = q4_qsa_select_sparse_blks(qsa_idx_q, sl->mtp_idx_comp_k, n_blks, Q4_IDX_BUDGET / Q4_IDX_COMP, qsa_sel_blks);
+        qsa_n_sel = q4_qsa_select_sparse_blks(qsa_idx_q, sl->mtp_idx_comp_k, n_blks,
+                                              Q4_IDX_BUDGET / Q4_IDX_COMP, qsa_sel_blks, e->sc_idx_scores);
       }
     }
     // 16-head FlashAttention (Dense or Sparse INT8 VNNI + fused out_proj.su * 2x FWHT-128!)
@@ -25513,7 +25454,7 @@ static void q4_mtp_step_batch_fused(
   float    head_amax[4][Q4_QSA_NQ] __attribute__((aligned(64)));
   uint8_t  x_out_u8[4 * Q4_QSA_NQ * Q4_QSA_D] __attribute__((aligned(64)));
   float    sx_out[4];
-  uint16_t qsa_sel_blks[4][Q4_IDX_BUDGET / Q4_IDX_COMP];
+  int32_t  qsa_sel_blks[4][Q4_IDX_BUDGET / Q4_IDX_COMP];
   int      qsa_n_sel[4] = {0, 0, 0, 0};
 
   float    router_logits[4 * Q4_N_EXPERTS] __attribute__((aligned(64)));
@@ -25748,7 +25689,8 @@ static void q4_mtp_step_batch_fused(
           int n_blks = (kv_len + Q4_IDX_COMP - 1) / Q4_IDX_COMP;
           qsa_n_sel[b] = q4_qsa_select_sparse_blks(
               e->sc_idx_q + (size_t)b * Q4_IDX_NQ * Q4_IDX_D,
-              slots_b[b]->mtp_idx_comp_k, n_blks, Q4_IDX_BUDGET / Q4_IDX_COMP, qsa_sel_blks[b]);
+              slots_b[b]->mtp_idx_comp_k, n_blks, Q4_IDX_BUDGET / Q4_IDX_COMP,
+              qsa_sel_blks[b], e->sc_idx_scores + (size_t)b * (size_t)e->sc_idx_blk_stride);
         } else {
           qsa_n_sel[b] = 0;
         }
@@ -26986,7 +26928,6 @@ int q4_engine_mspec_draft_verify_k(
     q4_slot_t* sl = &e->slots[sid];
     if (!sl->active || sl->seq_len <= 0) return -5;
     if (sl->seq_len + caller_step > e->max_seq) return -2;
-    if (sl->seq_len + caller_step > 16384) return -4;
     if (used_mtp_out) used_mtp_out[s] = 0;
     for (int k = 0; k < K_per_slot; ++k) {
       if (draft_io[s * K_per_slot + k] < 0) need_k[s] = k + 1;
@@ -27714,6 +27655,10 @@ void q4_engine_destroy(q4_engine_t* e) {
   free(e->sc_batch_xu8); free(e->sc_batch_sx);
   free(e->sc_logits); free(e->sc_xbf16); free(e->sc_qsa_kt); free(e->sc_qsa_vp);
   free(e->sc_qsa_sp_kt); free(e->sc_qsa_sp_vp); free(e->sc_qsa_sp_ck);
+  free(e->sc_idx_scores); free(e->sc_qsa_sel_blks);
+  free(e->sc_lo_top_idx); free(e->sc_lo_top_w); free(e->sc_lo_sh_gate);
+  free(e->sc_lo_tok_list); free(e->sc_lo_w_list);
+  free(e->sc_lo_tok_locks); free(e->sc_lo_tok_locks_g);
   free(e->spec_bak_ple_conv); free(e->spec_bak_gdn_conv); free(e->spec_bak_gdn_ssm);
   free(e->spec_bak_idx_raw); free(e->spec_bak_idx_comp);
   free(e->spec_ple_normed); free(e->spec_gdn_qkv); free(e->spec_gdn_ab); free(e->spec_idx_k);
