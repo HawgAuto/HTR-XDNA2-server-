@@ -2867,7 +2867,9 @@ typedef struct q4_engine {
   void* lx_4096;  size_t lx_4096_row_b;  int dirty_4096;
   void* y_dec;    size_t y_dec_bytes;
   void* bo_moe_tmp;
-  void* bo_moe[6]; // Zero-copy 40-layer routed MoE BOs (5x7 + 1x5 layers = 11.25 GiB, 0 B extra RAM!)
+  void* bo_moe[6]; // Zero-copy 40-layer routed MoE BOs (5x7 + 1x5 layers = 11.25 GiB, +96 MiB tail on bo_moe[5] for SO4-K3 draft LM)
+  size_t bo_moe5_tail_off;
+  size_t bo_moe5_tail_cap;
   int   has_bo_moe;
   // Wave 34B v2: Epoch-Scoped Resident 32-Core NPU Decode state & tunables
   void* res_ctrl_bo;
@@ -3109,6 +3111,8 @@ typedef struct q4_engine {
   int          mtp_lm_k3_tail_vbase;  // e.g. 247936 (special tokens [247936..248191])
   int          mtp_lm_k3_tail_nblks;  // 1..4 blocks of 128 rows inside the 512-row tail pass (default 2)
   uint8_t*     mtp_lm_k3_slab;        // allocated OUTSIDE dense_cpu/bo_dense so q4_is_k5_slab() == 0 automatically!
+  int          mtp_lm_k3_npu_ready;   // 1 if mtp_lm_k3_0 slab is mirrored in bo_moe[5] tail (w_sel=6, cmd=1)
+  size_t       mtp_lm_k3_npu_woff;    // 4096-aligned byte offset inside bo_moe[5]
   q4_so4_mat_t mtp_lm_k3_0;
   q4_so4_mat_t mtp_lm_k3_tail;
   uint8_t*     mtp_dense_cpu;
@@ -15480,17 +15484,23 @@ q4_engine_t* q4_engine_create(
   if (e->res_x_bo)    { memset(xdna_buf_ptr(e->res_x_bo), 0, 16u * 4u * 8192u); q4_clflush_range(xdna_buf_ptr(e->res_x_bo), 16u * 4u * 8192u); }
   if (e->res_dec_moe_exec) {
     size_t l_wb = (size_t)Q4_N_EXPERTS * Q4_MOE_STRIDE;
+    const size_t moe5_tail_cap = 96u * 1024u * 1024u; // 96 MiB tail in bo_moe[5] (still 503 MiB smaller than bo_moe[0..4])
     int all_ok = 1;
     for (int g = 0; g < 6; ++g) {
       int nl = (g < 5) ? 7 : 5;
-      e->bo_moe[g] = xdna_alloc(e->ctx, (size_t)nl * l_wb);
+      size_t alloc_b = (size_t)nl * l_wb + ((g == 5) ? moe5_tail_cap : 0u);
+      e->bo_moe[g] = xdna_alloc(e->ctx, alloc_b);
       if (!e->bo_moe[g]) { all_ok = 0; break; }
     }
     if (all_ok) {
       e->has_bo_moe = 1;
+      e->bo_moe5_tail_off = (size_t)5 * l_wb;
+      e->bo_moe5_tail_cap = moe5_tail_cap;
     } else {
       for (int g = 0; g < 6; ++g) { if (e->bo_moe[g]) { xdna_free(e->bo_moe[g]); e->bo_moe[g] = NULL; } }
       e->has_bo_moe = 0;
+      e->bo_moe5_tail_off = 0u;
+      e->bo_moe5_tail_cap = 0u;
     }
   }
   if (e->res_lut_bo)  {
@@ -24369,7 +24379,8 @@ static void q4_mtp_step_m1_fused(
   const int vcap_cfg = e->mtp_vocab_cap;
   const int use_short_m1 = (vcap_cfg >= 512 && vcap_cfg <= Q4_LM_HALF_N && (vcap_cfg & 511) == 0 &&
                             __builtin_popcount(sl->mtp_hi_mask) < 3);
-  const int use_k3_draft = (e->mtp_lm_k3_loaded && use_short_m1 && vcap_cfg == e->mtp_lm_k3_vocab_cap);
+  const int use_k3_draft = (e->mtp_lm_k3_loaded && use_short_m1 &&
+                            vcap_cfg >= 512 && vcap_cfg <= e->mtp_lm_k3_vocab_cap);
   const int want_p1 = (e->mtp_conf_mode >= 1 && margin_out != NULL);
   const q4_so4_mat_t* m0 = use_k3_draft ? &e->mtp_lm_k3_0    : &e->lm_head_0;
   const q4_so4_mat_t* m1 = use_k3_draft ? &e->mtp_lm_k3_tail : &e->lm_head_1;
@@ -24436,12 +24447,15 @@ static void q4_mtp_step_m1_fused(
   struct { int v; int pad[15]; } mm1_lm_claim_s __attribute__((aligned(64)));
   struct { int v; int pad[15]; } mm1_lm_done_s  __attribute__((aligned(64)));
   struct { int v; int pad[15]; } mm1_lm_next_s  __attribute__((aligned(64)));
-  mm1_lm_claim_s.v = 0; mm1_lm_done_s.v = 0; mm1_lm_next_s.v = 0;
+  struct { int v; int pad[15]; } mm1_lm_rung_s  __attribute__((aligned(64)));
+  mm1_lm_claim_s.v = 0; mm1_lm_done_s.v = 0; mm1_lm_next_s.v = 0; mm1_lm_rung_s.v = 0;
   double   mm1_tm0 = 0.0, mm1_tm1 = 0.0, mm1_tm2 = 0.0;
 
   int n_thr = omp_get_max_threads();
   if (n_thr > 16) n_thr = 16;
-  const int use_res_lm = (!use_k3_draft && use_res_lm_in && n_thr == 16 && e->res_sem != 0 &&
+  const int use_res_k3 = (use_k3_draft && e->mtp_lm_k3_npu_ready && use_res_lm_in && n_thr == 16 &&
+                          e->res_sem != 0 && e->has_bo_moe && m0->wsum && m1->wsum);
+  const int use_res_lm = use_res_k3 || (!use_k3_draft && use_res_lm_in && n_thr == 16 && e->res_sem != 0 &&
                           e->bo_dense && e->res_lm_np > 0 && m0->wsum && m1->wsum);
 
   #pragma omp parallel num_threads(n_thr)
@@ -25074,9 +25088,12 @@ static void q4_mtp_step_m1_fused(
       const int n_passes_use = use_short ? (vcap / 512) : n_passes_all;
       int n_passes_npu = 0;
       if (use_res_lm) {
-        if (use_short) {
+        if (use_res_k3) {
+          int auto_np = (n_passes_use * 3) / 8; // 48/128 passes for 65K (silicon-tuned B=1 optimum: -20% draft LM)
+          n_passes_npu = (e->mtp_lm_np == -2) ? 0 : ((e->mtp_lm_np > 0) ? e->mtp_lm_np : auto_np);
+        } else if (use_short) {
           int auto_np = (e->dense_bpw == 5) ? 40 : ((144 * n_passes_use + n_passes_all) / (2 * n_passes_all));
-          n_passes_npu = (e->mtp_lm_np > 0) ? e->mtp_lm_np : auto_np;
+          n_passes_npu = (e->mtp_lm_np == -2) ? 0 : ((e->mtp_lm_np > 0) ? e->mtp_lm_np : auto_np);
         } else {
           n_passes_npu = e->res_lm_np;
         }
@@ -25113,8 +25130,17 @@ static void q4_mtp_step_m1_fused(
         }
         _mm_sfence();
         #pragma omp barrier
-        if (tid == 0) q4_res_ring(e, 1u, m0, 0u, (uint32_t)n_passes_npu, 0u, 1u, 0u);
-        // Wave 42A: Skip lm_x1 2-barrier sync when use_short==1 (lazy quant on tid==15 only!)
+        if (tid == 0) {
+          if (use_res_k3) {
+            uint32_t g = ++e->res_gen;
+            q4_res_write_slot(e, g, 1u, e->mtp_lm_k3_npu_woff, m0->w_len, 0u, (uint32_t)n_passes_npu, 0u, 1u, 0u, 6u, 1u);
+            _mm_sfence();
+          } else {
+            q4_res_ring(e, 1u, m0, 0u, (uint32_t)n_passes_npu, 0u, 1u, 0u);
+          }
+          __atomic_store_n(&mm1_lm_rung_s.v, 1, __ATOMIC_RELEASE);
+        }
+        // Wave 42A: Skip lm_x1 2-barrier sync when use_short==1 (lazy quant on tail thread only!)
         if (!use_short) {
           {
             int base = tid * 128;
@@ -25147,6 +25173,24 @@ static void q4_mtp_step_m1_fused(
           }
           #pragma omp barrier
         }
+      } else if (nt == 16) {
+        // Reuse Phase-6 x_in_rot + in_amax across all 16 threads (eliminates wasted 2-thread FWHT+quant!)
+        float am0 = _mm512_reduce_max_ps(_mm512_load_ps(in_amax));
+        float sx0 = (am0 > 1e-12f) ? (am0 / 127.0f) : 1.0f;
+        if (tid == 0) lm_sx0 = sx0;
+        __m512 vinv0 = _mm512_set1_ps(1.0f / sx0);
+        for (int k = 0; k < 2; ++k) {
+          int io = tid * 2 + k;
+          int kt = e->kt_map_2048[io];
+          const float* src = x_in_rot + kt * 64;
+          uint8_t* dst = lm_x0 + io * 64;
+          for (int j = 0; j < 64; j += 16) {
+            __m512 xf = _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(_mm512_load_ps(src + j), vinv0), vlo), vhi);
+            _mm_storeu_si128((__m128i*)(dst + j), _mm_add_epi8(_mm512_cvtepi32_epi8(_mm512_cvtps_epi32(xf)), v128));
+          }
+        }
+        if (!use_short && tid == 0) q4_quant_x_vnni_1(e, e->sc_in, m1->su, Q4_H, &lm_sx1, lm_x1);
+        #pragma omp barrier
       } else {
         #pragma omp for schedule(static)
         for (int t = 0; t < 2; ++t) {
@@ -25161,7 +25205,7 @@ static void q4_mtp_step_m1_fused(
       float tmp128[128] __attribute__((aligned(64)));
       uint8_t lm_x1_loc[Q4_H] __attribute__((aligned(64)));
       float lm_sx1_loc = 1.0f;
-      const int lazy_x1 = (use_res_lm_eff && use_short);
+      const int lazy_x1 = (use_short && (use_res_lm_eff || nt == 16));
       int lm_x1_ready = !lazy_x1;
       // Wave 48B: Chunk-4 atomic dynamic CPU LM + first-finisher CAS NPU wait + post-parallel top1/top2!
       for (;;) {
@@ -25217,6 +25261,7 @@ static void q4_mtp_step_m1_fused(
       if (use_res_lm_eff) {
         if (!__atomic_load_n(&mm1_lm_done_s.v, __ATOMIC_ACQUIRE)) {
           if (__atomic_exchange_n(&mm1_lm_claim_s.v, 1, __ATOMIC_ACQ_REL) == 0) {
+            while (!__atomic_load_n(&mm1_lm_rung_s.v, __ATOMIC_ACQUIRE)) _mm_pause();
             q4_res_wait(e);
             __atomic_store_n(&mm1_lm_done_s.v, 1, __ATOMIC_RELEASE);
           } else {
@@ -25416,7 +25461,8 @@ static void q4_mtp_step_batch_fused(
   for (int m = 0; m < B && all_low_b; ++m)
     if (__builtin_popcount(slots_b[m]->mtp_hi_mask) >= 3) all_low_b = 0;
   const int use_short_b  = all_low_b;
-  const int use_k3_draft = (e->mtp_lm_k3_loaded && use_short_b && vcap_b == e->mtp_lm_k3_vocab_cap);
+  const int use_k3_draft = (e->mtp_lm_k3_loaded && use_short_b &&
+                            vcap_b >= 512 && vcap_b <= e->mtp_lm_k3_vocab_cap);
   const int want_p1      = (e->mtp_conf_mode >= 1 && margin_out != NULL);
   const q4_so4_mat_t* m0 = use_k3_draft ? &e->mtp_lm_k3_0    : &e->lm_head_0;
   const q4_so4_mat_t* m1 = use_k3_draft ? &e->mtp_lm_k3_tail : &e->lm_head_1;
@@ -25435,7 +25481,9 @@ static void q4_mtp_step_batch_fused(
   for (int m = 0; m < B; ++m) {
     if (pos_arr[m] + 1 > Q4_IDX_BUDGET) any_sparse = 1;
   }
-  const int use_res_lm = (!use_k3_draft && use_res_lm_in && e->res_sem != 0 && e->bo_dense &&
+  const int use_res_k3 = (use_k3_draft && e->mtp_lm_k3_npu_ready && use_res_lm_in && e->res_sem != 0 &&
+                          e->has_bo_moe && m0->wsum && m1->wsum);
+  const int use_res_lm = use_res_k3 || (!use_k3_draft && use_res_lm_in && e->res_sem != 0 && e->bo_dense &&
                           e->res_lm_np > 0 && m0->wsum && m1->wsum);
 
   float    H_mtp[4 * Q4_HC_H] __attribute__((aligned(64)));
@@ -25483,7 +25531,8 @@ static void q4_mtp_step_batch_fused(
   struct { int v; int pad[15]; } mmb_lm_claim_s __attribute__((aligned(64)));
   struct { int v; int pad[15]; } mmb_lm_done_s  __attribute__((aligned(64)));
   struct { int v; int pad[15]; } mmb_lm_next_s  __attribute__((aligned(64)));
-  mmb_lm_claim_s.v = 0; mmb_lm_done_s.v = 0; mmb_lm_next_s.v = 0;
+  struct { int v; int pad[15]; } mmb_lm_rung_s  __attribute__((aligned(64)));
+  mmb_lm_claim_s.v = 0; mmb_lm_done_s.v = 0; mmb_lm_next_s.v = 0; mmb_lm_rung_s.v = 0;
   float    mmb_thr_bv[16][4]   __attribute__((aligned(64)));
   float    mmb_thr_bv2[16][4]  __attribute__((aligned(64)));
   float    mmb_thr_lmax[16][4] __attribute__((aligned(64)));
@@ -26052,10 +26101,13 @@ static void q4_mtp_step_batch_fused(
       const int base_lm_np = (B >= 4) ? 164 : 160;
       int n_passes_npu = 0;
       if (use_res_lm) {
-        if (use_short) {
+        if (use_res_k3) {
+          int auto_np = (B >= 4) ? ((n_passes_use * 9) / 16) : ((n_passes_use * 1) / 2);
+          n_passes_npu = (e->mtp_lm_np == -2) ? 0 : ((e->mtp_lm_np > 0) ? e->mtp_lm_np : auto_np);
+        } else if (use_short) {
           const int short_base = (B >= 4) ? 164 : 152;
           int auto_np = (e->dense_bpw == 5) ? ((B >= 4) ? 44 : 40) : ((short_base * n_passes_use + n_passes_all) / (2 * n_passes_all));
-          n_passes_npu = (e->mtp_lm_np > 0) ? e->mtp_lm_np : auto_np;
+          n_passes_npu = (e->mtp_lm_np == -2) ? 0 : ((e->mtp_lm_np > 0) ? e->mtp_lm_np : auto_np);
         } else {
           n_passes_npu = (e->res_b_lm_np > 0) ? e->res_b_lm_np : base_lm_np;
         }
@@ -26106,9 +26158,17 @@ static void q4_mtp_step_batch_fused(
         if (use_res_lm_eff) _mm_sfence();
       }
       #pragma omp barrier
-      if (use_res_lm_eff && tid == 0)
-        q4_res_ring(e, 1u, m0, 0u, (uint32_t)n_passes_npu, 0u, 1u, 0u);
-      const int lazy_x1 = (use_res_lm_eff && use_short);
+      if (use_res_lm_eff && tid == 0) {
+        if (use_res_k3) {
+          uint32_t g = ++e->res_gen;
+          q4_res_write_slot(e, g, 1u, e->mtp_lm_k3_npu_woff, m0->w_len, 0u, (uint32_t)n_passes_npu, 0u, 1u, 0u, 6u, 1u);
+          _mm_sfence();
+        } else {
+          q4_res_ring(e, 1u, m0, 0u, (uint32_t)n_passes_npu, 0u, 1u, 0u);
+        }
+        __atomic_store_n(&mmb_lm_rung_s.v, 1, __ATOMIC_RELEASE);
+      }
+      const int lazy_x1 = use_short;
       if (!lazy_x1) {
         if (tid < B)
           q4_quant_x_vnni_1(e, e->sc_in + (size_t)tid * Q4_H, m1->su, Q4_H, &lm_sx1[tid], lm_x1 + (size_t)tid * Q4_H);
@@ -26184,6 +26244,7 @@ static void q4_mtp_step_batch_fused(
       if (use_res_lm_eff) {
         if (!__atomic_load_n(&mmb_lm_done_s.v, __ATOMIC_ACQUIRE)) {
           if (__atomic_exchange_n(&mmb_lm_claim_s.v, 1, __ATOMIC_ACQ_REL) == 0) {
+            while (!__atomic_load_n(&mmb_lm_rung_s.v, __ATOMIC_ACQUIRE)) _mm_pause();
             q4_res_wait(e);
             __atomic_store_n(&mmb_lm_done_s.v, 1, __ATOMIC_RELEASE);
           } else {
@@ -26418,7 +26479,7 @@ void q4_engine_set_mtp_opts(q4_engine_t* e, int vocab_cap, int lm_np) {
   if (!e) return;
   if (vocab_cap == 0 || (vocab_cap >= 512 && vocab_cap <= Q4_LM_HALF_N && (vocab_cap & 511) == 0))
     e->mtp_vocab_cap = vocab_cap;
-  if (lm_np >= 0 && lm_np <= Q4_LM_HALF_N / 512)
+  if (lm_np == -2 || (lm_np >= 0 && lm_np <= Q4_LM_HALF_N / 512))
     e->mtp_lm_np = lm_np;
 }
 
@@ -26550,6 +26611,16 @@ int q4_engine_load_mtp_draft_lm_k3(q4_engine_t* e, const char* path) {
   e->mtp_lm_k3_vocab_cap  = (int)hdr.vocab_cap;
   e->mtp_lm_k3_tail_vbase = (int)hdr.tail_vbase;
   e->mtp_lm_k3_tail_nblks = (int)hdr.tail_nblks;
+  e->mtp_lm_k3_npu_ready  = 0;
+  e->mtp_lm_k3_npu_woff   = 0u;
+  if (e->has_bo_moe && e->bo_moe[5] && w0_bytes <= e->bo_moe5_tail_cap &&
+      (e->bo_moe5_tail_off & 4095u) == 0u && ((w0_bytes >> 3) & 4095u) == 0u) {
+    uint8_t* dst_bo = (uint8_t*)xdna_buf_ptr(e->bo_moe[5]) + e->bo_moe5_tail_off;
+    memcpy(dst_bo, slab, w0_bytes);
+    q4_clflush_range(dst_bo, w0_bytes);
+    e->mtp_lm_k3_npu_woff  = e->bo_moe5_tail_off;
+    e->mtp_lm_k3_npu_ready = 1;
+  }
   e->mtp_lm_k3_0 = (q4_so4_mat_t){
     (int)hdr.vocab_cap, Q4_H, 0u, w0_bytes, w0_su, w0_sv, w0_rs, w0_wsum, NULL, NULL, NULL
   };
