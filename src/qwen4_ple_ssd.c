@@ -1046,8 +1046,11 @@ qwen4_ple_ssd_t *qwen4_ple_open(
         c->stats[2] = (uint64_t)total_rows;
         c->stats[3] = 0;
         atomic_init(&c->uma_warm_stop, 0);
-        if (pthread_create(&c->uma_warm_thr, NULL, ple_uma_warm_fn, c) == 0) {
-          c->uma_warm_started = 1;
+        const char *warm_ev = getenv("HTR_PLE_UMA_WARM");
+        if (warm_ev && atoi(warm_ev) != 0) {
+          if (pthread_create(&c->uma_warm_thr, NULL, ple_uma_warm_fn, c) == 0) {
+            c->uma_warm_started = 1;
+          }
         }
       } else {
         for (int k = 0; k < c->uma_n_maps; ++k) munmap(c->uma_maps[k], c->uma_map_lens[k]);

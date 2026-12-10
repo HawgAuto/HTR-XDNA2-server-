@@ -140,9 +140,12 @@ class NgramIndex:
 
 
 class BoundedSAM:
-    """Bounded Suffix Automaton (<1 MiB) with O(1) amortized extend and O(1) longest-prior-suffix query."""
+    """Bounded Suffix Automaton (<1 MiB) tracking exact MOST-RECENT strictly-earlier endpos."""
 
-    __slots__ = ("_toks", "_next", "_link", "_len", "_end", "_last", "_max_toks")
+    __slots__ = (
+        "_toks", "_next", "_link", "_len", "_end",
+        "_last", "_best_len", "_best_ep", "_max_toks",
+    )
 
     def __init__(self, max_toks: int = 8192) -> None:
         self._max_toks = max(512, int(max_toks))
@@ -155,6 +158,8 @@ class BoundedSAM:
         self._len: list[int] = [0]
         self._end: list[int] = [-1]
         self._last: int = 0
+        self._best_len: int = 0
+        self._best_ep: int = -1
 
     def extend(self, tok: int) -> None:
         if len(self._toks) >= self._max_toks:
@@ -180,10 +185,12 @@ class BoundedSAM:
             nxt[p][tok] = cur
             p = lnk[p]
         if p == -1:
+            target = 0
             lnk[cur] = 0
         else:
             q = nxt[p][tok]
             if ln[p] + 1 == ln[q]:
+                target = q
                 lnk[cur] = q
             else:
                 clone = len(nxt)
@@ -196,17 +203,26 @@ class BoundedSAM:
                     p = lnk[p]
                 lnk[q] = clone
                 lnk[cur] = clone
+                target = clone
         self._last = cur
+        if target > 0:
+            self._best_len = ln[target]
+            self._best_ep = end[target]
+            # Propagate most-recent occurrence up suffix links for all matchable states (len >= 3)
+            v = target
+            while v > 0 and ln[v] >= 3 and end[v] != pos:
+                end[v] = pos
+                v = lnk[v]
+        else:
+            self._best_len = 0
+            self._best_ep = -1
 
     def query_self_longest(self) -> tuple[int, int]:
-        """O(1) query for longest suffix of self._toks occurring strictly earlier."""
-        u = self._link[self._last]
-        if u <= 0:
+        """O(1) query for longest suffix of self._toks occurring strictly earlier (most recent)."""
+        ep = self._best_ep
+        if self._best_len <= 0 or ep < 0 or ep + 1 >= len(self._toks):
             return 0, -1
-        ep = self._end[u]
-        if ep < 0 or ep + 1 >= len(self._toks):
-            return 0, -1
-        return self._len[u], ep
+        return self._best_len, ep
 
     def query_external(self, tail_toks: list[int]) -> tuple[int, int]:
         """Walk tail_toks against this SAM to find longest matching suffix."""
@@ -295,10 +311,10 @@ class DualSAMDrafter:
         else:
             return []
 
-        if best_l >= 6:
+        if best_l >= 5:
             cap = max_draft
-        elif best_l == 5:
-            cap = min(max_draft, 4)
+        elif best_l == 4:
+            cap = min(max_draft, 5)
         else:
             cap = min(max_draft, 3)
 
