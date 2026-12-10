@@ -5110,10 +5110,10 @@ static uint64_t q4_pf_sh13_wait_swiglu_submit_sh2(
 
 // Wave 38B: Zero-OMP 1-Thread Generic W13 Wait -> L1D SwiGLU -> W2 x_pf_buf Pack -> W2 Async Dispatch!
 // Drives both Shared Expert (inside q4_run_moe_lo tid=0) AND Routed Hot Experts (i8_pf512 head-steal)!
-static uint64_t q4_pf_w13_wait_swiglu_submit_w2_1t(
+static uint64_t q4_pf_w13_wait_swiglu_submit_w2_1t_off(
     q4_engine_t* e, uint64_t sig13, void* w2_exec,
     const float* rs13, const float* sv13, const float* su2,
-    const float* sx13, int M, float* sx2
+    const float* sx13, int M, float* sx2, size_t y2_off
 ) {
   xdna_wait(e->ctx, sig13);
   const int16_t* y_raw = (const int16_t*)xdna_buf_ptr(e->y_pf_buf);
@@ -5252,11 +5252,19 @@ static uint64_t q4_pf_w13_wait_swiglu_submit_w2_1t(
   size_t lw_bytes = (size_t)Q4_H * Q4_I_MOE;
   size_t ly_bytes = (size_t)512 * Q4_H * 2;
   void* bufs[3] = {e->x_pf_buf, e->w_pf_buf_b, e->y_pf_buf};
-  size_t offs[3] = {0, 0, 0};
+  size_t offs[3] = {0, 0, y2_off};
   size_t lens[3] = {lx_bytes, lw_bytes, ly_bytes};
   uint64_t sig = xdna_dispatch_async(e->ctx, w2_exec, bufs, offs, lens, 3, 0);
   e->npu_dispatches++;
   return sig;
+}
+
+static inline uint64_t q4_pf_w13_wait_swiglu_submit_w2_1t(
+    q4_engine_t* e, uint64_t sig13, void* w2_exec,
+    const float* rs13, const float* sv13, const float* su2,
+    const float* sx13, int M, float* sx2
+) {
+  return q4_pf_w13_wait_swiglu_submit_w2_1t_off(e, sig13, w2_exec, rs13, sv13, su2, sx13, M, sx2, 0);
 }
 
 static void q4_init_lx_pf_buf(void* ctx, int K, int m_per_row, const uint8_t* lut, void** out_buf, size_t* out_row_b) {
@@ -14001,13 +14009,196 @@ static inline void q4_pf_head_prep_w13(
   *xq_stride_out = xs;
 }
 
+
+// Sprint 2H-1: 4-slot lock-free W2 unpack ring inside existing 12 MiB y_pf_buf (0 B extra RAM!)
+// Offloads single-threaded tid=0 Shared-Expert & Head-Steal W2 unpack + FMA scatter onto the 15 CPU worker cores,
+// keeping the 32-core XDNA2 NPU fed continuously with 0 idle core-seconds!
+#define Q4_NPU_UNP_SLOTS 4
+#define Q4_NPU_UNP_SLOT_BYTES ((size_t)512 * Q4_H * 2) // 2 MiB per slot; slots live at [2..10 MiB], w13 at [0..1 MiB]
+
+typedef struct {
+  volatile int state; // 0=FREE, 1=READY, 2=CLAIMED
+  int is_routed;      // 0=shared expert, 1=routed head-steal
+  int base_or_c0;
+  int mc;
+  const float* rs2;
+  const float* sv2;
+  float sx2[512] __attribute__((aligned(64)));
+} q4_npu_unp_slot_t;
+
+typedef struct {
+  q4_npu_unp_slot_t slots[Q4_NPU_UNP_SLOTS];
+  int next_slot;
+  volatile int prod_done;
+} q4_npu_unp_ring_t;
+
+static inline void q4_npu_unp_exec_slot(
+    const q4_engine_t* e, int slot_idx, const q4_npu_unp_slot_t* s,
+    float* yo_loc, float* y_out,
+    const int* tok_list, const float* w_list, const float* sh_gate_arr,
+    q4_tok_lock_t* tok_locks, int lock_stride
+) {
+  const int16_t* y_raw = (const int16_t*)((const uint8_t*)xdna_buf_ptr(e->y_pf_buf) +
+                                          (size_t)(1 + slot_idx) * Q4_NPU_UNP_SLOT_BYTES);
+  const size_t half_stride = (size_t)128 * 64;
+  const size_t r_stride    = (size_t)2 * half_stride;
+  const size_t pass_stride = (size_t)2 * r_stride;
+  const size_t pair_stride = (size_t)(Q4_H / 1024) * pass_stride;
+  const size_t col_stride  = (size_t)2 * pair_stride;
+  const float shift_scale  = ((float)(1 << Q4_PF_SH_OUT) / 32.0f) * 0.08838834764831845f;
+  const int mc = s->mc;
+  const float* rs2 = s->rs2;
+  const float* sv2 = s->sv2;
+  const float* sx2 = s->sx2;
+  const int base_or_c0 = s->base_or_c0;
+  const int is_routed = s->is_routed;
+  const int active_rows = ((mc + 127) / 128 > 4) ? 4 : ((mc + 127) / 128);
+
+  for (int r_idx = 0; r_idx < active_rows; ++r_idx) {
+    int pair = r_idx >> 1, rip = r_idx & 1;
+    for (int mb2 = 0; mb2 < 8; ++mb2) {
+      int tm_base = r_idx * 128 + mb2 * 16;
+      if (tm_base >= mc) break;
+      int cnt16 = mc - tm_base; if (cnt16 > 16) cnt16 = 16;
+      size_t pr_off0 = (size_t)pair * pair_stride + (size_t)rip * r_stride + (size_t)mb2 * 1024;
+      for (int b128 = 0; b128 < Q4_H / 128; ++b128) {
+        int np_i = b128 >> 3, cpair = b128 & 3;
+        size_t h_off = (size_t)((b128 >> 2) & 1) * half_stride;
+        const uint8_t* p0 = (const uint8_t*)(y_raw + (size_t)(cpair * 2 + 0) * col_stride + (size_t)np_i * pass_stride + pr_off0 + h_off);
+        const uint8_t* p1 = (const uint8_t*)(y_raw + (size_t)(cpair * 2 + 1) * col_stride + (size_t)np_i * pass_stride + pr_off0 + h_off);
+        for (size_t off = 0; off < 2048; off += 64) { _mm_clflushopt((void*)(p0 + off)); _mm_clflushopt((void*)(p1 + off)); }
+      }
+      _mm_mfence();
+      for (int b128 = 0; b128 < Q4_H / 128; ++b128) {
+        int n_base = b128 * 128, np_i = b128 >> 3, cpair = b128 & 3;
+        size_t h_off = (size_t)((b128 >> 2) & 1) * half_stride;
+        const int16_t* ps0_b = y_raw + (size_t)(cpair * 2 + 0) * col_stride + (size_t)np_i * pass_stride + pr_off0 + h_off;
+        const int16_t* ps1_b = y_raw + (size_t)(cpair * 2 + 1) * col_stride + (size_t)np_i * pass_stride + pr_off0 + h_off;
+        __m512 rs_v[8], sv_v[8];
+        for (int i = 0; i < 8; ++i) {
+          rs_v[i] = _mm512_loadu_ps(rs2 + n_base + i * 16);
+          sv_v[i] = _mm512_loadu_ps(sv2 + n_base + i * 16);
+        }
+        for (int sub = 0; sub < 2; ++sub) {
+          int s0 = sub * 8;
+          if (s0 >= cnt16) break;
+          int cnt8 = cnt16 - s0; if (cnt8 > 8) cnt8 = 8;
+          const int16_t* ps[2] = { ps0_b + (size_t)sub * 128, ps1_b + (size_t)sub * 128 };
+          for (int dm = 0; dm < cnt8; ++dm) {
+            int li = s0 + dm;
+            __m512 vsc = _mm512_set1_ps(sx2[tm_base + li] * shift_scale);
+            __m512 v[8];
+            for (int dc = 0; dc < 2; ++dc) {
+              const int16_t* p = ps[dc];
+              for (int nh = 0; nh < 2; ++nh) {
+                for (int g = 0; g < 2; ++g) {
+                  int off0 = (nh * 2 + g) * 256 + dm * 8;
+                  __m128i a0 = _mm_loadu_si128((const __m128i*)(p + off0));
+                  __m128i a1 = _mm_loadu_si128((const __m128i*)(p + off0 + 64));
+                  __m256i s16 = _mm256_inserti128_si256(_mm256_castsi128_si256(a0), a1, 1);
+                  int vi = dc * 4 + nh * 2 + g;
+                  v[vi] = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi16_epi32(s16)), _mm512_mul_ps(rs_v[vi], vsc));
+                }
+              }
+            }
+            q4_fwht128_unscaled_regs(v);
+            float* dst = yo_loc + (size_t)li * (Q4_H + 16) + n_base;
+            for (int i = 0; i < 8; ++i) _mm512_store_ps(dst + i * 16, _mm512_mul_ps(v[i], sv_v[i]));
+          }
+        }
+      }
+      if (lock_stride > 0) {
+        for (int g = 0; g < 4; ++g) {
+          int g_off = g * 512;
+          q4_tok_lock_t* lk_row = tok_locks + (size_t)g * (size_t)lock_stride;
+          for (int li = 0; li < cnt16; ++li) {
+            int m;
+            float wf;
+            if (is_routed) {
+              int idx_t = base_or_c0 + tm_base + li;
+              m = tok_list[idx_t];
+              wf = w_list[idx_t];
+            } else {
+              m = base_or_c0 + tm_base + li;
+              wf = sh_gate_arr[m];
+            }
+            __m512 vw = _mm512_set1_ps(wf);
+            const float* yi = yo_loc + (size_t)li * (Q4_H + 16) + g_off;
+            float* dst = y_out + (size_t)m * Q4_H + g_off;
+            q4_tok_lock_t* lk = lk_row + m;
+            while (__atomic_test_and_set(&lk->lock, __ATOMIC_ACQUIRE)) _mm_pause();
+            for (int j = 0; j < 512; j += 16)
+              _mm512_storeu_ps(dst + j, _mm512_fmadd_ps(vw, _mm512_load_ps(yi + j), _mm512_loadu_ps(dst + j)));
+            __atomic_clear(&lk->lock, __ATOMIC_RELEASE);
+          }
+        }
+      } else {
+        for (int li = 0; li < cnt16; ++li) {
+          int m;
+          float wf;
+          if (is_routed) {
+            int idx_t = base_or_c0 + tm_base + li;
+            m = tok_list[idx_t];
+            wf = w_list[idx_t];
+          } else {
+            m = base_or_c0 + tm_base + li;
+            wf = sh_gate_arr[m];
+          }
+          __m512 vw = _mm512_set1_ps(wf);
+          const float* yi = yo_loc + (size_t)li * (Q4_H + 16);
+          float* dst = y_out + (size_t)m * Q4_H;
+          while (__atomic_test_and_set(&tok_locks[m].lock, __ATOMIC_ACQUIRE)) _mm_pause();
+          for (int j = 0; j < Q4_H; j += 16)
+            _mm512_storeu_ps(dst + j, _mm512_fmadd_ps(vw, _mm512_load_ps(yi + j), _mm512_loadu_ps(dst + j)));
+          __atomic_clear(&tok_locks[m].lock, __ATOMIC_RELEASE);
+        }
+      }
+    }
+  }
+}
+
+static inline int q4_npu_unp_try_one(
+    q4_npu_unp_ring_t* ring, const q4_engine_t* e,
+    float* yo_loc, float* y_out,
+    const int* tok_list, const float* w_list, const float* sh_gate_arr,
+    q4_tok_lock_t* tok_locks, int lock_stride
+) {
+  for (int s = 0; s < Q4_NPU_UNP_SLOTS; ++s) {
+    if (__atomic_load_n(&ring->slots[s].state, __ATOMIC_RELAXED) == 1) {
+      int exp = 1;
+      if (__atomic_compare_exchange_n(&ring->slots[s].state, &exp, 2, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        q4_npu_unp_exec_slot(e, s, &ring->slots[s], yo_loc, y_out, tok_list, w_list, sh_gate_arr, tok_locks, lock_stride);
+        __atomic_store_n(&ring->slots[s].state, 0, __ATOMIC_RELEASE);
+        return 1;
+      }
+    }
+  }
+  return 0;
+}
+
+static inline int q4_npu_unp_acquire_slot(
+    q4_npu_unp_ring_t* ring, const q4_engine_t* e,
+    float* yo_loc, float* y_out,
+    const int* tok_list, const float* w_list, const float* sh_gate_arr,
+    q4_tok_lock_t* tok_locks, int lock_stride
+) {
+  int s = ring->next_slot;
+  ring->next_slot = (s + 1) & (Q4_NPU_UNP_SLOTS - 1);
+  while (__atomic_load_n(&ring->slots[s].state, __ATOMIC_ACQUIRE) != 0) {
+    if (!q4_npu_unp_try_one(ring, e, yo_loc, y_out, tok_list, w_list, sh_gate_arr, tok_locks, lock_stride))
+      _mm_pause();
+  }
+  return s;
+}
+
 static void q4_pf_moe_head_steal(
     q4_engine_t* e, const q4_layer_t* L,
     const float* x_in, const uint16_t* x_fp16, int use_fp16,
     const q4_moe_item_t* items, volatile uint8_t* q_lock, int* q_head, int* q_tail,
     int min_cc, const int* tok_list, const float* w_list, q4_tok_lock_t* tok_locks, int lock_stride,
     uint8_t* x13_u8, float* yo_loc, float* y_out,
-    int has_pre, q4_moe_item_t pre_item, float* sx13_pre, int pre_xq_stride
+    int has_pre, q4_moe_item_t pre_item, float* sx13_pre, int pre_xq_stride,
+    q4_npu_unp_ring_t* unp_ring, const float* sh_gate_arr
 ) {
   int8_t* xq_buf = (int8_t*)x13_u8;
   float sx13_buf[2][512] __attribute__((aligned(64)));
@@ -14056,8 +14247,10 @@ static void q4_pf_moe_head_steal(
     q4_dequant_slab_k128_1t(e, cur_w2, Q4_H, Q4_I_MOE, (int8_t*)xdna_buf_ptr(e->w_pf_buf_b));
 
     // 3. Wait cur.W13 -> L1D SwiGLU + su2*FWHT + pack x_pf_buf -> fire NPU cur.W2 async!
-    uint64_t sig2 = q4_pf_w13_wait_swiglu_submit_w2_1t(
-        e, sig13, L->sh_w2.pf_exec, rs13, sv13, su2, sx13_buf[cur_b], cur.cc, sx2_cur);
+    int hs_slot = unp_ring ? q4_npu_unp_acquire_slot(unp_ring, e, yo_loc, y_out, tok_list, w_list, sh_gate_arr, tok_locks, lock_stride) : -1;
+    size_t hs_y2_off = (hs_slot >= 0) ? ((size_t)(1 + hs_slot) * Q4_NPU_UNP_SLOT_BYTES) : 0;
+    uint64_t sig2 = q4_pf_w13_wait_swiglu_submit_w2_1t_off(
+        e, sig13, L->sh_w2.pf_exec, rs13, sv13, su2, sx13_buf[cur_b], cur.cc, sx2_cur, hs_y2_off);
 
     // 4. OVERLAPPED behind NPU cur.W2: pop nxt hot expert + dequant nxt.W13 into w_pf_buf_sh + quant nxt.X13 into xq_buf!
     q4_moe_item_t nxt;
@@ -14070,6 +14263,21 @@ static void q4_pf_moe_head_steal(
 
     // 5. Wait cur.W2 -> L2-resident 16-tok unpack into yo_loc + locked FMA scatter into y_out!
     xdna_wait(e->ctx, sig2);
+    if (unp_ring) {
+      q4_npu_unp_slot_t* sl = &unp_ring->slots[hs_slot];
+      sl->is_routed = 1;
+      sl->base_or_c0 = cur.base;
+      sl->mc = cur.cc;
+      sl->rs2 = rs2;
+      sl->sv2 = sv2;
+      memcpy(sl->sx2, sx2_cur, (size_t)cur.cc * sizeof(float));
+      __atomic_store_n(&sl->state, 1, __ATOMIC_RELEASE);
+      if (!has_nxt) break;
+      cur = nxt;
+      cur_b = nxt_b;
+      xq_stride = nxt_xq_stride;
+      continue;
+    }
     const int active_rows = ((cur.cc + 127) / 128 > 4) ? 4 : ((cur.cc + 127) / 128);
     for (int r_idx = 0; r_idx < active_rows; ++r_idx) {
       int pair = r_idx >> 1, rip = r_idx & 1;
@@ -15282,7 +15490,7 @@ static void q4_run_moe(q4_engine_t* e, const q4_layer_t* L, const float* x_in, i
         if (use_npu_head_dec) {
           q4_pf_moe_head_steal(e, L, x_in, NULL, 0, items, &q_lock, &q_head, &q_tail,
                                head_min_cc, tok_list, w_list, tok_locks, 0, x13_u8, yo_loc, y_out,
-                               head_has_pre, head_pre_item, head_pre_sx, head_pre_xs);
+                               head_has_pre, head_pre_item, head_pre_sx, head_pre_xs, NULL, NULL);
         }
         if (use_npu_moe_dec) {
           if (!got_res) {
@@ -15677,6 +15885,14 @@ static void q4_run_moe_lo(q4_engine_t* e, const q4_layer_t* L, const float* x_in
       for (int m = 0; m < M; ++m) tok_locks[m].lock = 0;
     }
 
+    const int use_unp_ring = (can_npu_sh && n_thr >= 2);
+    q4_npu_unp_ring_t unp_ring;
+    if (use_unp_ring) {
+      for (int _s = 0; _s < Q4_NPU_UNP_SLOTS; ++_s) unp_ring.slots[_s].state = 0;
+      unp_ring.next_slot = 0;
+      unp_ring.prod_done = 0;
+    }
+
     #pragma omp parallel num_threads(n_thr)
     {
       int tid = omp_get_thread_num();
@@ -15721,9 +15937,14 @@ static void q4_run_moe_lo(q4_engine_t* e, const q4_layer_t* L, const float* x_in
             e->npu_dispatches++;
             if (c0 == 0)
               q4_dequant_slab_k128_1t(e, sh2_slab, Q4_H, Q4_I_MOE, (int8_t*)xdna_buf_ptr(e->w_pf_buf_b));
-            uint64_t sh_sig2 = q4_pf_w13_wait_swiglu_submit_w2_1t(
+            int sh_slot = use_unp_ring
+                ? q4_npu_unp_acquire_slot(&unp_ring, e, yo_loc, y_out, tok_list, w_list, sh_gate_arr,
+                                          use_4lock ? &tok_locks_g[0][0] : tok_locks, use_4lock ? Q4_MAX_LO_M : 0)
+                : -1;
+            size_t sh_y2_off = (sh_slot >= 0) ? ((size_t)(1 + sh_slot) * Q4_NPU_UNP_SLOT_BYTES) : 0;
+            uint64_t sh_sig2 = q4_pf_w13_wait_swiglu_submit_w2_1t_off(
                 e, sh_sig13, L->sh_w2.pf_exec, L->sh_w13.rs, L->sh_w13.sv, L->sh_w2.su,
-                sh_sx13_buf[sh_sx_b], mc, sh_sx2);
+                sh_sx13_buf[sh_sx_b], mc, sh_sx2, sh_y2_off);
             // OVERLAPPED behind NPU sh_w2: quantize next sh chunk OR pre-dequant+quant first hot routed expert!
             int next_c0 = c0 + mc;
             int next_mc = M - next_c0; if (next_mc > Q4_MAX_CHUNK) next_mc = Q4_MAX_CHUNK;
@@ -15746,6 +15967,24 @@ static void q4_run_moe_lo(q4_engine_t* e, const q4_layer_t* L, const float* x_in
               }
             }
             xdna_wait(e->ctx, sh_sig2);
+            if (use_unp_ring) {
+              q4_npu_unp_slot_t* sl = &unp_ring.slots[sh_slot];
+              sl->is_routed = 0;
+              sl->base_or_c0 = c0;
+              sl->mc = mc;
+              sl->rs2 = L->sh_w2.rs;
+              sl->sv2 = L->sh_w2.sv;
+              memcpy(sl->sx2, sh_sx2, (size_t)mc * sizeof(float));
+              __atomic_store_n(&sl->state, 1, __ATOMIC_RELEASE);
+              if (!use_npu_head_lo && use_npu_moe_lo && (c0 + mc >= M) && !got_res) {
+                int has_small = 0;
+                while (__atomic_test_and_set(&q_lock, __ATOMIC_ACQUIRE)) _mm_pause();
+                has_small = (q_tail > q_head && items[q_tail - 1].cc <= (use_pf_moe_lo ? e->npu_pf_moe_max_cc : lo_max_cc));
+                __atomic_clear(&q_lock, __ATOMIC_RELEASE);
+                if (has_small) got_res = use_pf_moe_lo ? q4_res_pf_moe_epoch_begin(e) : q4_res_epoch_begin(e);
+              }
+              continue;
+            }
             if (!use_npu_head_lo && use_npu_moe_lo && (c0 + mc >= M) && !got_res) {
               int has_small = 0;
               while (__atomic_test_and_set(&q_lock, __ATOMIC_ACQUIRE)) _mm_pause();
@@ -15891,7 +16130,11 @@ static void q4_run_moe_lo(q4_engine_t* e, const q4_layer_t* L, const float* x_in
         q4_pf_moe_head_steal(e, L, x_in, e->sc_xbf16, use_fp16_xin, items, &q_lock, &q_head, &q_tail,
                              head_min_cc, tok_list, w_list, use_4lock ? &tok_locks_g[0][0] : tok_locks,
                              use_4lock ? Q4_MAX_LO_M : 0, x13_u8, yo_loc, y_out,
-                             head_has_pre, head_pre_item, head_pre_sx, head_pre_xs);
+                             head_has_pre, head_pre_item, head_pre_sx, head_pre_xs,
+                             use_unp_ring ? &unp_ring : NULL, sh_gate_arr);
+      }
+      if (tid == 0 && use_unp_ring) {
+        __atomic_store_n(&unp_ring.prod_done, 1, __ATOMIC_RELEASE);
       }
 
       // Coalesced nsl=1..4 NPU prefill MoE (resident_so4_pf_moe) or legacy M=8 tail-steal on remaining cold/medium experts!
@@ -15918,11 +16161,30 @@ static void q4_run_moe_lo(q4_engine_t* e, const q4_layer_t* L, const float* x_in
       }
 
       for (;;) {
+        if (use_unp_ring &&
+            q4_npu_unp_try_one(&unp_ring, e, yo_loc, y_out, tok_list, w_list, sh_gate_arr,
+                               use_4lock ? &tok_locks_g[0][0] : tok_locks, use_4lock ? Q4_MAX_LO_M : 0)) {
+          continue;
+        }
         int idx = -1;
         while (__atomic_test_and_set(&q_lock, __ATOMIC_ACQUIRE)) _mm_pause();
         if (q_head < q_tail) idx = q_head++;
         __atomic_clear(&q_lock, __ATOMIC_RELEASE);
-        if (idx < 0) break;
+        if (idx < 0) {
+          if (use_unp_ring) {
+            if (q4_npu_unp_try_one(&unp_ring, e, yo_loc, y_out, tok_list, w_list, sh_gate_arr,
+                                   use_4lock ? &tok_locks_g[0][0] : tok_locks, use_4lock ? Q4_MAX_LO_M : 0))
+              continue;
+            if (!__atomic_load_n(&unp_ring.prod_done, __ATOMIC_ACQUIRE)) {
+              _mm_pause();
+              continue;
+            }
+            if (q4_npu_unp_try_one(&unp_ring, e, yo_loc, y_out, tok_list, w_list, sh_gate_arr,
+                                   use_4lock ? &tok_locks_g[0][0] : tok_locks, use_4lock ? Q4_MAX_LO_M : 0))
+              continue;
+          }
+          break;
+        }
         int ex = items[idx].ex, base = items[idx].base, cc = items[idx].cc;
         const uint8_t* w13 = L->moe_w + (size_t)ex * Q4_MOE_STRIDE;
         const uint8_t* w2  = w13 + Q4_MOE_W13_B;
