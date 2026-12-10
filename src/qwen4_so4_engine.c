@@ -59,6 +59,7 @@ extern qwen4_ple_ssd_t* qwen4_ple_open(
     uint64_t cache_bytes_override);
 extern void qwen4_ple_close(qwen4_ple_ssd_t* c);
 extern void qwen4_ple_set_fp8g(qwen4_ple_ssd_t* c, float global_scale);
+extern void qwen4_ple_set_lm4(qwen4_ple_ssd_t* c, const uint16_t centroids_bf16[16]);
 extern int  qwen4_ple_lookup_tokens_bf16(
     qwen4_ple_ssd_t* c, const int64_t* tokens, int num_tokens, const int64_t prev2[2],
     int64_t eos_token_id, const int64_t multipliers[3], const int64_t vocab_sizes[16],
@@ -30725,6 +30726,11 @@ void q4_engine_set_mtp_dense_only(q4_engine_t* e, int on) {
 void q4_engine_set_ple_fp8g(q4_engine_t* e, float global_scale) {
   if (!e || !e->ple_ssd) return;
   qwen4_ple_set_fp8g(e->ple_ssd, global_scale);
+}
+
+void q4_engine_set_ple_lm4(q4_engine_t* e, const uint16_t* centroids_bf16) {
+  if (!e || !e->ple_ssd || !centroids_bf16) return;
+  qwen4_ple_set_lm4(e->ple_ssd, centroids_bf16);
 }
 
 void q4_engine_load_spec_cost(

@@ -10,6 +10,8 @@ q4_engine_get_mtp_prof
 q4_engine_get_prof
 q4_engine_get_stats
 q4_engine_init_ple_ssd
+q4_engine_set_ple_fp8g
+q4_engine_set_ple_lm4
 q4_engine_load_mtp
 q4_engine_mspec_draft_verify
 q4_engine_spec_verify_multi_ragged

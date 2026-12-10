@@ -40,6 +40,9 @@
 #include <unistd.h>
 #include <math.h>
 #endif
+#if defined(__AVX512BW__) && defined(__AVX512F__)
+#include <immintrin.h>
+#endif
 
 #ifndef RWF_NOWAIT
 #define RWF_NOWAIT 0x00000008
@@ -262,6 +265,7 @@ typedef struct {
   const char *sc_ubuf;
   int64_t sc_rb;
   const uint16_t *sc_fp8g_lut;
+  const uint16_t *sc_lm4_lut;
   // kind == 2: direct UMA-resident mmap gather (zero io_uring, zero LRU!)
   const int64_t *uma_ids;
   const uint8_t * const *uma_pmap;
@@ -389,6 +393,34 @@ static inline void ple_dequant_fp8g_row_bf16(char *dst_bf16, const char *src_u8,
   }
 }
 
+// 4-bit Empirical Lloyd-Max (LM4) dequant: 64 B (1 cacheline) -> 128 BF16 (256 B).
+// Split-32 nibble layout (zero lane shuffles on AVX-512BW):
+//   src[ 0..31] low nibble -> elem[ 0..31], high nibble -> elem[32..63]
+//   src[32..63] low nibble -> elem[64..95], high nibble -> elem[96..127]
+static inline void ple_dequant_lm4_row_bf16(char *dst_bf16, const char *src_u8, const uint16_t lut16[16]) {
+#if defined(__AVX512BW__) && defined(__AVX512F__)
+  const __m512i lut_z = _mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *)lut16));
+  const __m512i mask0f = _mm512_set1_epi16(0x000F);
+  const __m512i w0 = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i *)(src_u8 + 0)));
+  const __m512i w1 = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i *)(src_u8 + 32)));
+  _mm512_storeu_si512((__m512i *)(dst_bf16 +   0), _mm512_permutexvar_epi16(_mm512_and_si512(w0, mask0f), lut_z));
+  _mm512_storeu_si512((__m512i *)(dst_bf16 +  64), _mm512_permutexvar_epi16(_mm512_srli_epi16(w0, 4), lut_z));
+  _mm512_storeu_si512((__m512i *)(dst_bf16 + 128), _mm512_permutexvar_epi16(_mm512_and_si512(w1, mask0f), lut_z));
+  _mm512_storeu_si512((__m512i *)(dst_bf16 + 192), _mm512_permutexvar_epi16(_mm512_srli_epi16(w1, 4), lut_z));
+#else
+  uint16_t *d = (uint16_t *)dst_bf16;
+  const uint8_t *s = (const uint8_t *)src_u8;
+  for (int j = 0; j < 32; ++j) {
+    uint8_t b0 = s[j];
+    d[j]      = lut16[b0 & 0x0Fu];
+    d[j + 32] = lut16[b0 >> 4];
+    uint8_t b1 = s[j + 32];
+    d[j + 64] = lut16[b1 & 0x0Fu];
+    d[j + 96] = lut16[b1 >> 4];
+  }
+#endif
+}
+
 static uint16_t ple_f32_to_bf16_rne(float f) {
   uint32_t u;
   memcpy(&u, &f, 4);
@@ -433,7 +465,8 @@ static void run_part(int part) {
     const int64_t total_rows = g_job.uma_total_rows;
     const int nparts = g_job.uma_nparts;
     const uint16_t *lut = g_job.sc_fp8g_lut;
-    const int64_t out_rb = lut ? 256 : rb;
+    const uint16_t *lm4 = g_job.sc_lm4_lut;
+    const int64_t out_rb = (lut || lm4) ? 256 : rb;
     for (int64_t i = b; i < e; i++) {
       if (i + 4 < e) {
         int64_t pid = ids[i + 4];
@@ -442,7 +475,7 @@ static void run_part(int part) {
           if (pp < nparts) {
             const uint8_t *psrc = pmap[pp] + (pid - (int64_t)pp * stride) * rb;
             __builtin_prefetch(psrc, 0, 0);
-            __builtin_prefetch(psrc + 64, 0, 0);
+            if (rb > 64) __builtin_prefetch(psrc + 64, 0, 0);
           }
         }
       }
@@ -457,7 +490,9 @@ static void run_part(int part) {
         continue;
       }
       const uint8_t *src = pmap[pt] + (id - (int64_t)pt * stride) * rb;
-      if (lut) {
+      if (lm4) {
+        ple_dequant_lm4_row_bf16(g_job.out + i * 256, (const char *)src, lm4);
+      } else if (lut) {
         ple_dequant_fp8g_row_bf16(g_job.out + i * 256, (const char *)src, lut);
       } else {
         memcpy(g_job.out + i * rb, src, (size_t)rb);
@@ -466,7 +501,13 @@ static void run_part(int part) {
   } else {
     const int64_t rb = g_job.sc_rb;
     const uint16_t *lut = g_job.sc_fp8g_lut;
-    if (lut) {
+    const uint16_t *lm4 = g_job.sc_lm4_lut;
+    if (lm4) {
+      for (int64_t i = b; i < e; i++) {
+        int64_t ui = g_job.sc_uidx[i];
+        if (ui >= 0) ple_dequant_lm4_row_bf16(g_job.out + g_job.sc_ip[i].pos * 256, g_job.sc_ubuf + ui * 64, lm4);
+      }
+    } else if (lut) {
       for (int64_t i = b; i < e; i++) {
         int64_t ui = g_job.sc_uidx[i];
         if (ui >= 0) ple_dequant_fp8g_row_bf16(g_job.out + g_job.sc_ip[i].pos * 256, g_job.sc_ubuf + ui * 128, lut);
@@ -773,6 +814,10 @@ typedef struct qwen4_ple_ssd {
   int is_fp8g;
   float fp8g_scale;
   uint16_t fp8g_bf16_lut[256];
+
+  // 4-bit Empirical Lloyd-Max (LM4) decode LUT (row_bytes == 64 -> 256 B BF16 out)
+  int is_lm4;
+  uint16_t lm4_bf16_lut[16] __attribute__((aligned(32)));
 
   // UMA-resident read-only file mmap (HTR_PLE_UMA=1: zero SSD I/O, zero 2 GiB LRU anon RAM!)
   int uma_active;
@@ -1126,6 +1171,15 @@ void qwen4_ple_set_fp8g(qwen4_ple_ssd_t *c, float global_scale) {
     }
     c->fp8g_bf16_lut[b] = ple_f32_to_bf16_rne(v * global_scale);
   }
+  c->is_lm4 = 0;
+}
+
+void qwen4_ple_set_lm4(qwen4_ple_ssd_t *c, const uint16_t centroids_bf16[16]) {
+  if (!c) return;
+  c->is_lm4 = (centroids_bf16 != NULL && c->row_bytes == 64) ? 1 : 0;
+  if (!c->is_lm4) return;
+  c->is_fp8g = 0;
+  memcpy(c->lm4_bf16_lut, centroids_bf16, 16 * sizeof(uint16_t));
 }
 
 int qwen4_ple_gather_ids(
@@ -1148,7 +1202,8 @@ int qwen4_ple_gather_ids(
     const int64_t total_rows = c->total_rows;
     const int nparts = c->nparts;
     const uint16_t *lut = c->is_fp8g ? c->fp8g_bf16_lut : NULL;
-    const int64_t out_rb = lut ? 256 : rb;
+    const uint16_t *lm4 = c->is_lm4 ? c->lm4_bf16_lut : NULL;
+    const int64_t out_rb = (lut || lm4) ? 256 : rb;
     c->stats[4]++;
     c->stats[5] += (uint64_t)n;
     c->stats[6] += (uint64_t)n;
@@ -1163,6 +1218,7 @@ int qwen4_ple_gather_ids(
         g_job.n = n;
         g_job.sc_rb = rb;
         g_job.sc_fp8g_lut = lut;
+        g_job.sc_lm4_lut = lm4;
         g_job.uma_ids = ids;
         g_job.uma_pmap = c->pmap;
         g_job.uma_stride = stride;
@@ -1181,7 +1237,7 @@ int qwen4_ple_gather_ids(
         if (pp < nparts) {
           const uint8_t *psrc = c->pmap[pp] + (pid - (int64_t)pp * stride) * rb;
           __builtin_prefetch(psrc, 0, 0);
-          __builtin_prefetch(psrc + 64, 0, 0);
+          if (rb > 64) __builtin_prefetch(psrc + 64, 0, 0);
         }
       }
       int64_t id = ids[i];
@@ -1191,7 +1247,9 @@ int qwen4_ple_gather_ids(
         continue;
       }
       const uint8_t *src = c->pmap[pt] + (id - (int64_t)pt * stride) * rb;
-      if (lut) {
+      if (lm4) {
+        ple_dequant_lm4_row_bf16(out + i * 256, (const char *)src, lm4);
+      } else if (lut) {
         ple_dequant_fp8g_row_bf16(out + i * 256, (const char *)src, lut);
       } else {
         memcpy(out + i * rb, src, (size_t)rb);
@@ -1291,7 +1349,9 @@ int qwen4_ple_gather_ids(
       }
     }
     if (cur_rc_slot != PLE_RC_NIL) {
-      if (c->is_fp8g) {
+      if (c->is_lm4) {
+        ple_dequant_lm4_row_bf16(out + ip[i].pos * 256, c->data + (size_t)cur_rc_slot * 64, c->lm4_bf16_lut);
+      } else if (c->is_fp8g) {
         ple_dequant_fp8g_row_bf16(out + ip[i].pos * 256, c->data + (size_t)cur_rc_slot * 128, c->fp8g_bf16_lut);
       } else {
         memcpy(out + ip[i].pos * rb, c->data + (size_t)cur_rc_slot * (size_t)rb, (size_t)rb);
@@ -1336,13 +1396,21 @@ int qwen4_ple_gather_ids(
         g_job.sc_ubuf = ubuf;
         g_job.sc_rb = rb;
         g_job.sc_fp8g_lut = c->is_fp8g ? c->fp8g_bf16_lut : NULL;
+        g_job.sc_lm4_lut = c->is_lm4 ? c->lm4_bf16_lut : NULL;
         dispatch_pool(k_sc);
+      } else if (c->is_lm4) {
+        for (int64_t i = 0; i < n; i++)
+          if (uidx[i] >= 0) ple_dequant_lm4_row_bf16(out + ip[i].pos * 256, ubuf + uidx[i] * 64, c->lm4_bf16_lut);
       } else if (c->is_fp8g) {
         for (int64_t i = 0; i < n; i++)
           if (uidx[i] >= 0) ple_dequant_fp8g_row_bf16(out + ip[i].pos * 256, ubuf + uidx[i] * 128, c->fp8g_bf16_lut);
       } else {
         for (int64_t i = 0; i < n; i++)
           if (uidx[i] >= 0) memcpy(out + ip[i].pos * rb, ubuf + uidx[i] * rb, (size_t)rb);
+      }
+    } else if (c->is_lm4) {
+      for (int64_t i = 0; i < n; i++) {
+        if (uidx[i] >= 0) ple_dequant_lm4_row_bf16(out + ip[i].pos * 256, ubuf + uidx[i] * 64, c->lm4_bf16_lut);
       }
     } else if (c->is_fp8g) {
       for (int64_t i = 0; i < n; i++) {

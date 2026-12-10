@@ -732,8 +732,11 @@ class Qwen4NpuModel:
 
         t0 = time.perf_counter()
         self.manifest = json.loads((self.model_dir / "manifest_qwen4.json").read_text())
+        ple_lm4_dir = self.model_dir / "ple_lm4"
         ple_fp8g_dir = self.model_dir / "ple_fp8g"
-        if os.environ.get("HTR_PLE_FP8G", "0") == "1" and (ple_fp8g_dir / "ple_ssd_manifest.json").exists():
+        if os.environ.get("HTR_PLE_LM4", "0") == "1" and (ple_lm4_dir / "ple_ssd_manifest.json").exists():
+            self.ple_base_dir = ple_lm4_dir
+        elif os.environ.get("HTR_PLE_FP8G", "0") == "1" and (ple_fp8g_dir / "ple_ssd_manifest.json").exists():
             self.ple_base_dir = ple_fp8g_dir
         else:
             self.ple_base_dir = self.model_dir
@@ -829,6 +832,11 @@ class Qwen4NpuModel:
             raise RuntimeError(f"q4_engine_init_ple_ssd failed rc={rc}")
         if self.ple_manifest.get("dtype") == "FP8G" and hasattr(self.lib, "q4_engine_set_ple_fp8g"):
             self.lib.q4_engine_set_ple_fp8g(self.eng, ctypes.c_float(float(self.ple_manifest["global_scale"])))
+        elif self.ple_manifest.get("dtype") == "LM4" and hasattr(self.lib, "q4_engine_set_ple_lm4"):
+            c_arr = np.ascontiguousarray(self.ple_manifest["centroids_bf16"], dtype=np.uint16)
+            if len(c_arr) != 16:
+                raise RuntimeError(f"Invalid LM4 centroids_bf16 length: {len(c_arr)}")
+            self.lib.q4_engine_set_ple_lm4(self.eng, c_arr.ctypes.data)
 
         # 2. Register Final HC Mixer & LM Head
         fhc_n = f32("final_hc.norm")
@@ -1061,6 +1069,9 @@ class Qwen4NpuModel:
         if hasattr(L, "q4_engine_set_ple_fp8g"):
             L.q4_engine_set_ple_fp8g.argtypes = [ctypes.c_void_p, ctypes.c_float]
             L.q4_engine_set_ple_fp8g.restype = None
+        if hasattr(L, "q4_engine_set_ple_lm4"):
+            L.q4_engine_set_ple_lm4.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            L.q4_engine_set_ple_lm4.restype = None
         if hasattr(L, "q4_engine_set_mtp_conf_mode"):
             L.q4_engine_set_mtp_conf_mode.argtypes = [ctypes.c_void_p, ctypes.c_int]
             L.q4_engine_set_mtp_conf_mode.restype = None
