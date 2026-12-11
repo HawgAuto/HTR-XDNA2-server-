@@ -1140,7 +1140,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Inkling-2-Mini Wave 3 XDNA2 NPU OpenAI API Server")
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8101)
-    ap.add_argument("--model-dir", default="/path/to/xdna-engine/models/Inkling-2-Mini-HTR-SO4")
+    ap.add_argument("--model-dir", default=os.path.join(os.environ.get("HTR_MODELS_DIR", "models"), "Inkling-2-Mini-HTR-SO4"))
     ap.add_argument("--repo-root", default=default_root)
     ap.add_argument("--max-seq", type=int, default=8192)
     ap.add_argument("--kv-blocks", type=int, default=2048, help="Global 16-token KV blocks (2048 = 32K toks / 6 GiB)")

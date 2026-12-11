@@ -690,7 +690,7 @@ class Qwen4NpuModel:
     def __init__(
         self,
         model_dir: str | Path,
-        repo_root: str | Path = "/path/to/htr-xdna-server",
+        repo_root: str | Path = os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
         max_seq: int = 8192,
         ple_cache_bytes: int | None = None,
         ple_storage: str = "ssd",
@@ -2445,8 +2445,8 @@ class Qwen4NpuModel:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model-dir", default="/path/to/xdna-engine/models/Qwen4-35B-A3B-HTR-SO4")
-    ap.add_argument("--repo-root", default="/path/to/htr-xdna-server")
+    ap.add_argument("--model-dir", default=os.path.join(os.environ.get("HTR_MODELS_DIR", "models"), "Qwen4-35B-A3B-HTR-SO4"))
+    ap.add_argument("--repo-root", default=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     ap.add_argument("--prompt", default="Explain what an AMD XDNA2 NPU is in two crisp sentences.")
     ap.add_argument("--max-tokens", type=int, default=64)
     ap.add_argument("--temperature", type=float, default=0.0)

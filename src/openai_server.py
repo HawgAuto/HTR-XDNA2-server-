@@ -1010,7 +1010,7 @@ def main() -> None:
             if args.models_dir:
                 cands.append(os.path.join(os.path.abspath(args.models_dir), "LFM3-1.7B-HTR-SO4", "dspark"))
                 cands.append(os.path.join(os.path.abspath(args.models_dir), "LFM3-1.7B-DSpark-so4-v2"))
-            cands.append("/path/to/xdna-engine/models/LFM3-1.7B-DSpark-so4-v2")
+            cands.append(os.path.join(os.environ.get("HTR_MODELS_DIR", "models"), "LFM3-1.7B-DSpark-so4-v2"))
             for c in cands:
                 if os.path.exists(os.path.join(c, "manifest_dspark_so4.json")):
                     dspark_dir = c

@@ -25,7 +25,7 @@ import numpy as np
 import torch
 from safetensors import safe_open
 
-sys.path.insert(0, "/path/to/xdna-engine/upstream-htr")
+sys.path.insert(0, os.environ.get("HTR_UPSTREAM_DIR", "."))
 from htr.xdna_so4 import (
     S_CB,
     blk_had_cols,
@@ -34,7 +34,7 @@ from htr.xdna_so4 import (
     run_so4_viterbi,
 )
 
-PACK_LIB = ctypes.CDLL("/path/to/htr-xdna-server/libinkling2_pack.so")
+PACK_LIB = ctypes.CDLL(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "libinkling2_pack.so"))
 PACK_LIB.pack_so4_unified_c.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
 PACK_LIB.pack_so4_tail_c.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
 
@@ -137,11 +137,11 @@ def encode_so4_fast(
 
 
 def main():
-    src_dir = Path("/path/to/xdna-engine/models/Inkling-2-Mini")
-    out_dir = Path("/path/to/xdna-engine/models/Inkling-2-Mini-HTR-SO4")
+    src_dir = Path(os.path.join(os.environ.get("HTR_MODELS_DIR", "models"), "Inkling-2-Mini"))
+    out_dir = Path(os.path.join(os.environ.get("HTR_MODELS_DIR", "models"), "Inkling-2-Mini-HTR-SO4"))
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    cb_i8 = np.load("/path/to/xdna-engine/models/so4_L11_cb.npy")
+    cb_i8 = np.load(os.path.join(os.environ.get("HTR_MODELS_DIR", "models"), "so4_L11_cb.npy"))
     cb_f = cb_i8.astype(np.float32) / S_CB
     lut = build_vldb4x32_lut(cb_i8)
     np.save(out_dir / "codebook_i8.npy", cb_i8)

@@ -700,8 +700,8 @@ class Inkling2NpuModel:
 
     def __init__(
         self,
-        model_dir: str = "/path/to/xdna-engine/models/Inkling-2-Mini-HTR-SO4",
-        repo_root: str = "/path/to/htr-xdna-server",
+        model_dir: str = os.path.join(os.environ.get("HTR_MODELS_DIR", "models"), "Inkling-2-Mini-HTR-SO4"),
+        repo_root: str = os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
         max_seq: int = 8192,
         num_kv_blocks: int = 2048,
         max_conv_snapshots: int = 256,

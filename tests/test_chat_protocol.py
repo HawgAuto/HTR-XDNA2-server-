@@ -226,7 +226,7 @@ class TestChatProtocolInstalledCheckpoints(unittest.TestCase):
     """Validates ChatProtocol against real local model directories when present."""
 
     def _model_dir(self, name: str) -> str | None:
-        for base in ("/path/to/xdna-engine/models", "/path/to/models", os.path.join(_REPO_ROOT, "models")):
+        for base in (os.environ.get("HTR_MODELS_DIR", "models"), os.path.join(_REPO_ROOT, "models")):
             cand = os.path.join(base, name)
             if os.path.isfile(os.path.join(cand, "tokenizer.json")):
                 return cand

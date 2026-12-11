@@ -638,7 +638,7 @@ if __name__ == "__main__":
     K = int(sys.argv[2])
     srs_shift = int(sys.argv[3])
     out_prefix = sys.argv[4]
-    loom_bin = sys.argv[5] if len(sys.argv) > 5 else "/path/to/xdna-engine/.venv/bin/loom-compile"
+    loom_bin = sys.argv[5] if len(sys.argv) > 5 else "loom-compile"
     assert N % 512 == 0 and K % 256 == 0
     fname = f"so4_k5_pf512_{N}x{K}"
     loom_p = f"{out_prefix}.loom"

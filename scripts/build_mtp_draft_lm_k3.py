@@ -3,7 +3,7 @@
 build_mtp_draft_lm_k3.py — Build the ~49.1 MiB draft-only SO4-K3.0 shortlist LM head
 for htr-xdna-server (Qwen4-35B-A3B SO4-K5.0 target + K3.0 MTP draft head!).
 
-Zero-recompute extraction mode (run on hawg once benchmarks finish):
+Zero-recompute extraction mode (run on the target machine once benchmarks finish):
   Slices rows [0 .. vocab_cap-1] from an existing SO4-3.00 checkpoint's lm_head_0
   and special-token blocks [247936 .. 248191] (b128 = 961, 962) from lm_head_1,
   re-packing into the exact column-major SO4-K3.0 layout expected by

@@ -34,7 +34,7 @@ import numpy as np
 import torch
 from safetensors import safe_open
 
-sys.path.insert(0, "/path/to/qwen4-npu-work/repos/HTR-HaloTrellis-Quant-Suite")
+sys.path.insert(0, os.environ.get("HTR_QUANT_SUITE_DIR", "."))
 from htr.xdna_so4 import (
     S_CB,
     blk_had_cols,
@@ -43,12 +43,12 @@ from htr.xdna_so4 import (
     run_so4_viterbi,
 )
 
-PACK_LIB = ctypes.CDLL("/path/to/htr-xdna-server/libinkling2_pack.so")
+PACK_LIB = ctypes.CDLL(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "libinkling2_pack.so"))
 PACK_LIB.pack_so4_unified_c.argtypes = [
     ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
 ]
 
-WSUM_LIB = ctypes.CDLL("/path/to/htr-xdna-server/libinkling2_wsum.so")
+WSUM_LIB = ctypes.CDLL(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "libinkling2_wsum.so"))
 WSUM_LIB.wsum_unified_c.argtypes = [
     ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
 ]
@@ -181,10 +181,10 @@ def build_ple_ssd_manifest(src_dir: Path, weight_map: dict[str, str], out_path: 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--src", default="/path/to/xdna-engine/models/Qwen4-35B-A3B")
-    ap.add_argument("--index", default="/path/to/qwen4-npu-work/model.safetensors.index.json")
-    ap.add_argument("--out", default="/path/to/xdna-engine/models/Qwen4-35B-A3B-HTR-SO4")
-    ap.add_argument("--codebook", default="/path/to/xdna-engine/models/so4_L11_cb.npy")
+    ap.add_argument("--src", default=os.path.join(os.environ.get("HTR_MODELS_DIR", "models"), "Qwen4-35B-A3B"))
+    ap.add_argument("--index", default="model.safetensors.index.json")
+    ap.add_argument("--out", default=os.path.join(os.environ.get("HTR_MODELS_DIR", "models"), "Qwen4-35B-A3B-HTR-SO4"))
+    ap.add_argument("--codebook", default=os.path.join(os.environ.get("HTR_MODELS_DIR", "models"), "so4_L11_cb.npy"))
     ap.add_argument("--wait-for-shards", action="store_true")
     args = ap.parse_args()
 
