@@ -106,6 +106,8 @@ class Qwen4Scheduler:
         repo_root: str,
         max_seq: int = 8192,
         ple_cache_bytes: int | None = None,
+        ple_storage: str = "ssd",
+        ple_format: str = "auto",
         max_batch: int = Q4_MAX_SLOTS,
         moe_dec_mode: int = 0,
         lm_mode: int = 2,
@@ -121,6 +123,8 @@ class Qwen4Scheduler:
         self.repo_root = repo_root
         self.max_seq = int(max_seq)
         self.ple_cache_bytes = ple_cache_bytes
+        self.ple_storage = ple_storage
+        self.ple_format = ple_format
         self.prefix_cache_bytes = prefix_cache_bytes
         self.spec_enable = bool(spec_enable)
         self.mspec_enable = bool(mspec_enable) and bool(spec_enable)
@@ -881,6 +885,8 @@ class Qwen4Scheduler:
                 repo_root=self.repo_root,
                 max_seq=self.max_seq,
                 ple_cache_bytes=self.ple_cache_bytes,
+                ple_storage=self.ple_storage,
+                ple_format=self.ple_format,
                 moe_dec_mode=self.moe_dec_mode,
                 lm_mode=self.lm_mode,
                 prefix_cache_bytes=self.prefix_cache_bytes,
@@ -1016,6 +1022,8 @@ def create_app(args: argparse.Namespace) -> FastAPI:
             repo_root=args.repo_root,
             max_seq=args.max_seq,
             ple_cache_bytes=args.ple_cache_mb * 1024 * 1024,
+            ple_storage=args.ple_storage,
+            ple_format=args.ple_format,
             max_batch=args.max_batch,
             moe_dec_mode=args.moe_dec_mode,
             lm_mode=args.lm_mode,
@@ -1412,7 +1420,9 @@ def main() -> None:
     ap.add_argument("--repo-root", default="/path/to/htr-xdna-server")
     ap.add_argument("--max-seq", type=int, default=8192)
     ap.add_argument("--max-batch", type=int, default=Q4_MAX_SLOTS)
-    ap.add_argument("--ple-cache-mb", type=int, default=2048)
+    ap.add_argument("--ple-cache-mb", type=int, default=2048, help="Hot-row LRU cache for SSD PLE (MiB, 0 disables; ignored for --ple-storage ram)")
+    ap.add_argument("--ple-storage", choices=["ssd", "ram"], default="ssd", help="Keep PLE on NVMe SSD (default) or load into UMA RAM")
+    ap.add_argument("--ple-format", choices=["auto", "lm4", "fp8g", "bf16"], default="auto", help="PLE table format (auto prefers 4-bit lm4)")
     ap.add_argument("--prefix-cache-mb", type=int, default=3072)
     ap.add_argument("--moe-dec-mode", type=int, default=0)
     ap.add_argument("--lm-mode", type=int, default=2)

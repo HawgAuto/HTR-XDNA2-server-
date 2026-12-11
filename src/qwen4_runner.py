@@ -693,6 +693,8 @@ class Qwen4NpuModel:
         repo_root: str | Path = "/path/to/htr-xdna-server",
         max_seq: int = 8192,
         ple_cache_bytes: int | None = None,
+        ple_storage: str = "ssd",
+        ple_format: str = "auto",
         npu_pf_min_m: int = 200,
         npu_moe_min_cnt: int = 999,
         moe_dec_mode: int = 0,
@@ -734,12 +736,33 @@ class Qwen4NpuModel:
         self.manifest = json.loads((self.model_dir / "manifest_qwen4.json").read_text())
         ple_lm4_dir = self.model_dir / "ple_lm4"
         ple_fp8g_dir = self.model_dir / "ple_fp8g"
-        if os.environ.get("HTR_PLE_LM4", "0") == "1" and (ple_lm4_dir / "ple_ssd_manifest.json").exists():
-            self.ple_base_dir = ple_lm4_dir
-        elif os.environ.get("HTR_PLE_FP8G", "0") == "1" and (ple_fp8g_dir / "ple_ssd_manifest.json").exists():
-            self.ple_base_dir = ple_fp8g_dir
-        else:
-            self.ple_base_dir = self.model_dir
+        # PLE placement/format: --ple-format {auto,lm4,fp8g,bf16}, --ple-storage {ssd,ram}.
+        # Legacy env HTR_PLE_LM4=1 / HTR_PLE_FP8G=1 still force a format when ple_format=="auto".
+        fmt = (ple_format or "auto").lower()
+        if fmt == "auto":
+            if os.environ.get("HTR_PLE_LM4") == "1":
+                fmt = "lm4"
+            elif os.environ.get("HTR_PLE_FP8G") == "1":
+                fmt = "fp8g"
+            elif (ple_lm4_dir / "ple_ssd_manifest.json").exists():
+                fmt = "lm4"
+            elif (ple_fp8g_dir / "ple_ssd_manifest.json").exists():
+                fmt = "fp8g"
+            else:
+                fmt = "bf16"
+        fmt_dirs = {"lm4": ple_lm4_dir, "fp8g": ple_fp8g_dir, "bf16": self.model_dir}
+        if fmt not in fmt_dirs:
+            raise ValueError(f"unknown ple_format {ple_format!r} (use auto|lm4|fp8g|bf16)")
+        if not (fmt_dirs[fmt] / "ple_ssd_manifest.json").exists():
+            raise FileNotFoundError(f"PLE format {fmt!r} requested but {fmt_dirs[fmt]}/ple_ssd_manifest.json is missing")
+        self.ple_base_dir = fmt_dirs[fmt]
+        self.ple_format = fmt
+        storage = (ple_storage or "ssd").lower()
+        if storage not in ("ssd", "ram"):
+            raise ValueError(f"unknown ple_storage {ple_storage!r} (use ssd|ram)")
+        self.ple_storage = storage
+        # 'ram' = UMA-resident mmap (no SSD I/O, no LRU); 'ssd' = on-demand NVMe reads + optional hot-row LRU cache.
+        os.environ["HTR_PLE_UMA"] = "1" if storage == "ram" else "0"
         self.ple_manifest = json.loads((self.ple_base_dir / "ple_ssd_manifest.json").read_text())
         self.protocol = Qwen4ChatProtocol(self.model_dir)
 
@@ -2427,7 +2450,9 @@ def main() -> None:
     ap.add_argument("--prompt", default="Explain what an AMD XDNA2 NPU is in two crisp sentences.")
     ap.add_argument("--max-tokens", type=int, default=64)
     ap.add_argument("--temperature", type=float, default=0.0)
-    ap.add_argument("--ple-cache-mb", type=int, default=2048)
+    ap.add_argument("--ple-cache-mb", type=int, default=2048, help="Hot-row LRU cache for SSD PLE (MiB, 0 disables; ignored for --ple-storage ram)")
+    ap.add_argument("--ple-storage", choices=["ssd", "ram"], default="ssd", help="Keep PLE on NVMe SSD (default) or load into UMA RAM")
+    ap.add_argument("--ple-format", choices=["auto", "lm4", "fp8g", "bf16"], default="auto", help="PLE table format (auto prefers 4-bit lm4)")
     ap.add_argument("--moe-dec-mode", type=int, default=0)
     ap.add_argument("--lm-mode", type=int, default=1)
     ap.add_argument("--enable-thinking", action="store_true")
@@ -2437,6 +2462,8 @@ def main() -> None:
         args.model_dir,
         repo_root=args.repo_root,
         ple_cache_bytes=args.ple_cache_mb * 1024 * 1024,
+        ple_storage=args.ple_storage,
+        ple_format=args.ple_format,
         moe_dec_mode=args.moe_dec_mode,
         lm_mode=args.lm_mode,
     )
