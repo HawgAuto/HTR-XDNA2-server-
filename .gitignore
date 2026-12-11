@@ -28,3 +28,10 @@ models/
 hrx-headers/
 *.whl
 build/
+
+# Local run artifacts
+*.log
+/0
+/layers/
+/res_gen/
+/verification-*.json
