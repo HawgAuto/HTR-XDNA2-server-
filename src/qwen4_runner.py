@@ -2235,7 +2235,7 @@ class Qwen4NpuModel:
         """
         B = len(slot_ids)
         K = int(k_per_slot)
-        if B < 2 or B > 4 or K < 1 or K > 10:
+        if B < 2 or B > 8 or K < 1 or K > 10:
             return None
         if len(preset_drafts) == B and isinstance(preset_drafts[0], (list, tuple)):
             flat_presets: list[int] = []

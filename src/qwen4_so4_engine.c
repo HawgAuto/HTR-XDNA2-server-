@@ -3675,8 +3675,9 @@ static inline int q4_res_pf_moe_epoch_begin(q4_engine_t* e) {
   for (int p = 0; p < 16; ++p) _mm_clflushopt((void*)(dp + (size_t)p * 64u));
   _mm_sfence();
   e->res_gen = 0;
+  void* b3_dummy = (e->dense_bytes >= (size_t)1211105280u) ? e->bo_dense : e->bo_moe[0];
   void* bufs[12] = {
-    e->res_ctrl_bo, e->res_lut_bo, e->res_x_bo, e->bo_dense, e->y_dec, e->res_done_bo,
+    e->res_ctrl_bo, e->res_lut_bo, e->res_x_bo, b3_dummy, e->y_dec, e->res_done_bo,
     e->bo_moe[0], e->bo_moe[1], e->bo_moe[2], e->bo_moe[3], e->bo_moe[4], e->bo_moe[5]
   };
   e->res_sem = xdna_dispatch_async(e->ctx, e->res_pf_moe_exec, bufs, NULL, NULL, 12, 0);
@@ -31455,8 +31456,8 @@ static inline float q4_mspec_t_ver_est(int B_slots, int M_tot) {
   float base = 31.5f + 6.5f * (float)(B_slots - 1);
   int d = M_tot - B_slots;
   if (d <= 0) return base;
-  int m_lo = (M_tot <= 8) ? d : (8 - B_slots);
-  int m_hi = (M_tot > 8) ? (M_tot - 8) : 0;
+  int m_lo = (B_slots >= 8) ? 0 : ((M_tot <= 8) ? d : (8 - B_slots));
+  int m_hi = (M_tot > 8) ? (M_tot - (B_slots > 8 ? B_slots : 8)) : 0;
   float cliff = (M_tot > 8) ? 1.8f : 0.0f;
   return base + 2.0f * (float)m_lo + cliff + 1.9f * (float)m_hi;
 }
@@ -31767,33 +31768,46 @@ int q4_engine_mspec_draft_verify_ragged(
         if (k == 0) did_k0[s] = 1;
         t_mtp_so_far += t_mtp_round;
       } else if (n_act >= 2) {
-        q4_slot_t* b_sl[4];
-        int64_t    b_tk[4];
-        int        b_pos[4];
-        float      b_hin[4 * Q4_HC_H] __attribute__((aligned(64)));
-        float      b_hout[4 * Q4_HC_H] __attribute__((aligned(64)));
-        for (int a = 0; a < n_act; ++a) {
-          int s = act_s[a];
-          b_sl[a]  = &e->slots[slot_ids[s]];
-          b_tk[a]  = tok_cur[s];
-          b_pos[a] = base_pos[s] + k;
-          memcpy(b_hin + (size_t)a * Q4_HC_H, h_cur[s], Q4_HC_H * sizeof(float));
-        }
-        q4_mtp_step_batch_fused(e, b_sl, b_tk, b_hin, b_pos,
-                                need_next_any ? b_hout : NULL,
-                                any_need_pred ? preds : NULL,
-                                any_need_pred ? margins : NULL, n_act, use_res);
-        if (need_next_any) {
-          for (int a = 0; a < n_act; ++a) {
-            int s = act_s[a];
-            memcpy(h_nxt_pool + (size_t)s * Q4_HC_H, b_hout + (size_t)a * Q4_HC_H, Q4_HC_H * sizeof(float));
-            h_cur[s] = h_nxt_pool + (size_t)s * Q4_HC_H;
+        for (int a0 = 0; a0 < n_act; a0 += 4) {
+          int chunk = n_act - a0;
+          if (chunk > 4) chunk = 4;
+          if (chunk == 1) {
+            int s = act_s[a0];
+            q4_mtp_step_m1_fused(e, &e->slots[slot_ids[s]], tok_cur[s], h_cur[s], base_pos[s] + k,
+                                 need_next_any ? (h_nxt_pool + (size_t)s * Q4_HC_H) : NULL,
+                                 any_need_pred ? &preds[a0] : NULL,
+                                 any_need_pred ? &margins[a0] : NULL, use_res);
+            if (need_next_any) h_cur[s] = h_nxt_pool + (size_t)s * Q4_HC_H;
+          } else {
+            q4_slot_t* b_sl[4];
+            int64_t    b_tk[4];
+            int        b_pos[4];
+            float      b_hin[4 * Q4_HC_H] __attribute__((aligned(64)));
+            float      b_hout[4 * Q4_HC_H] __attribute__((aligned(64)));
+            for (int c = 0; c < chunk; ++c) {
+              int s = act_s[a0 + c];
+              b_sl[c]  = &e->slots[slot_ids[s]];
+              b_tk[c]  = tok_cur[s];
+              b_pos[c] = base_pos[s] + k;
+              memcpy(b_hin + (size_t)c * Q4_HC_H, h_cur[s], Q4_HC_H * sizeof(float));
+            }
+            q4_mtp_step_batch_fused(e, b_sl, b_tk, b_hin, b_pos,
+                                    need_next_any ? b_hout : NULL,
+                                    any_need_pred ? (preds + a0) : NULL,
+                                    any_need_pred ? (margins + a0) : NULL, chunk, use_res);
+            if (need_next_any) {
+              for (int c = 0; c < chunk; ++c) {
+                int s = act_s[a0 + c];
+                memcpy(h_nxt_pool + (size_t)s * Q4_HC_H, b_hout + (size_t)c * Q4_HC_H, Q4_HC_H * sizeof(float));
+                h_cur[s] = h_nxt_pool + (size_t)s * Q4_HC_H;
+              }
+            }
           }
+          t_mtp_so_far += t_mtp_round;
         }
         if (k == 0) {
           for (int a = 0; a < n_act; ++a) did_k0[act_s[a]] = 1;
         }
-        t_mtp_so_far += t_mtp_round;
       }
 
       int slot_to_a[Q4_MSPEC_MAX_SLOTS]; for (int i = 0; i < Q4_MSPEC_MAX_SLOTS; ++i) slot_to_a[i] = -1;
@@ -32148,27 +32162,40 @@ int q4_engine_mspec_draft_verify_k(
                              any_need_pred ? &margins[0] : NULL, use_res);
         if (need_next_any) h_cur[s] = h_nxt_pool + (size_t)s * Q4_HC_H;
       } else {
-        q4_slot_t* b_sl[4];
-        int64_t    b_tk[4];
-        int        b_pos[4];
-        float      b_hin[4 * Q4_HC_H] __attribute__((aligned(64)));
-        float      b_hout[4 * Q4_HC_H] __attribute__((aligned(64)));
-        for (int a = 0; a < n_act; ++a) {
-          int s = act_s[a];
-          b_sl[a]  = &e->slots[slot_ids[s]];
-          b_tk[a]  = tok_cur[s];
-          b_pos[a] = base_pos[s] + k;
-          memcpy(b_hin + (size_t)a * Q4_HC_H, h_cur[s], Q4_HC_H * sizeof(float));
-        }
-        q4_mtp_step_batch_fused(e, b_sl, b_tk, b_hin, b_pos,
-                                need_next_any ? b_hout : NULL,
-                                any_need_pred ? preds : NULL,
-                                any_need_pred ? margins : NULL, n_act, use_res);
-        if (need_next_any) {
-          for (int a = 0; a < n_act; ++a) {
-            int s = act_s[a];
-            memcpy(h_nxt_pool + (size_t)s * Q4_HC_H, b_hout + (size_t)a * Q4_HC_H, Q4_HC_H * sizeof(float));
-            h_cur[s] = h_nxt_pool + (size_t)s * Q4_HC_H;
+        for (int a0 = 0; a0 < n_act; a0 += 4) {
+          int chunk = n_act - a0;
+          if (chunk > 4) chunk = 4;
+          if (chunk == 1) {
+            int s = act_s[a0];
+            q4_mtp_step_m1_fused(e, &e->slots[slot_ids[s]], tok_cur[s], h_cur[s], base_pos[s] + k,
+                                 need_next_any ? (h_nxt_pool + (size_t)s * Q4_HC_H) : NULL,
+                                 any_need_pred ? &preds[a0] : NULL,
+                                 any_need_pred ? &margins[a0] : NULL, use_res);
+            if (need_next_any) h_cur[s] = h_nxt_pool + (size_t)s * Q4_HC_H;
+          } else {
+            q4_slot_t* b_sl[4];
+            int64_t    b_tk[4];
+            int        b_pos[4];
+            float      b_hin[4 * Q4_HC_H] __attribute__((aligned(64)));
+            float      b_hout[4 * Q4_HC_H] __attribute__((aligned(64)));
+            for (int c = 0; c < chunk; ++c) {
+              int s = act_s[a0 + c];
+              b_sl[c]  = &e->slots[slot_ids[s]];
+              b_tk[c]  = tok_cur[s];
+              b_pos[c] = base_pos[s] + k;
+              memcpy(b_hin + (size_t)c * Q4_HC_H, h_cur[s], Q4_HC_H * sizeof(float));
+            }
+            q4_mtp_step_batch_fused(e, b_sl, b_tk, b_hin, b_pos,
+                                    need_next_any ? b_hout : NULL,
+                                    any_need_pred ? (preds + a0) : NULL,
+                                    any_need_pred ? (margins + a0) : NULL, chunk, use_res);
+            if (need_next_any) {
+              for (int c = 0; c < chunk; ++c) {
+                int s = act_s[a0 + c];
+                memcpy(h_nxt_pool + (size_t)s * Q4_HC_H, b_hout + (size_t)c * Q4_HC_H, Q4_HC_H * sizeof(float));
+                h_cur[s] = h_nxt_pool + (size_t)s * Q4_HC_H;
+              }
+            }
           }
         }
       }
