@@ -2980,6 +2980,9 @@ typedef struct {
   int       vis_map_cap;
   int32_t*  vis_pos_map;     // [vis_map_cap]: -1 for text, >=0 index into vis_embeds
   float*    vis_embeds;      // [vis_cap][Q4_H]
+  // Q5.2: Last committed post-final_hc collapsed hidden [2048] for DFly2
+  float*    dfly2_last_h;
+  int       dfly2_h_valid;
 } q4_slot_t;
 
 typedef struct {
@@ -3387,10 +3390,24 @@ typedef struct q4_engine {
   float*       mtp_spec_h;
   int          mtp_spec_valid;
   double       prof_mtp[4]; // 0=sync_kv_s, 1=fusion_hc_s, 2=qsa_moe_s, 3=lm_head_s
+  // Q5.2 DFly2 Zen 5 AVX-512 speculative drafter
+  void*        dfly2_ctx;
+  int          dfly2_enabled;
+  float*       dfly2_spec_h;      // [Q4_MAX_VERIFY_M][Q4_H]
+  int          dfly2_spec_valid;
 } q4_engine_t;
 
 static void q4_slot_ensure_mtp(q4_engine_t* e, q4_slot_t* sl);
 static void q4_mtp_push_target_states(q4_engine_t* e, q4_slot_t* sl, const int64_t* toks, const float* H_multi, int M);
+
+static inline void q4_slot_capture_dfly2_h(q4_slot_t* sl, const float* h2048) {
+  if (!sl || !h2048) return;
+  if (!sl->dfly2_last_h) sl->dfly2_last_h = (float*)aligned_alloc(64, (size_t)Q4_H * sizeof(float));
+  if (sl->dfly2_last_h) {
+    memcpy(sl->dfly2_last_h, h2048, (size_t)Q4_H * sizeof(float));
+    sl->dfly2_h_valid = 1;
+  }
+}
 
 static void q4_track_ptr(q4_engine_t* e, void* p) {
   if (!p) return;
@@ -19363,6 +19380,8 @@ typedef struct {
   int              n_qsa_blocks;
   int              qsa_tail_len;
   q4_qsa_pool_t*   qsa_pool_owner;
+  float*           dfly2_last_h;
+  int              dfly2_h_valid;
 } q4_snapshot_t;
 
 static void q4_parallel_memcpy(void* dst, const void* src, size_t nbytes) {
@@ -19818,6 +19837,13 @@ q4_snapshot_t* q4_slot_save_snapshot_dedup(
       sn->total_bytes += 2 * Q4_QSA_NKV * m_hq_b + 3 * Q4_QSA_NKV * m_hs_b + m_raw_b + m_comp_b;
     }
   }
+  if (sl->dfly2_h_valid && sl->dfly2_last_h) {
+    sn->dfly2_last_h = (float*)aligned_alloc(64, (size_t)Q4_H * sizeof(float));
+    if (sn->dfly2_last_h) {
+      memcpy(sn->dfly2_last_h, sl->dfly2_last_h, (size_t)Q4_H * sizeof(float));
+      sn->dfly2_h_valid = 1;
+    }
+  }
   return sn;
 }
 
@@ -19992,6 +20018,11 @@ int q4_slot_restore_snapshot(q4_engine_t* e, int slot_id, const q4_snapshot_t* s
     sl->mtp_kv_len = 0;
     sl->mtp_pend_n = 0;
   }
+  if (sn->dfly2_h_valid && sn->dfly2_last_h) {
+    q4_slot_capture_dfly2_h(sl, sn->dfly2_last_h);
+  } else {
+    sl->dfly2_h_valid = 0;
+  }
   return 0;
 }
 
@@ -20037,6 +20068,7 @@ void q4_snapshot_free(q4_snapshot_t* sn) {
   free(sn->mtp_v_sc);
   free(sn->mtp_idx_raw_k);
   free(sn->mtp_idx_comp_k);
+  free(sn->dfly2_last_h);
   free(sn);
 }
 
@@ -21994,6 +22026,7 @@ static int q4_forward_m1_fused(
   if (use_res) q4_res_epoch_end(e);
   if (e->ple_ssd) sl->ple_conv_pos = (ple_pos + 1 == Q4_PLE_STATE_LEN) ? 0 : (ple_pos + 1);
   sl->seq_len += 1;
+  if (e->dfly2_ctx) q4_slot_capture_dfly2_h(sl, e->sc_in);
   if (e->mtp_loaded && e->mtp_enabled) {
     int64_t tok1 = token_id;
     q4_mtp_push_target_states(e, sl, &tok1, e->sc_H, 1);
@@ -22246,6 +22279,7 @@ int q4_engine_forward(
       e->total_prefill_tokens += (uint64_t)M;
 
       if (off + M == num_tokens && (logits_out || argmax_out)) {
+        if (e->dfly2_ctx) q4_slot_capture_dfly2_h(sl, e->sc_in);
         double tlm = q4_now_s();
         q4_run_lm_head(e, e->sc_in, logits_out, argmax_out);
         e->prof[8] += q4_now_s() - tlm;
@@ -22372,6 +22406,7 @@ int q4_engine_forward(
     sl->seq_len += M;
 
     if (off + M == num_tokens && (logits_out || argmax_out)) {
+      if (e->dfly2_ctx) q4_slot_capture_dfly2_h(sl, e->sc_in);
       double tlm = q4_now_s();
       q4_run_lm_head(e, e->sc_in, logits_out, argmax_out);
       e->prof[8] += q4_now_s() - tlm;
@@ -26331,6 +26366,16 @@ static int q4_decode_batch_fused(
     e->prof[8] += q4_now_s() - tlm;
   }
   if (own_res) q4_res_epoch_end(e);
+  if (e->dfly2_ctx) {
+    if (is_spec) {
+      if (e->dfly2_spec_h) {
+        memcpy(e->dfly2_spec_h, e->sc_in, (size_t)B * Q4_H * sizeof(float));
+        e->dfly2_spec_valid = 1;
+      }
+    } else {
+      for (int b = 0; b < B; ++b) q4_slot_capture_dfly2_h(slots_b[b], e->sc_in + (size_t)b * Q4_H);
+    }
+  }
 
   if (e->mtp_loaded && e->mtp_enabled) {
     if (is_spec) {
@@ -26420,6 +26465,9 @@ int q4_engine_decode_batch(
 
   for (int b = 0; b < B; ++b) slots_b[b]->seq_len += 1;
 
+  if (e->dfly2_ctx) {
+    for (int b = 0; b < B; ++b) q4_slot_capture_dfly2_h(slots_b[b], e->sc_in + (size_t)b * Q4_H);
+  }
   double tlm = q4_now_s();
   q4_run_lm_head_batch(e, e->sc_in, B, logits_out, argmax_out);
   e->prof[8] += q4_now_s() - tlm;
@@ -27467,6 +27515,9 @@ int q4_engine_prefill_batch(
     e->res_epoch_open = 0;
     q4_res_epoch_end(e);
   }
+  if (e->dfly2_ctx) {
+    for (int b = 0; b < B; ++b) q4_slot_capture_dfly2_h(slots_b[b], e->sc_in + (size_t)b * Q4_H);
+  }
   if (e->mtp_loaded && e->mtp_enabled) {
     for (int b = 0; b < B; ++b) {
       q4_mtp_push_target_states(e, slots_b[b], token_ids_flat + offs[b], e->sc_H + (size_t)offs[b] * Q4_HC_H, lens[b]);
@@ -27598,6 +27649,10 @@ int q4_engine_spec_verify(
   double tlm = q4_now_s();
   q4_run_lm_head_batch(e, e->sc_in, M, logits_out, argmax_out);
   e->prof[8] += q4_now_s() - tlm;
+  if (e->dfly2_ctx && e->dfly2_spec_h) {
+    memcpy(e->dfly2_spec_h, e->sc_in, (size_t)M * Q4_H * sizeof(float));
+    e->dfly2_spec_valid = 1;
+  }
   if (e->mtp_loaded && e->mtp_enabled && e->mtp_spec_h) {
     memcpy(e->mtp_spec_h, e->sc_H, (size_t)M * Q4_HC_H * sizeof(float));
     e->mtp_spec_valid = 1;
@@ -27619,6 +27674,10 @@ int q4_engine_spec_commit(q4_engine_t* e, int slot_id, int n_commit) {
       sl->gdn_rep_n = 0;
       sl->gdn_rep_is_u = 0;
     }
+    if (e->dfly2_ctx && e->dfly2_spec_valid && n_commit > 0) {
+      q4_slot_capture_dfly2_h(sl, e->dfly2_spec_h + (size_t)(n_commit - 1) * Q4_H);
+    }
+    e->dfly2_spec_valid = 0;
     if (e->mtp_loaded && e->mtp_enabled && e->mtp_spec_valid && n_commit > 0) {
       q4_mtp_push_target_states(e, sl, e->spec_tokens, e->mtp_spec_h, n_commit);
     }
@@ -27632,6 +27691,10 @@ int q4_engine_spec_commit(q4_engine_t* e, int slot_id, int n_commit) {
 
   // 1. Restore small metadata + PLE + QSA idx_comp_k
   sl->seq_len = e->spec_start_pos + n_commit;
+  if (e->dfly2_ctx && e->dfly2_spec_valid && n_commit > 0) {
+    q4_slot_capture_dfly2_h(sl, e->dfly2_spec_h + (size_t)(n_commit - 1) * Q4_H);
+  }
+  e->dfly2_spec_valid = 0;
   if (e->mtp_loaded && e->mtp_enabled && e->mtp_spec_valid && n_commit > 0) {
     q4_mtp_push_target_states(e, sl, e->spec_tokens, e->mtp_spec_h, n_commit);
   }
@@ -33281,6 +33344,170 @@ void q4_engine_get_prof(const q4_engine_t* e, double out9[9]) {
   memcpy(out9, e->prof, sizeof(e->prof));
 }
 
+
+// =========================================================================
+// Q5.2: Zen 5 AVX-512 DFly2 Speculative Drafter Public C API
+// =========================================================================
+#include "qwen4_dfly2.h"
+
+int q4_engine_load_dfly2(q4_engine_t* e, const char* hfd_path) {
+  if (!e || !hfd_path) return -1;
+  if (e->dfly2_ctx) {
+    q4_dfly2_free((q4_dfly2_t*)e->dfly2_ctx);
+    free(e->dfly2_ctx);
+    e->dfly2_ctx = NULL;
+  }
+  q4_dfly2_t* df = (q4_dfly2_t*)calloc(1, sizeof(q4_dfly2_t));
+  if (!df) return -2;
+  int rc = q4_dfly2_load_file(df, hfd_path);
+  if (rc != 0) { free(df); return rc; }
+  if (!e->dfly2_spec_h) {
+    e->dfly2_spec_h = (float*)aligned_alloc(64, (size_t)Q4_MAX_VERIFY_M * Q4_H * sizeof(float));
+  }
+  e->dfly2_ctx = df;
+  e->dfly2_enabled = 1;
+  return 0;
+}
+
+void q4_engine_set_dfly2(q4_engine_t* e, int enable) {
+  if (!e || !e->dfly2_ctx) return;
+  e->dfly2_enabled = enable ? 1 : 0;
+  ((q4_dfly2_t*)e->dfly2_ctx)->enabled = e->dfly2_enabled;
+}
+
+int q4_engine_dfly2_sub_vocab(const q4_engine_t* e) {
+  if (!e || !e->dfly2_ctx) return 0;
+  return ((const q4_dfly2_t*)e->dfly2_ctx)->sub_vocab;
+}
+
+void q4_engine_dfly2_reset_prof(q4_engine_t* e) {
+  if (!e || !e->dfly2_ctx) return;
+  memset(((q4_dfly2_t*)e->dfly2_ctx)->prof, 0, sizeof(((q4_dfly2_t*)e->dfly2_ctx)->prof));
+}
+
+void q4_engine_dfly2_get_prof(const q4_engine_t* e, double out4[4]) {
+  if (!out4) return;
+  if (!e || !e->dfly2_ctx) { memset(out4, 0, 4 * sizeof(double)); return; }
+  memcpy(out4, ((const q4_dfly2_t*)e->dfly2_ctx)->prof, 4 * sizeof(double));
+}
+
+int q4_engine_dfly2_get_last_h(const q4_engine_t* e, int slot_id, float* out_2048) {
+  if (!e || !out_2048 || slot_id < 0 || slot_id >= Q4_MAX_SLOTS) return -1;
+  const q4_slot_t* sl = &e->slots[slot_id];
+  if (!sl->dfly2_h_valid || !sl->dfly2_last_h) return -2;
+  memcpy(out_2048, sl->dfly2_last_h, (size_t)Q4_H * sizeof(float));
+  return 0;
+}
+
+// Debug/parity entry point: single DFly2 step with explicit h_in -> logits48_out & h_out
+int32_t q4_engine_dfly2_step_debug(
+    q4_engine_t* e, int slot_id, const float* h_in, int64_t tok_id, int pos,
+    float* h_out, float* logits48_out
+) {
+  if (!e || !e->dfly2_ctx || slot_id < 0 || slot_id >= Q4_MAX_SLOTS) return -1;
+  q4_slot_t* sl = &e->slots[slot_id];
+  if (!sl->active || sl->seq_len <= 0) return -2;
+  return q4_dfly2_step_core(e, sl, h_in ? h_in : sl->dfly2_last_h, tok_id, pos, h_out, logits48_out, NULL);
+}
+
+int q4_engine_dfly2_draft(
+    q4_engine_t* e, int slot_id, int64_t last_tok, int K,
+    int64_t* draft_out, float min_margin
+) {
+  if (!e || !e->dfly2_ctx || !e->dfly2_enabled || !draft_out || K <= 0) return 0;
+  if (slot_id < 0 || slot_id >= Q4_MAX_SLOTS) return 0;
+  q4_slot_t* sl = &e->slots[slot_id];
+  if (!sl->active || sl->seq_len <= 0 || !sl->dfly2_h_valid || !sl->dfly2_last_h) return 0;
+  if (K > 7) K = 7;
+  if (sl->seq_len + 1 + K > e->max_seq) K = e->max_seq - sl->seq_len - 1;
+  if (K <= 0) return 0;
+
+  return q4_dfly2_draft_fused(e, sl, sl->dfly2_last_h, last_tok, sl->seq_len, K, min_margin, draft_out, NULL, NULL);
+}
+
+int q4_engine_dfly2_spec_greedy(
+    q4_engine_t* e, int slot_id, int64_t last_tok, int K, float min_margin,
+    int64_t* emitted_out, int* n_drafted_out, int* n_acc_out
+) {
+  if (!e || !e->dfly2_ctx || !e->dfly2_enabled || !emitted_out || K <= 0) return 0;
+  if (slot_id < 0 || slot_id >= Q4_MAX_SLOTS) return 0;
+  q4_slot_t* sl = &e->slots[slot_id];
+  if (!sl->active || sl->seq_len <= 0 || !sl->dfly2_h_valid || !sl->dfly2_last_h) return 0;
+  if (K > 7) K = 7;
+  if (sl->seq_len + 1 + K > e->max_seq) K = e->max_seq - sl->seq_len - 1;
+  if (K <= 0) return 0;
+
+  const int own_res = (e->res_dec_enabled && !e->res_sem && omp_get_max_threads() == 16)
+                      ? q4_res_epoch_begin(e) : 0;
+
+  int64_t draft_toks[8];
+  int n_draft = q4_engine_dfly2_draft(e, slot_id, last_tok, K, draft_toks, min_margin);
+  if (n_draft <= 0) {
+    if (own_res) q4_res_epoch_end(e);
+    return 0;
+  }
+
+  int64_t toks[8];
+  toks[0] = last_tok;
+  for (int i = 0; i < n_draft; ++i) toks[1 + i] = draft_toks[i];
+  const int M = 1 + n_draft;
+  int32_t ams[8];
+
+  int rc = q4_engine_spec_verify(e, slot_id, toks, M, NULL, ams);
+  if (rc != 0) {
+    q4_ple_pre_cancel(e);
+    if (own_res) q4_res_epoch_end(e);
+    return rc;
+  }
+
+  if (own_res) q4_res_epoch_signal_exit(e);
+
+  int acc = 0;
+  while (acc < n_draft && (int64_t)ams[acc] == draft_toks[acc]) acc++;
+  const int n_commit = acc + 1;
+  int rc2 = q4_engine_spec_commit(e, slot_id, n_commit);
+
+  if (own_res) q4_res_epoch_wait_exit(e);
+  if (rc2 != 0) return rc2;
+
+  for (int i = 0; i < acc; ++i) emitted_out[i] = draft_toks[i];
+  emitted_out[acc] = (int64_t)ams[acc];
+  if (n_drafted_out) *n_drafted_out = n_draft;
+  if (n_acc_out)     *n_acc_out = acc;
+  return n_commit;
+}
+
+int q4_engine_dfly2_spec_verify(
+    q4_engine_t* e, int slot_id, int64_t last_tok, int K, float min_margin,
+    int64_t* draft_out, float* logits_out, int32_t* argmax_out
+) {
+  if (!e || !e->dfly2_ctx || !e->dfly2_enabled || !draft_out || K <= 0) return 0;
+  if (slot_id < 0 || slot_id >= Q4_MAX_SLOTS) return 0;
+  q4_slot_t* sl = &e->slots[slot_id];
+  if (!sl->active || sl->seq_len <= 0 || !sl->dfly2_h_valid || !sl->dfly2_last_h) return 0;
+  if (K > 7) K = 7;
+  if (sl->seq_len + 1 + K > e->max_seq) K = e->max_seq - sl->seq_len - 1;
+  if (K <= 0) return 0;
+
+  const int own_res = (e->res_dec_enabled && !e->res_sem && omp_get_max_threads() == 16)
+                      ? q4_res_epoch_begin(e) : 0;
+
+  int n_draft = q4_engine_dfly2_draft(e, slot_id, last_tok, K, draft_out, min_margin);
+  if (n_draft <= 0) {
+    if (own_res) q4_res_epoch_end(e);
+    return 0;
+  }
+
+  int64_t toks[8];
+  toks[0] = last_tok;
+  for (int i = 0; i < n_draft; ++i) toks[1 + i] = draft_out[i];
+  int rc = q4_engine_spec_verify(e, slot_id, toks, 1 + n_draft, logits_out, argmax_out);
+  q4_ple_pre_cancel(e);
+  if (own_res) q4_res_epoch_end(e);
+  if (rc != 0) return rc;
+  return n_draft;
+}
+
 void q4_engine_destroy(q4_engine_t* e) {
   if (!e) return;
   if (e->ple_ssd) qwen4_ple_close(e->ple_ssd);
@@ -33359,6 +33586,13 @@ void q4_engine_destroy(q4_engine_t* e) {
   for (int i = 0; i < e->snap_ssm_pool_n; ++i) free(e->snap_ssm_pool[i]);
   e->snap_ssm_pool_n = 0;
   q4_qsa_pool_destroy(&e->qsa_pool);
+  if (e->dfly2_ctx) {
+    q4_dfly2_free((q4_dfly2_t*)e->dfly2_ctx);
+    free(e->dfly2_ctx);
+    e->dfly2_ctx = NULL;
+  }
+  free(e->dfly2_spec_h);
+  for (int s_i = 0; s_i < Q4_MAX_SLOTS; ++s_i) free(e->slots[s_i].dfly2_last_h);
 
   if (e->bo_dense)   xdna_free(e->bo_dense);
   if (e->lx_512)     xdna_free(e->lx_512);

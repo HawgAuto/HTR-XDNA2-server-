@@ -784,6 +784,7 @@ class Qwen4NpuModel:
         lm_mode: int = 2,
         prefix_cache_bytes: int | None = None,
         enable_mtp: bool | None = None,
+        dfly2_path: str | None = None,
     ):
         self.model_dir = Path(model_dir)
         self.repo_root = Path(repo_root)
@@ -816,6 +817,8 @@ class Qwen4NpuModel:
         self.mtp_accepted = 0
         self.mtp_loaded = False
         self.mtp_enabled = False
+        self.dfly2_loaded = False
+        self.dfly2_enabled = False
 
         t0 = time.perf_counter()
         self.manifest = json.loads((self.model_dir / "manifest_qwen4.json").read_text())
@@ -1054,17 +1057,29 @@ class Qwen4NpuModel:
 
         params.close()
 
-        # 4. Wave 36A: Auto-load lean Native MTP sidecar (~344 MiB) if present and enabled
+        # 4. Q5.2: Optional Zen 5 AVX-512 DFly2 drafter (116 MiB, 0 B draft KV, -399 MiB vs MTP-3)
+        if dfly2_path is None:
+            dfly2_path = os.environ.get("HTR_DFLY2_PATH", "") or None
+        if dfly2_path and os.path.isfile(dfly2_path) and hasattr(self.lib, "q4_engine_load_dfly2"):
+            rc_df = int(self.lib.q4_engine_load_dfly2(self.eng, str(dfly2_path).encode()))
+            if rc_df != 0:
+                raise RuntimeError(f"q4_engine_load_dfly2({dfly2_path}) failed rc={rc_df}")
+            self.dfly2_loaded = True
+            self.dfly2_enabled = True
+
+        # 5. Wave 36A: Auto-load lean Native MTP sidecar (~344 MiB) unless DFly2 is active or MTP disabled
         mtp_manifest_path = self.model_dir / "manifest_mtp.json"
         if enable_mtp is None:
-            enable_mtp = os.environ.get("HTR_DISABLE_MTP", "0") != "1"
+            enable_mtp = (not self.dfly2_loaded) and (os.environ.get("HTR_DISABLE_MTP", "0") != "1")
+        elif self.dfly2_loaded:
+            enable_mtp = False
         if enable_mtp and mtp_manifest_path.is_file():
             self._load_mtp(mtp_manifest_path)
 
         self.lib.q4_slot_reset(self.eng, 0)
         self.load_time_s = time.perf_counter() - t0
         st = self.get_stats()
-        mtp_tag = " | Native MTP: ON (~344 MiB)" if self.mtp_loaded else ""
+        mtp_tag = " | Native MTP: ON (~344 MiB)" if self.mtp_loaded else (" | Native DFly2: ON (116 MiB, 0 B draft KV)" if self.dfly2_loaded else "")
         bb_tag = f" | Dense: SO4-K{self.dense_bpw:.1f}" if self.dense_bpw >= 4.5 else ""
         print(
             f"[Qwen4-35B-A3B NPU] Loaded 40 layers in {self.load_time_s:.2f}s{bb_tag}{mtp_tag} | "
@@ -1364,6 +1379,22 @@ class Qwen4NpuModel:
             L.q4_engine_mtp_spec_verify_ex.restype = ctypes.c_int
         L.q4_engine_reset_mtp_prof.argtypes = [ctypes.c_void_p]
         L.q4_engine_get_mtp_prof.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        if hasattr(L, "q4_engine_load_dfly2"):
+            L.q4_engine_load_dfly2.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+            L.q4_engine_load_dfly2.restype = ctypes.c_int
+            L.q4_engine_set_dfly2.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            L.q4_engine_dfly2_reset_prof.argtypes = [ctypes.c_void_p]
+            L.q4_engine_dfly2_get_prof.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            L.q4_engine_dfly2_spec_greedy.argtypes = [
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_int64, ctypes.c_int, ctypes.c_float,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ]
+            L.q4_engine_dfly2_spec_greedy.restype = ctypes.c_int
+            L.q4_engine_dfly2_spec_verify.argtypes = [
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_int64, ctypes.c_int, ctypes.c_float,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ]
+            L.q4_engine_dfly2_spec_verify.restype = ctypes.c_int
 
     def set_mtp(self, enabled: bool) -> None:
         if not self.mtp_loaded:
@@ -2101,14 +2132,21 @@ class Qwen4NpuModel:
         preset_draft: list[int] | None = None,
     ) -> tuple[list[int], int] | None:
         """Wave 36B + 67A: Fused 1-epoch Stacked N-gram Preset + Native MTP draft + target spec_verify + overlapped-exit spec_commit!"""
-        if not self.mtp_enabled or k <= 0:
+        use_dfly2 = self.dfly2_enabled and not self.mtp_enabled
+        if (not self.mtp_enabled and not use_dfly2) or k <= 0:
             return None
         k_c = min(int(k), 7)
         emitted_arr = np.empty(k_c + 1, dtype=np.int64)
         n_dr = ctypes.c_int(0)
         n_ac = ctypes.c_int(0)
         np_len = 0
-        if preset_draft:
+        if use_dfly2:
+            df_mm = max(float(min_margin), 1.5)
+            n_emit = int(self.lib.q4_engine_dfly2_spec_greedy(
+                self.eng, int(slot_id), int(last_tok), k_c, ctypes.c_float(df_mm),
+                emitted_arr.ctypes.data, ctypes.byref(n_dr), ctypes.byref(n_ac),
+            ))
+        elif preset_draft:
             pre_arr = np.asarray(preset_draft[:k_c], dtype=np.int64)
             np_len = int(pre_arr.size)
             n_emit = int(self.lib.q4_engine_mtp_spec_greedy_ex(
@@ -2168,7 +2206,8 @@ class Qwen4NpuModel:
         preset_draft: list[int] | None = None,
     ) -> tuple[list[int], int] | None:
         """Wave 36B + 67A: Fused 1-epoch Stacked N-gram Preset + Native MTP draft + target spec_verify + Leviathan rejection sampling!"""
-        if not self.mtp_enabled or k <= 0:
+        use_dfly2 = self.dfly2_enabled and not self.mtp_enabled
+        if (not self.mtp_enabled and not use_dfly2) or k <= 0:
             return None
         if rng is None:
             rng = np.random.default_rng()
@@ -2177,7 +2216,13 @@ class Qwen4NpuModel:
         logits_all = self._get_spec_logits_buf(k_c + 1)
         ams = np.empty(k_c + 1, dtype=np.int32)
         np_len = 0
-        if preset_draft:
+        if use_dfly2:
+            df_mm = max(float(min_margin), 1.5)
+            nd = int(self.lib.q4_engine_dfly2_spec_verify(
+                self.eng, int(slot_id), int(last_tok), k_c, ctypes.c_float(df_mm),
+                draft_arr.ctypes.data, logits_all.ctypes.data, ams.ctypes.data,
+            ))
+        elif preset_draft:
             pre_arr = np.asarray(preset_draft[:k_c], dtype=np.int64)
             np_len = int(pre_arr.size)
             nd = int(self.lib.q4_engine_mtp_spec_verify_ex(

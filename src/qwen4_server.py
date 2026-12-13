@@ -166,6 +166,7 @@ class Qwen4Scheduler:
         mtp_min_margin: float = 1.2,
         chunk_prefill_size: int = 512,
         default_think_budget: int = 0,
+        dfly2_path: str | None = None,
     ):
         self.model_dir = model_dir
         self.repo_root = repo_root
@@ -182,6 +183,7 @@ class Qwen4Scheduler:
         self.mtp_min_margin = float(mtp_min_margin)
         self.chunk_prefill_size = max(0, int(chunk_prefill_size))
         self.default_think_budget = int(default_think_budget)
+        self.dfly2_path = (dfly2_path or '').strip() or None
         self._think_close_id: int = -1
         self._think_forced_short: list[int] = []
         self._think_forced_long: list[int] = []
@@ -830,7 +832,7 @@ class Qwen4Scheduler:
             if req.in_think and req.think_limit > 0:
                 rem_toks = min(rem_toks, max(1, req.think_limit - req.think_used))
             if rem_toks >= 2:
-                use_mtp = self.mtp_enable and self.model.mtp_enabled and self.mtp_k > 0
+                use_mtp = self.mtp_enable and (self.model.mtp_enabled or self.model.dfly2_enabled) and self.mtp_k > 0
                 if req.ngram_idx is None:
                     req.ngram_idx = make_suffix_drafter(req.seen_ids, min_n=4 if use_mtp else 3, ring_sam=getattr(self, "_sam_ring", None))
                 # Wave 44A: 4-gram >=3 draft threshold (+37 t/s on code editing/refactoring, 0 false hits on novel code!)
@@ -1005,6 +1007,7 @@ class Qwen4Scheduler:
                 lm_mode=self.lm_mode,
                 prefix_cache_bytes=self.prefix_cache_bytes,
                 enable_mtp=self.mtp_enable,
+                dfly2_path=self.dfly2_path,
             )
         except BaseException as exc:
             self._init_error = exc
@@ -1150,6 +1153,7 @@ def create_app(args: argparse.Namespace) -> FastAPI:
             mtp_min_margin=args.mtp_min_margin,
             chunk_prefill_size=args.chunk_prefill_size,
             default_think_budget=int(getattr(args, "think_budget", 0)),
+            dfly2_path=(getattr(args, "dfly2_path", "") or None),
         )
         await asyncio.to_thread(sched.wait_ready)
         if vision_enc is not None and getattr(args, "preload_vision", False):
@@ -1553,6 +1557,7 @@ def main() -> None:
     ap.add_argument("--default-thinking", action="store_true", help="Enable Qwen4 thinking (<think>) by default when not specified in request")
     ap.add_argument("--reasoning-effort", default=None, choices=["xhigh", "high", "low", "off"], help="Default Qwen4 reasoning effort")
     ap.add_argument("--think-budget", type=int, default=int(os.environ.get("HTR_THINK_BUDGET", "0")), help="Max <think> tokens (0=auto capped half, >0=explicit, -1=disabled)")
+    ap.add_argument("--dfly2-path", type=str, default=os.environ.get("HTR_DFLY2_PATH", ""), help="Optional path to DFly2 .hfd drafter (116 MiB, 0 B draft KV, replaces MTP-3)")
     ap.add_argument("--vision-weights", default=None, help="Optional path to vision_bf16.safetensors (auto-detected in --model-dir)")
     ap.add_argument("--vision-min-pixels", type=int, default=DEFAULT_MIN_PIXELS, help="Minimum image pixels for Qwen4 vision smart_resize")
     ap.add_argument("--vision-max-pixels", type=int, default=DEFAULT_MAX_PIXELS, help="Maximum image pixels for Qwen4 vision smart_resize (default 1024x1024 = 1024 tokens)")
