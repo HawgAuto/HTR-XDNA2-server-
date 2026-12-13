@@ -150,7 +150,7 @@ class Qwen4Scheduler:
         self.prefix_cache_bytes = prefix_cache_bytes
         self.spec_enable = bool(spec_enable)
         self.mspec_enable = bool(mspec_enable) and bool(spec_enable)
-        self._sam_ring = BoundedSAM(max_toks=8192) if os.environ.get("HTR_SAM_RING", "0").strip() == "1" else None
+        self._sam_ring = BoundedSAM(max_toks=8192) if os.environ.get("HTR_SAM_RING", "1").strip() != "0" else None
         self.mtp_enable = bool(mtp_enable)
         self.mtp_k = max(0, min(int(mtp_k), 7))
         self.mtp_min_margin = float(mtp_min_margin)
@@ -815,7 +815,7 @@ class Qwen4Scheduler:
         any_need_logits = any(r.need_logits for r in self._active)
 
         # Concurrent Multi-Slot Speculative Decoding with Per-Slot Ragged M<=12 Water-Filling!
-        if 2 <= B <= 4 and self.mspec_enable:
+        if 2 <= B <= 8 and self.mspec_enable:
             rooms = [
                 min(r.max_tokens - r.emitted, self.max_seq - 1 - len(r.seen_ids))
                 for r in self._active

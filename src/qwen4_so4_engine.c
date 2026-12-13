@@ -130,7 +130,7 @@ extern void qwen4_ple_get_stats(const qwen4_ple_ssd_t* c, uint64_t out18[18]);
 #define Q4_MAX_LO_M      8192
 #define Q4_MAX_SLOTS     8
 #define Q4_MAX_VERIFY_M  12
-#define Q4_MSPEC_MAX_SLOTS 4
+#define Q4_MSPEC_MAX_SLOTS 8
 #define Q4_MTP_PEND_CAP  16
 #define Q4_MTP_KV_CHUNK  512
 
@@ -3732,9 +3732,15 @@ static inline void q4_res_ring_mb(
 }
 
 static inline void q4_res_wait(q4_engine_t* e) {
+  static int force_spin = -1;
+  if (__builtin_expect(force_spin < 0, 0)) {
+    const char* ev = getenv("HTR_RES_WAIT_SPIN");
+    force_spin = (ev && atoi(ev) > 0) ? 1 : 0;
+  }
   const uint32_t g = e->res_gen;
   volatile uint32_t* dp = (volatile uint32_t*)xdna_buf_ptr(e->res_done_bo);
   uint32_t rem = 0xFFFFu;
+  int iters = 0;
   while (rem) {
     uint32_t m = rem;
     while (m) {
@@ -3749,7 +3755,17 @@ static inline void q4_res_wait(q4_engine_t* e) {
       m &= m - 1u;
       if (dp[p * 16] == g) rem &= ~(1u << p);
     }
-    if (rem) _mm_pause();
+    if (rem) {
+      ++iters;
+      if (force_spin || iters < 256) {
+        _mm_pause();
+      } else if (iters < 1024) {
+        for (int k = 0; k < 16; ++k) _mm_pause();
+      } else {
+        struct timespec ts = {0, 2000};
+        nanosleep(&ts, NULL);
+      }
+    }
   }
 }
 
@@ -18021,7 +18037,10 @@ static void q4_dequant_b128_f32_rot(
 
 static void q4_init_lm_screen(q4_engine_t* e) {
   const char* ev = getenv("HTR_TGT_LM_SCREEN");
-  if (ev && atoi(ev) <= 0) return;
+  const int want_tgt_scr = (!ev || atoi(ev) > 0) ? 1 : 0;
+  const char* mev = getenv("HTR_MTP_LM_SCREEN");
+  const int want_mtp_scr = (!mev || atoi(mev) > 0) ? 1 : 0;
+  if (!want_tgt_scr && !want_mtp_scr) return;
   if (!e->lm_head_0.su || !e->lm_head_1.su) return;
   const uint8_t* dense_src = e->dense_cpu ? e->dense_cpu : (const uint8_t*)xdna_buf_ptr(e->bo_dense);
   if (!dense_src) return;
@@ -18165,11 +18184,11 @@ static void q4_init_lm_screen(q4_engine_t* e) {
       }
     }
   }
-  e->lm_scr_enabled = 1;
-  fprintf(stderr, "[Qwen4 LM Screen] 2-bit g=128+H128 (%s, %.1f MiB) %s in %.2fs | K_g=%d K_s=%d gap=%.2f\n",
+  e->lm_scr_enabled = want_tgt_scr;
+  fprintf(stderr, "[Qwen4 LM Screen] 2-bit g=128+H128 (%s, %.1f MiB) %s in %.2fs | tgt=%d mtp=%d K_g=%d K_s=%d gap=%.2f\n",
           e->lm_scr_unif ? "unif" : "lloyd", (double)data_bytes / (1024.0 * 1024.0),
           loaded_cache ? "loaded" : "built", q4_now_s() - t0,
-          e->lm_scr_k_greedy, e->lm_scr_k_sampled, e->lm_scr_min_gap);
+          e->lm_scr_enabled, e->mtp_lm_scr_enabled, e->lm_scr_k_greedy, e->lm_scr_k_sampled, e->lm_scr_min_gap);
 }
 
 #define Q4_LM_SCR_SCAN_IMPL(NB) \
@@ -27479,7 +27498,7 @@ int q4_engine_spec_commit_multi(
   const size_t ple_b = (size_t)Q4_PLE_STATE_LEN * Q4_HC_H * sizeof(float);
   const size_t idx_raw_b = (size_t)Q4_N_QSA * Q4_IDX_COMP * Q4_IDX_D * sizeof(float);
   const size_t comp_slot_stride = (size_t)(e->max_seq / Q4_IDX_COMP + 2) * Q4_IDX_D;
-  int need_conv_fix[Q4_MSPEC_MAX_SLOTS] = {0, 0, 0, 0};
+  int need_conv_fix[Q4_MSPEC_MAX_SLOTS] = {0};
   int any_conv_fix = 0;
   int any_ssm_replay = 0;
 
@@ -28509,7 +28528,7 @@ static void q4_mtp_step_m1_fused(
     if (bm & (1u << 3)) bm |= (1u << 2);
     if (__builtin_popcount(bm) < 7) band_mask_m1 = bm;
   }
-  const int use_mtp_lm_scr = (e->mtp_lm_scr_enabled && e->lm_scr_enabled && e->lm_scr_data != NULL &&
+  const int use_mtp_lm_scr = (e->mtp_lm_scr_enabled && e->lm_scr_data != NULL &&
                               n_thr == 16 && e->lm_head_0.wsum != NULL && e->lm_head_1.wsum != NULL);
   const int use_k3_draft = (!use_mtp_lm_scr && e->mtp_lm_k3_loaded && use_short_m1 &&
                             vcap_cfg >= 512 && vcap_cfg <= e->mtp_lm_k3_vocab_cap);
@@ -29663,7 +29682,7 @@ static void q4_mtp_step_batch_fused(
     if (bm & (1u << 3)) bm |= (1u << 2);
     if (__builtin_popcount(bm) < 7) band_mask_b = bm;
   }
-  const int use_mtp_lm_scr = (e->mtp_lm_scr_enabled && e->lm_scr_enabled && e->lm_scr_data != NULL &&
+  const int use_mtp_lm_scr = (e->mtp_lm_scr_enabled && e->lm_scr_data != NULL &&
                               e->lm_head_0.wsum != NULL && e->lm_head_1.wsum != NULL);
   const int use_k3_draft = (!use_mtp_lm_scr && e->mtp_lm_k3_loaded && use_short_b &&
                             vcap_b >= 512 && vcap_b <= e->mtp_lm_k3_vocab_cap);
@@ -31351,8 +31370,8 @@ int q4_engine_mspec_draft_verify_ragged(
     return -4;
 
   const int caller_step = K_stride + 1;
-  int max_k[Q4_MSPEC_MAX_SLOTS] = {0, 0, 0, 0};
-  int need_k[Q4_MSPEC_MAX_SLOTS] = {0, 0, 0, 0};
+  int max_k[Q4_MSPEC_MAX_SLOTS] = {0};
+  int need_k[Q4_MSPEC_MAX_SLOTS] = {0};
   int max_k_any = 0, max_need_k = 0;
   for (int s = 0; s < B_slots; ++s) {
     int sid = slot_ids[s];
@@ -31391,7 +31410,7 @@ int q4_engine_mspec_draft_verify_ragged(
   q4_ple_pre_cancel(e);
   const int ms_ple_warm = (max_k_any > 0 && e->ple_ssd && e->ple_thr_alive);
   int64_t ms_ple_p2[Q4_MSPEC_MAX_SLOTS][2];
-  int ms_ple_sub[Q4_MSPEC_MAX_SLOTS] = {0, 0, 0, 0};
+  int ms_ple_sub[Q4_MSPEC_MAX_SLOTS] = {0};
   int ms_ple_inflight = 0;
   if (ms_ple_warm) {
     for (int s = 0; s < B_slots; ++s) {
@@ -31407,8 +31426,8 @@ int q4_engine_mspec_draft_verify_ragged(
     ms_ple_inflight = 1;
   }
 
-  int slot_k[Q4_MSPEC_MAX_SLOTS] = {0, 0, 0, 0};
-  int did_k0[Q4_MSPEC_MAX_SLOTS] = {0, 0, 0, 0};
+  int slot_k[Q4_MSPEC_MAX_SLOTS] = {0};
+  int did_k0[Q4_MSPEC_MAX_SLOTS] = {0};
 
   if (max_k_any > 0) {
     // 2. Batched KV-only sync of pending [0..P-2] target states for slots needing MTP
@@ -31419,7 +31438,7 @@ int q4_engine_mspec_draft_verify_ragged(
         float      kv_h[8 * Q4_HC_H] __attribute__((aligned(64)));
         int        kv_pos[8];
         int        kv_m = 0;
-        int        sl_take[Q4_MSPEC_MAX_SLOTS] = {0, 0, 0, 0};
+        int        sl_take[Q4_MSPEC_MAX_SLOTS] = {0};
         for (int s = 0; s < B_slots; ++s) {
           if (need_k[s] <= 0) continue;
           q4_slot_t* sl = &e->slots[slot_ids[s]];
@@ -31460,14 +31479,14 @@ int q4_engine_mspec_draft_verify_ragged(
     float* h_cur[Q4_MSPEC_MAX_SLOTS];
     float bak_raw_k[Q4_MSPEC_MAX_SLOTS][Q4_IDX_COMP * Q4_IDX_D] __attribute__((aligned(64)));
     uint16_t bak_comp_k[Q4_MSPEC_MAX_SLOTS][4 * Q4_IDX_D] __attribute__((aligned(64)));
-    int bak_b0[Q4_MSPEC_MAX_SLOTS] = {0, 0, 0, 0};
-    int bak_nb[Q4_MSPEC_MAX_SLOTS] = {0, 0, 0, 0};
-    int bak_valid[Q4_MSPEC_MAX_SLOTS] = {0, 0, 0, 0};
+    int bak_b0[Q4_MSPEC_MAX_SLOTS] = {0};
+    int bak_nb[Q4_MSPEC_MAX_SLOTS] = {0};
+    int bak_valid[Q4_MSPEC_MAX_SLOTS] = {0};
 
     int slot_active[Q4_MSPEC_MAX_SLOTS];
     float sc_cum_s[Q4_MSPEC_MAX_SLOTS];
     float sc_exp_tok[Q4_MSPEC_MAX_SLOTS];
-    int n_pre_b[Q4_MSPEC_MAX_SLOTS] = {0, 0, 0, 0};
+    int n_pre_b[Q4_MSPEC_MAX_SLOTS] = {0};
     const int is_sampled_ms = (logits_out != NULL && !commit_greedy);
     const int use_cal = (e->mtp_conf_mode == 2 && e->spec_cost_loaded);
     const float* cal_ms  = is_sampled_ms ? e->sc_cal_s  : e->sc_cal_g;
@@ -31614,8 +31633,8 @@ int q4_engine_mspec_draft_verify_ragged(
         }
       }
 
-      int32_t preds[Q4_MSPEC_MAX_SLOTS] = {0, 0, 0, 0};
-      float   margins[Q4_MSPEC_MAX_SLOTS] = {0, 0, 0, 0};
+      int32_t preds[Q4_MSPEC_MAX_SLOTS] = {0};
+      float   margins[Q4_MSPEC_MAX_SLOTS] = {0};
       float*  h_nxt_pool = (k & 1) ? h_buf0 : h_buf1;
 
       if (n_act == 1) {
@@ -31657,7 +31676,7 @@ int q4_engine_mspec_draft_verify_ragged(
         t_mtp_so_far += t_mtp_round;
       }
 
-      int slot_to_a[Q4_MSPEC_MAX_SLOTS] = {-1, -1, -1, -1};
+      int slot_to_a[Q4_MSPEC_MAX_SLOTS]; for (int i = 0; i < Q4_MSPEC_MAX_SLOTS; ++i) slot_to_a[i] = -1;
       for (int a = 0; a < n_act; ++a) slot_to_a[act_s[a]] = a;
 
       // Update per-slot survival & prune any individually hopeless tail token!
@@ -31826,7 +31845,7 @@ int q4_engine_mspec_draft_verify_k(
 
   if (commit_greedy && e->mspec_ragged_enabled && K_per_slot >= 2) {
     int32_t max_ks[Q4_MSPEC_MAX_SLOTS];
-    int32_t eff_ks[Q4_MSPEC_MAX_SLOTS] = {0, 0, 0, 0};
+    int32_t eff_ks[Q4_MSPEC_MAX_SLOTS] = {0};
     for (int s = 0; s < B_slots; ++s) max_ks[s] = K_per_slot;
     int rc = q4_engine_mspec_draft_verify_ragged(
         e, slot_ids, last_toks, draft_io, B_slots, K_per_slot, max_ks, min_margin,
@@ -31840,7 +31859,7 @@ int q4_engine_mspec_draft_verify_k(
   }
 
   // 1. Validate ALL slots BEFORE mutating any MTP state!
-  int need_k[Q4_MSPEC_MAX_SLOTS] = {0, 0, 0, 0};
+  int need_k[Q4_MSPEC_MAX_SLOTS] = {0};
   int max_need_k = 0;
   for (int s = 0; s < B_slots; ++s) {
     int sid = slot_ids[s];
@@ -31897,7 +31916,7 @@ int q4_engine_mspec_draft_verify_k(
       float      kv_h[8 * Q4_HC_H] __attribute__((aligned(64)));
       int        kv_pos[8];
       int        kv_m = 0;
-      int        sl_take[Q4_MSPEC_MAX_SLOTS] = {0, 0, 0, 0};
+      int        sl_take[Q4_MSPEC_MAX_SLOTS] = {0};
       for (int s = 0; s < B_slots; ++s) {
         if (need_k[s] <= 0) continue;
         q4_slot_t* sl = &e->slots[slot_ids[s]];
@@ -31937,9 +31956,9 @@ int q4_engine_mspec_draft_verify_k(
     const float* h_cur[Q4_MSPEC_MAX_SLOTS];
     float bak_raw_k[Q4_MSPEC_MAX_SLOTS][Q4_IDX_COMP * Q4_IDX_D] __attribute__((aligned(64)));
     uint16_t bak_comp_k[Q4_MSPEC_MAX_SLOTS][4 * Q4_IDX_D] __attribute__((aligned(64)));
-    int bak_b0[Q4_MSPEC_MAX_SLOTS] = {0, 0, 0, 0};
-    int bak_nb[Q4_MSPEC_MAX_SLOTS] = {0, 0, 0, 0};
-    int bak_valid[Q4_MSPEC_MAX_SLOTS] = {0, 0, 0, 0};
+    int bak_b0[Q4_MSPEC_MAX_SLOTS] = {0};
+    int bak_nb[Q4_MSPEC_MAX_SLOTS] = {0};
+    int bak_valid[Q4_MSPEC_MAX_SLOTS] = {0};
 
     float cum_p_b[Q4_MSPEC_MAX_SLOTS];
     float sc_cum_s_b[Q4_MSPEC_MAX_SLOTS];
@@ -31997,8 +32016,8 @@ int q4_engine_mspec_draft_verify_k(
         if (draft_io[s * K_per_slot + k] < 0) any_need_pred = 1;
       }
 
-      int32_t preds[Q4_MSPEC_MAX_SLOTS] = {0, 0, 0, 0};
-      float   margins[Q4_MSPEC_MAX_SLOTS] = {0, 0, 0, 0};
+      int32_t preds[Q4_MSPEC_MAX_SLOTS] = {0};
+      float   margins[Q4_MSPEC_MAX_SLOTS] = {0};
       float*  h_nxt_pool = (k & 1) ? h_buf0 : h_buf1;
 
       if (n_act == 1) {
@@ -32035,7 +32054,7 @@ int q4_engine_mspec_draft_verify_k(
       }
 
       if (use_pav_ms) {
-        int slot_to_a[Q4_MSPEC_MAX_SLOTS] = {-1, -1, -1, -1};
+        int slot_to_a[Q4_MSPEC_MAX_SLOTS]; for (int i = 0; i < Q4_MSPEC_MAX_SLOTS; ++i) slot_to_a[i] = -1;
         for (int a = 0; a < n_act; ++a) slot_to_a[act_s[a]] = a;
         int stop_early = 0;
         for (int s = 0; s < B_slots; ++s) {
