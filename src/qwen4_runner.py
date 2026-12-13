@@ -36,7 +36,7 @@ from tokenizers import Tokenizer
 Q4_N_LAYERS = 40
 Q4_VOCAB = 248320
 Q4_MAX_SLOTS = 8
-Q4_MAX_VERIFY_M = 12
+Q4_MAX_VERIFY_M = 16
 Q4_EOS_IDS = {248046, 248044}  # <|im_end|>, <|endoftext|>
 
 

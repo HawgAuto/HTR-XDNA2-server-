@@ -130,7 +130,8 @@ extern void qwen4_ple_get_stats(const qwen4_ple_ssd_t* c, uint64_t out18[18]);
 #define Q4_MAX_CHUNK     512
 #define Q4_MAX_LO_M      8192
 #define Q4_MAX_SLOTS     8
-#define Q4_MAX_VERIFY_M  12
+#define Q4_MAX_VERIFY_M  16
+#define Q4_MAX_MOE_PAIRS (Q4_MAX_VERIFY_M * 9 + 16)
 #define Q4_MSPEC_MAX_SLOTS 8
 #define Q4_MTP_PEND_CAP  16
 #define Q4_MTP_KV_CHUNK  512
@@ -19173,6 +19174,10 @@ Q4_LM_SCR_SCAN_IMPL(9)
 Q4_LM_SCR_SCAN_IMPL(10)
 Q4_LM_SCR_SCAN_IMPL(11)
 Q4_LM_SCR_SCAN_IMPL(12)
+Q4_LM_SCR_SCAN_IMPL(13)
+Q4_LM_SCR_SCAN_IMPL(14)
+Q4_LM_SCR_SCAN_IMPL(15)
+Q4_LM_SCR_SCAN_IMPL(16)
 #undef Q4_LM_SCR_SCAN_IMPL
 
 static inline void q4_lm_scr_select_token_blocks(
@@ -19363,7 +19368,11 @@ static inline void q4_lm_scr_scan_range(
     case  9: q4_lm_scr_scan_b9 (e, b0, b1, logits_out); break;
     case 10: q4_lm_scr_scan_b10(e, b0, b1, logits_out); break;
     case 11: q4_lm_scr_scan_b11(e, b0, b1, logits_out); break;
-    default: q4_lm_scr_scan_b12(e, b0, b1, logits_out); break;
+    case 12: q4_lm_scr_scan_b12(e, b0, b1, logits_out); break;
+    case 13: q4_lm_scr_scan_b13(e, b0, b1, logits_out); break;
+    case 14: q4_lm_scr_scan_b14(e, b0, b1, logits_out); break;
+    case 15: q4_lm_scr_scan_b15(e, b0, b1, logits_out); break;
+    default: q4_lm_scr_scan_b16(e, b0, b1, logits_out); break;
   }
 }
 
@@ -25065,8 +25074,8 @@ static int q4_decode_batch_fused(
   float    sh_gate_arr[Q4_MAX_VERIFY_M];
   int      top_idx[Q4_MAX_VERIFY_M][Q4_TOP_K];
   float    top_w[Q4_MAX_VERIFY_M][Q4_TOP_K];
-  int      ex_ids[112], ex_cnt[112], ex_base[112], E_tot = 0;
-  int      pair_tok[112], pair_ex[112];
+  int      ex_ids[Q4_MAX_MOE_PAIRS], ex_cnt[Q4_MAX_MOE_PAIRS], ex_base[Q4_MAX_MOE_PAIRS], E_tot = 0;
+  int      pair_tok[Q4_MAX_MOE_PAIRS], pair_ex[Q4_MAX_MOE_PAIRS];
   struct { int v; int pad[15]; } mb_lm_claim_s __attribute__((aligned(64)));
   struct { int v; int pad[15]; } mb_lm_done_s  __attribute__((aligned(64)));
   struct { int v; int pad[15]; } mb_lm_next_s  __attribute__((aligned(64)));
@@ -25088,7 +25097,7 @@ static int q4_decode_batch_fused(
   struct { int v; int pad[15]; } mb_hc_bar_cnt __attribute__((aligned(64)));
   struct { int v; int pad[15]; } mb_hc_bar_gen __attribute__((aligned(64)));
   struct { int v; int pad[15]; } mb_out_done_s __attribute__((aligned(64)));
-  int mb_ex_done[112] __attribute__((aligned(64)));
+  int mb_ex_done[Q4_MAX_MOE_PAIRS] __attribute__((aligned(64)));
   float env_w13_c = -1.0f, env_w2_c = -1.0f;
   {
     const char* ev = getenv("HTR_RES_B_W13_COST");
@@ -25109,7 +25118,7 @@ static int q4_decode_batch_fused(
   mb_out_done_s.v = 0;
   float    mb_lm_bv[16][Q4_MAX_VERIFY_M] __attribute__((aligned(64)));
   int      mb_lm_bi[16][Q4_MAX_VERIFY_M] __attribute__((aligned(64)));
-  float    pair_w[112];
+  float    pair_w[Q4_MAX_MOE_PAIRS];
   const int P_tot = B * 9;
   int32_t  qsa_sel_blks[Q4_MAX_VERIFY_M][Q4_IDX_BUDGET / Q4_IDX_COMP];
   int      qsa_n_sel[Q4_MAX_VERIFY_M];
@@ -25880,9 +25889,9 @@ static int q4_decode_batch_fused(
               }
               if (tid < 4) {
                 q4_bf16_nb16_tile_blk(L->gdn_in_ab_nb16, e->sc_xbf16, Q4_H, ab_buf, 2 * Q4_GDN_NV, B, tid, Q4_H);
-              } else if (tid < 4 + B) {
-                int m = tid - 4;
-                if (mb_hc_fp16) q4_hc_inj_dot_1_fp16(&L->attn_hc, sc_Hn_fp16 + (size_t)m * Q4_HC_FP16_TOK, pre_inj[m]); else q4_hc_inj_dot_1(&L->attn_hc, e->sc_Hn + (size_t)m * Q4_HC_H, pre_inj[m]);
+              } else {
+                for (int m = tid - 4; m < B; m += 12)
+                  if (mb_hc_fp16) q4_hc_inj_dot_1_fp16(&L->attn_hc, sc_Hn_fp16 + (size_t)m * Q4_HC_FP16_TOK, pre_inj[m]); else q4_hc_inj_dot_1(&L->attn_hc, e->sc_Hn + (size_t)m * Q4_HC_H, pre_inj[m]);
               }
               if (tid == 0) q4_res_wait(e);
               #pragma omp barrier
@@ -25906,9 +25915,9 @@ static int q4_decode_batch_fused(
           } else {
             if (tid < 4) {
               q4_bf16_nb16_tile_blk(L->gdn_in_ab_nb16, e->sc_xbf16, Q4_H, ab_buf, 2 * Q4_GDN_NV, B, tid, Q4_H);
-            } else if (tid < 4 + B) {
-              int m = tid - 4;
-              if (mb_hc_fp16) q4_hc_inj_dot_1_fp16(&L->attn_hc, sc_Hn_fp16 + (size_t)m * Q4_HC_FP16_TOK, pre_inj[m]); else q4_hc_inj_dot_1(&L->attn_hc, e->sc_Hn + (size_t)m * Q4_HC_H, pre_inj[m]);
+            } else {
+              for (int m = tid - 4; m < B; m += 12)
+                if (mb_hc_fp16) q4_hc_inj_dot_1_fp16(&L->attn_hc, sc_Hn_fp16 + (size_t)m * Q4_HC_FP16_TOK, pre_inj[m]); else q4_hc_inj_dot_1(&L->attn_hc, e->sc_Hn + (size_t)m * Q4_HC_H, pre_inj[m]);
             }
             #pragma omp barrier
             for (int k = 0; k < 6; ++k) {
@@ -27184,16 +27193,16 @@ static int q4_decode_batch_fused(
           for (int m = 0; m < B; ++m)
             q4_router_top8_avx512(router_logits + (size_t)m * Q4_N_EXPERTS, top_idx[m], top_w[m]);
           npu_r_done = 0;
-        } else if (tid <= B) {
-          int m = tid - 1;
-          if (mb_hc_fp16) q4_hc_inj_dot_1_fp16(&L->mlp_hc, sc_Hn_fp16 + (size_t)m * Q4_HC_FP16_TOK, pre_inj[m]); else q4_hc_inj_dot_1(&L->mlp_hc, e->sc_Hn + (size_t)m * Q4_HC_H, pre_inj[m]);
+        } else {
+          for (int m = tid - 1; m < B; m += 15)
+            if (mb_hc_fp16) q4_hc_inj_dot_1_fp16(&L->mlp_hc, sc_Hn_fp16 + (size_t)m * Q4_HC_FP16_TOK, pre_inj[m]); else q4_hc_inj_dot_1(&L->mlp_hc, e->sc_Hn + (size_t)m * Q4_HC_H, pre_inj[m]);
         }
         // Phase 2: Build descending-cnt expert list, splitting any cnt > 8 expert into (8, cnt-8) chunks so all ex_cnt <= 8!
         if (tid == 0) {
           int counts[Q4_N_EXPERTS]; memset(counts, 0, sizeof(counts));
           for (int m = 0; m < B; ++m)
             for (int k = 0; k < Q4_TOP_K; ++k) counts[top_idx[m][k]]++;
-          int act_ex[112], n_act = 0;
+          int act_ex[Q4_MAX_MOE_PAIRS], n_act = 0;
           for (int ex = 0; ex < Q4_N_EXPERTS; ++ex) if (counts[ex] > 0) act_ex[n_act++] = ex;
           for (int i = 1; i < n_act; ++i) {
             int kex = act_ex[i], kc = counts[kex], j = i - 1;
@@ -27211,7 +27220,7 @@ static int q4_decode_batch_fused(
               pair_tok[m] = m; pair_ex[m] = 1; pair_w[m] = sh_gate_arr[m];
             }
           }
-          int ex_to_ei[Q4_N_EXPERTS], ex_to_ei2[Q4_N_EXPERTS], ex_cur[112], p_cur = B;
+          int ex_to_ei[Q4_N_EXPERTS], ex_to_ei2[Q4_N_EXPERTS], ex_cur[Q4_MAX_MOE_PAIRS], p_cur = B;
           for (int i = 0; i < n_act; ++i) {
             int ex = act_ex[i], c_tot = counts[ex];
             int c0 = (c_tot > 8) ? 8 : c_tot;
@@ -33789,13 +33798,14 @@ static inline float q4_mspec_t_ver_est(int B_slots, int M_tot) {
     float cliff = (M_tot > 8) ? 1.30f : 0.0f;
     return base + 1.45f * (float)m_lo + cliff + 1.60f * (float)m_hi;
   }
-  float base = 31.5f + 6.5f * (float)(B_slots - 1);
+  // Q11.2: Silicon-calibrated on 54 W STAPM for B=3..8, M=B..16 (<0.8 ms fit error!)
+  float base = 31.0f + 1.9f * (float)B_slots;
   int d = M_tot - B_slots;
   if (d <= 0) return base;
   int m_lo = (B_slots >= 8) ? 0 : ((M_tot <= 8) ? d : (8 - B_slots));
   int m_hi = (M_tot > 8) ? (M_tot - (B_slots > 8 ? B_slots : 8)) : 0;
-  float cliff = (M_tot > 8) ? 1.8f : 0.0f;
-  return base + 2.0f * (float)m_lo + cliff + 1.9f * (float)m_hi;
+  float cliff = (M_tot > 8) ? 3.5f : 0.0f;
+  return base + 1.45f * (float)m_lo + cliff + 2.05f * (float)m_hi;
 }
 
 // Sprint 2E: True Per-Slot Ragged M<=12 Water-Filling Multi-Slot Speculative Draft + Verify!
