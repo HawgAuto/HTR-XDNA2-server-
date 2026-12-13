@@ -3339,6 +3339,7 @@ typedef struct q4_engine {
 
   // Wave 36A: Native Qwen4 Multi-Token Predictor (MTP) — 1-layer QSA+MoE (~344 MiB lean RAM!)
   int          mtp_loaded;
+  float        mtp_ced_tau;
   int          mtp_enabled;
   int          mtp_vocab_cap; // Wave 36B: 0-RAM adaptive vocab shortlist cap (multiple of 512 <= 124928; 0=full 248320, default 98304)
   int          mtp_lm_np;     // Wave 36B: override NPU LM passes for MTP shortlist (0=auto-scaled)
@@ -17615,6 +17616,14 @@ q4_engine_t* q4_engine_create(
       else if (strcmp(em, "i8") == 0 || strcmp(em, "int8") == 0 || strcmp(em, "2") == 0) e->snap_ssm_mode = 2;
     }
   }
+  e->mtp_ced_tau = 0.25f; // Q3.4: 0-TV lossless CED-MoE inside MTP drafter (native weights #42; opt-out HTR_MTP_CED_TAU=0)
+  {
+    const char* ec = getenv("HTR_MTP_CED_TAU");
+    if (ec && *ec) {
+      float tv = strtof(ec, NULL);
+      if (tv >= 0.0f && tv < 1.0f) e->mtp_ced_tau = tv;
+    }
+  }
   e->mspec_ragged_enabled = 1;
   {
     const char* ev = getenv("HTR_MSPEC_RAGGED");
@@ -28863,6 +28872,7 @@ static void q4_mtp_step_m1_fused(
 
   float    moe_logits[Q4_N_EXPERTS] __attribute__((aligned(64)));
   int      moe_top_idx[Q4_TOP_K];
+  int      moe_n_keep = Q4_TOP_K;
   float    moe_w9[9];
   uint8_t  moe_x13[9][Q4_H] __attribute__((aligned(64)));
   uint8_t  moe_x2[9][Q4_I_MOE] __attribute__((aligned(64)));
@@ -29334,29 +29344,40 @@ static void q4_mtp_step_m1_fused(
           _mm512_store_ps(moe_logits + (2 * r + 1) * 16, q4_bf16_nb16_m1_blk(x_u32, L->router_w_nb16, 2 * r + 1, Q4_H / 2));
           if (__atomic_add_fetch(&moe_router_done, 1, __ATOMIC_ACQ_REL) == 8) {
             q4_router_top8_avx512(moe_logits, moe_top_idx, moe_w9);
+            int nk = Q4_TOP_K;
+            if (e->mtp_ced_tau > 0.0f) {
+              float thr = moe_w9[0] * e->mtp_ced_tau;
+              nk = 1;
+              while (nk < Q4_TOP_K && moe_w9[nk] >= thr) ++nk;
+            }
+            moe_n_keep = nk;
             __atomic_store_n(&moe_top8_ready, 1, __ATOMIC_RELEASE);
           } else {
             while (!__atomic_load_n(&moe_top8_ready, __ATOMIC_ACQUIRE)) _mm_pause();
           }
-          q4_quant_x_vnni_1(e, e->sc_in, L->moe_scales + (size_t)moe_top_idx[r] * Q4_MOE_SC_F, Q4_H, &moe_sx13[r], moe_x13[r]);
+          if (r < moe_n_keep)
+            q4_quant_x_vnni_1(e, e->sc_in, L->moe_scales + (size_t)moe_top_idx[r] * Q4_MOE_SC_F, Q4_H, &moe_sx13[r], moe_x13[r]);
         }
         #pragma omp barrier
-        // Wave 43B: Barrier-free per-expert W13 -> SwiGLU -> W2 (-2 OMP barriers/draft!)
+        // Wave 43B + Q3.4: Barrier-free per-expert W13 -> SwiGLU -> W2 with 0-TV CED-MoE pruning!
         {
-          int k = tid >> 1, half = tid & 1, ex = moe_top_idx[k];
-          const uint8_t* w13 = L->moe_w + (size_t)ex * Q4_MOE_STRIDE;
-          const float* sc = L->moe_scales + (size_t)ex * Q4_MOE_SC_F;
-          const int32_t* ws = L->moe_wsum + (size_t)ex * Q4_MOE_WS_I;
-          for (int d = 0; d < 4; ++d) {
-            int loc = half * 4 + d;
-            int blk = (loc & 1) * 4 + (loc >> 1);
-            q4_vnni_unified_b128_m1(e, w13, ws, sc + Q4_H + Q4_MOE_W13_N, sc + Q4_H,
-                                    Q4_MOE_W13_N, Q4_H, blk, moe_x13[k], moe_sx13[k], moe_gu[k]);
-          }
-          if (__atomic_add_fetch(&mtp_w13_done[k].v, 1, __ATOMIC_ACQ_REL) == 2) {
-            const float* su2 = sc + Q4_H + 2 * Q4_MOE_W13_N;
-            q4_swiglu_quant_x2_512(e, moe_gu[k], su2, &moe_sx2[k], moe_x2[k]);
-            __atomic_store_n(&mtp_x2_rdy[k].v, 1, __ATOMIC_RELEASE);
+          int k = tid >> 1, half = tid & 1;
+          if (k < moe_n_keep) {
+            int ex = moe_top_idx[k];
+            const uint8_t* w13 = L->moe_w + (size_t)ex * Q4_MOE_STRIDE;
+            const float* sc = L->moe_scales + (size_t)ex * Q4_MOE_SC_F;
+            const int32_t* ws = L->moe_wsum + (size_t)ex * Q4_MOE_WS_I;
+            for (int d = 0; d < 4; ++d) {
+              int loc = half * 4 + d;
+              int blk = (loc & 1) * 4 + (loc >> 1);
+              q4_vnni_unified_b128_m1(e, w13, ws, sc + Q4_H + Q4_MOE_W13_N, sc + Q4_H,
+                                      Q4_MOE_W13_N, Q4_H, blk, moe_x13[k], moe_sx13[k], moe_gu[k]);
+            }
+            if (__atomic_add_fetch(&mtp_w13_done[k].v, 1, __ATOMIC_ACQ_REL) == 2) {
+              const float* su2 = sc + Q4_H + 2 * Q4_MOE_W13_N;
+              q4_swiglu_quant_x2_512(e, moe_gu[k], su2, &moe_sx2[k], moe_x2[k]);
+              __atomic_store_n(&mtp_x2_rdy[k].v, 1, __ATOMIC_RELEASE);
+            }
           }
         }
         {
@@ -29367,9 +29388,9 @@ static void q4_mtp_step_m1_fused(
           for (int pf = 0; pf < 768; pf += 64) _mm_prefetch((const char*)(w2_0 + pf), _MM_HINT_T0);
           q4_vnni_unified_b128_m1_fma(e, sh2_slab, L->sh_w2.wsum, L->sh_w2.rs, L->sh_w2.sv,
                                       Q4_H, Q4_I_MOE, blk, moe_x2[8], moe_sx2[8], moe_w9[8], acc_out, 1);
-          for (int k = 0; k < 8; ++k) {
+          for (int k = 0; k < moe_n_keep; ++k) {
             int ex = moe_top_idx[k];
-            if (k + 1 < 8) {
+            if (k + 1 < moe_n_keep) {
               const uint8_t* wn = L->moe_w + (size_t)moe_top_idx[k + 1] * Q4_MOE_STRIDE + Q4_MOE_W13_B + w2_col0_off;
               for (int pf = 0; pf < 768; pf += 64) _mm_prefetch((const char*)(wn + pf), _MM_HINT_T0);
             }
@@ -30027,7 +30048,7 @@ static void q4_mtp_step_batch_fused(
   int      E_tot = 0;
   struct { volatile int v; char pad[60]; } bmtp_hc_done[4];
   for (int i = 0; i < 4; ++i) bmtp_hc_done[i].v = 0;
-  const int P_tot = B * (Q4_TOP_K + 1);
+  int P_tot = B * (Q4_TOP_K + 1);
   uint8_t* x13_all = e->sc_thr_x13;
   uint8_t* x2_all  = e->sc_thr_x2;
   float*   sx13    = e->sc_thr_sx;
@@ -30477,11 +30498,21 @@ static void q4_mtp_step_batch_fused(
     }
     #pragma omp barrier
     if (tid == 0) {
-      for (int m = 0; m < B; ++m)
+      int n_keep[4];
+      const float ced_tau = e->mtp_ced_tau;
+      for (int m = 0; m < B; ++m) {
         q4_router_top8_avx512(router_logits + (size_t)m * Q4_N_EXPERTS, top_idx[m], top_w[m]);
+        int nk = Q4_TOP_K;
+        if (ced_tau > 0.0f) {
+          float thr = top_w[m][0] * ced_tau;
+          nk = 1;
+          while (nk < Q4_TOP_K && top_w[m][nk] >= thr) ++nk;
+        }
+        n_keep[m] = nk;
+      }
       int counts[Q4_N_EXPERTS]; memset(counts, 0, sizeof(counts));
       for (int m = 0; m < B; ++m)
-        for (int k = 0; k < Q4_TOP_K; ++k) counts[top_idx[m][k]]++;
+        for (int k = 0; k < n_keep[m]; ++k) counts[top_idx[m][k]]++;
       int act_ex[36], n_act = 0;
       for (int ex = 0; ex < Q4_N_EXPERTS; ++ex) if (counts[ex] > 0) act_ex[n_act++] = ex;
       ex_ids[0] = -1; ex_cnt[0] = B; ex_base[0] = 0;
@@ -30495,9 +30526,10 @@ static void q4_mtp_step_batch_fused(
         ex_to_ei[ex] = ei; ex_cur[ei] = p_cur;
         p_cur += counts[ex];
       }
+      P_tot = p_cur;
       E_tot = n_act + 1;
       for (int m = 0; m < B; ++m) {
-        for (int k = 0; k < Q4_TOP_K; ++k) {
+        for (int k = 0; k < n_keep[m]; ++k) {
           int ei = ex_to_ei[top_idx[m][k]];
           int p = ex_cur[ei]++;
           pair_tok[p] = m; pair_ex[p] = ei; pair_w[p] = top_w[m][k];
