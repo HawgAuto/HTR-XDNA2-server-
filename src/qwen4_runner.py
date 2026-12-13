@@ -427,7 +427,7 @@ def _logits_to_dist(
         _FAST_TOPK_FN is not None
         and logits.dtype == np.float32
         and logits.flags.c_contiguous
-        and (temperature <= 1e-6 or (0 < top_k <= 256))
+        and (temperature <= 1e-6 or (0 < top_k <= 256) or ((top_k <= 0 or top_k >= logits.size) and 0.0 < top_p < 1.0))
     )
     if use_fast_c:
         if has_seen:

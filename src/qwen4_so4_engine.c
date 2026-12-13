@@ -32397,6 +32397,95 @@ int q4_logits_topk_probs(
     out_probs[0] = 1.0;
     return 1;
   }
+  // Q2.1: Exact float64 two-stage top-p fast path for unfiltered full-vocab (top_k <= 0 || top_k >= vocab)
+  const int is_unfiltered_topp = ((top_k <= 0 || top_k >= vocab) && top_p > 0.0f && top_p < 1.0f);
+  if (is_unfiltered_topp) {
+    const double t_d = (double)temperature;
+    const double rp_d = (double)rep_pen;
+    const double tp_d = (double)top_p;
+    double vals_d[256];
+    for (int i = 0; i < msz; ++i) {
+      int idx = merged[i].idx;
+      double vd = (double)logits[idx];
+      if (use_rep && (seen_bits[idx >> 3] & (1u << (idx & 7)))) {
+        vd = (vd < 0.0) ? (vd * rp_d) : (vd / rp_d);
+      }
+      vals_d[i] = vd / t_d;
+    }
+    // Re-sort in exact float64 (msz <= 256)
+    for (int i = 1; i < msz; ++i) {
+      double kv = vals_d[i];
+      q4_topk_item_t ki = merged[i];
+      int j = i - 1;
+      while (j >= 0 && vals_d[j] < kv) {
+        vals_d[j + 1] = vals_d[j];
+        merged[j + 1] = merged[j];
+        j--;
+      }
+      vals_d[j + 1] = kv;
+      merged[j + 1] = ki;
+    }
+    const double max_d = vals_d[0];
+    double exps_d[256], csum_d[256];
+    double sum_k = 0.0;
+    for (int i = 0; i < msz; ++i) {
+      double e = exp(vals_d[i] - max_d);
+      exps_d[i] = e;
+      sum_k += e;
+      csum_d[i] = sum_k;
+    }
+    // Exact upper bound on ALL (vocab - msz) omitted tokens!
+    const double rem_max = (vocab > msz) ? ((double)(vocab - msz) * exp(vals_d[msz - 1] - max_d)) : 0.0;
+    const double thr_lo = tp_d * sum_k;
+    const double thr_hi = tp_d * (sum_k + rem_max);
+    int cut_lo = msz, cut_hi = msz;
+    for (int i = 0; i < msz; ++i) {
+      if (cut_lo == msz && csum_d[i] >= thr_lo) cut_lo = i + 1;
+      if (cut_hi == msz && csum_d[i] >= thr_hi) { cut_hi = i + 1; break; }
+    }
+    int cut = -1;
+    if (cut_lo == cut_hi && cut_hi < msz && vals_d[cut_hi - 1] > vals_d[msz - 1]) {
+      // Strictly sandwich-proven exact without scanning the rest of vocab!
+      cut = cut_hi;
+    } else if (cut_lo < msz) {
+      // Compute exact full-vocab Z in parallel across 16 cores (~15 us) to resolve boundary!
+      double z_tot = 0.0;
+      const double inv_t_d = 1.0 / t_d;
+      #pragma omp parallel num_threads(nt) reduction(+:z_tot)
+      {
+        const int tid = omp_get_thread_num();
+        const int n_act = omp_get_num_threads();
+        int i0 = (int)(((int64_t)vocab * tid) / n_act);
+        int i1 = (int)(((int64_t)vocab * (tid + 1)) / n_act);
+        double loc = 0.0;
+        for (int i = i0; i < i1; ++i) {
+          double vd = (double)logits[i];
+          if (use_rep && (seen_bits[i >> 3] & (1u << (i & 7)))) {
+            vd = (vd < 0.0) ? (vd * rp_d) : (vd / rp_d);
+          }
+          double df = vd * inv_t_d - max_d;
+          if (df > -40.0) loc += exp(df);
+        }
+        z_tot += loc;
+      }
+      const double thr_ex = tp_d * z_tot;
+      int cut_ex = msz;
+      for (int i = 0; i < msz; ++i) {
+        if (csum_d[i] >= thr_ex) { cut_ex = i + 1; break; }
+      }
+      if (cut_ex < msz && vals_d[cut_ex - 1] > vals_d[msz - 1]) {
+        cut = cut_ex;
+      }
+    }
+    if (cut <= 0) return -1;  // Nucleus genuinely spans >=256 tokens -> exact NumPy fallback
+    const double inv_c = 1.0 / csum_d[cut - 1];
+    for (int i = 0; i < cut; ++i) {
+      out_idx[i] = merged[i].idx;
+      out_probs[i] = exps_d[i] * inv_c;
+    }
+    return cut;
+  }
+
   const float max_s = merged[0].val / temperature;
   double psum = 0.0;
   for (int i = 0; i < msz; ++i) {
