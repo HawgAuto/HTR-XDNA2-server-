@@ -104,6 +104,7 @@ extern void qwen4_ple_get_stats(const qwen4_ple_ssd_t* c, uint64_t out18[18]);
 #define Q4_IDX_QKV       640
 #define Q4_IDX_BUDGET    2048
 #define Q4_IDX_COMP      4
+#include "qwen4_prefix_ring.h"
 
 #define Q4_PLE_LAYER     1
 #define Q4_PLE_DIM       2048
@@ -3326,6 +3327,10 @@ typedef struct q4_engine {
   // Wave 10A + Q3.2: Pre-faulted gdn_ssm snapshot buffer freelist (15 MiB INT8 default or 60 MiB FP32)
   void* snap_ssm_pool[64];
   int snap_ssm_pool_n;
+  q4_qsa_pool_t qsa_pool;
+  const int32_t* pending_dedup_toks;
+  int            pending_dedup_n;
+  int            pending_dedup_slot;
   int snap_ssm_mode; // 0=FP32, 1=INT16 (default, 2x RAM, 93dB), 2=INT8 (4x RAM)
 
   void** owned_ptrs;
@@ -19353,6 +19358,11 @@ typedef struct {
   uint16_t* mtp_idx_comp_k;
   int       mrope_active;
   int       rope_delta;
+  // Q5.1 PrefixRingCache chunked BLAKE3-128 QSA KV block references
+  q4_qsa_block_t** qsa_blocks;
+  int              n_qsa_blocks;
+  int              qsa_tail_len;
+  q4_qsa_pool_t*   qsa_pool_owner;
 } q4_snapshot_t;
 
 static void q4_parallel_memcpy(void* dst, const void* src, size_t nbytes) {
@@ -19573,8 +19583,9 @@ static void q4_snap_ssm_dequant_i16_to_f32(const int16_t* src_q, const float* sr
   }
 }
 
-q4_snapshot_t* q4_slot_save_snapshot(
-    q4_engine_t* e, int slot_id, int32_t last_argmax, const float* last_logits
+q4_snapshot_t* q4_slot_save_snapshot_dedup(
+    q4_engine_t* e, int slot_id, int32_t last_argmax, const float* last_logits,
+    const int32_t* tok_ids, int n_toks
 ) {
   if (!e || slot_id < 0 || slot_id >= Q4_MAX_SLOTS) return NULL;
   const q4_slot_t* sl = &e->slots[slot_id];
@@ -19635,13 +19646,25 @@ q4_snapshot_t* q4_slot_save_snapshot(
       sn->gdn_ssm_state = (float*)q4_alloc_huge(gssm_b);
     }
   }
-  sn->qsa_k_q        = (int8_t*) ((kv_tot_q_b >= (2u << 20)) ? q4_alloc_huge(kv_tot_q_b) : aligned_alloc(64, (kv_tot_q_b + 63) & ~(size_t)63));
-  sn->qsa_k_sc       = (float*)  aligned_alloc(64, (kv_tot_s_b + 63) & ~(size_t)63);
-  sn->qsa_k_sum      = (int32_t*)aligned_alloc(64, (kv_tot_s_b + 63) & ~(size_t)63);
-  sn->qsa_v_q        = (int8_t*) ((kv_tot_q_b >= (2u << 20)) ? q4_alloc_huge(kv_tot_q_b) : aligned_alloc(64, (kv_tot_q_b + 63) & ~(size_t)63));
-  sn->qsa_v_sc       = (float*)  aligned_alloc(64, (kv_tot_s_b + 63) & ~(size_t)63);
-  sn->idx_raw_k      = (float*)aligned_alloc(64, (idx_raw_b + 63) & ~(size_t)63);
-  sn->idx_comp_k     = (uint16_t*)aligned_alloc(64, (comp_tot_b + 63) & ~(size_t)63);
+  const int use_dedup = (tok_ids != NULL && n_toks == sn->seq_len &&
+                         sn->seq_len >= Q4_PRING_BLK_TOK && !sl->mrope_active);
+  const int n_qsa_blks = use_dedup ? (sn->seq_len / Q4_PRING_BLK_TOK) : 0;
+  const int tail_len   = use_dedup ? (sn->seq_len - n_qsa_blks * Q4_PRING_BLK_TOK) : sn->seq_len;
+  const int tail_comp  = use_dedup ? ((tail_len + Q4_IDX_COMP - 1) / Q4_IDX_COMP) : n_comp;
+  sn->idx_raw_k = (float*)aligned_alloc(64, (idx_raw_b + 63) & ~(size_t)63);
+  if (tail_len > 0) {
+    const size_t t_hq_b = (size_t)tail_len * Q4_QSA_D * sizeof(int8_t);
+    const size_t t_hs_b = (size_t)tail_len * sizeof(float);
+    const size_t t_q_b  = n_kvh_all * t_hq_b;
+    const size_t t_s_b  = n_kvh_all * t_hs_b;
+    const size_t t_c_b  = (size_t)Q4_N_QSA * (size_t)tail_comp * Q4_IDX_D * sizeof(uint16_t);
+    sn->qsa_k_q   = (int8_t*) ((t_q_b >= (2u << 20)) ? q4_alloc_huge(t_q_b) : aligned_alloc(64, (t_q_b + 63) & ~(size_t)63));
+    sn->qsa_k_sc  = (float*)  aligned_alloc(64, (t_s_b + 63) & ~(size_t)63);
+    sn->qsa_k_sum = (int32_t*)aligned_alloc(64, (t_s_b + 63) & ~(size_t)63);
+    sn->qsa_v_q   = (int8_t*) ((t_q_b >= (2u << 20)) ? q4_alloc_huge(t_q_b) : aligned_alloc(64, (t_q_b + 63) & ~(size_t)63));
+    sn->qsa_v_sc  = (float*)  aligned_alloc(64, (t_s_b + 63) & ~(size_t)63);
+    if (t_c_b > 0) sn->idx_comp_k = (uint16_t*)aligned_alloc(64, (t_c_b + 63) & ~(size_t)63);
+  }
   if (last_logits) sn->last_logits = (float*)aligned_alloc(64, (lg_b + 63) & ~(size_t)63);
 
   memcpy(sn->ple_conv_state, sl->ple_conv_state, ple_b);
@@ -19658,19 +19681,96 @@ q4_snapshot_t* q4_slot_save_snapshot(
   if (last_logits) memcpy(sn->last_logits, last_logits, lg_b);
 
   const size_t comp_slot_stride = (size_t)(e->max_seq / Q4_IDX_COMP + 2) * Q4_IDX_D;
-  #pragma omp parallel for schedule(static)
-  for (int hi = 0; hi < (int)n_kvh_all; ++hi) {
-    size_t dst_off = (size_t)hi * (size_t)sn->seq_len;
-    size_t src_off = (size_t)hi * (size_t)e->max_seq;
-    memcpy(sn->qsa_k_q   + dst_off * Q4_QSA_D, sl->qsa_k_q   + src_off * Q4_QSA_D, kv_hq_b);
-    memcpy(sn->qsa_k_sc  + dst_off,            sl->qsa_k_sc  + src_off,            kv_hs_b);
-    memcpy(sn->qsa_k_sum + dst_off,            sl->qsa_k_sum + src_off,            kv_hs_b);
-    memcpy(sn->qsa_v_q   + dst_off * Q4_QSA_D, sl->qsa_v_q   + src_off * Q4_QSA_D, kv_hq_b);
-    memcpy(sn->qsa_v_sc  + dst_off,            sl->qsa_v_sc  + src_off,            kv_hs_b);
-    if ((hi & 1) == 0) {
-      int qi = hi >> 1;
-      memcpy(sn->idx_comp_k + (size_t)qi * (size_t)n_comp * Q4_IDX_D,
-             sl->idx_comp_k + (size_t)qi * comp_slot_stride, comp_layer_b);
+  if (use_dedup) {
+    sn->qsa_blocks = (q4_qsa_block_t**)calloc((size_t)n_qsa_blks, sizeof(q4_qsa_block_t*));
+    sn->n_qsa_blocks = n_qsa_blks;
+    sn->qsa_tail_len = tail_len;
+    sn->qsa_pool_owner = &e->qsa_pool;
+
+    uint32_t cv[8];
+    q4_b3_init_qsa(cv);
+    q4_qsa_block_t* prev_blk = NULL;
+    int first_miss = n_qsa_blks;
+    int hit_chain = 1;
+    for (int b = 0; b < n_qsa_blks; ++b) {
+      uint64_t h_lo = 0, h_hi = 0;
+      const int32_t* btoks = tok_ids + (size_t)b * Q4_PRING_BLK_TOK;
+      q4_b3_step_blk128(cv, btoks, (uint64_t)b, &h_lo, &h_hi);
+      q4_qsa_block_t* hit = hit_chain ? q4_qsa_pool_find(&e->qsa_pool, h_lo, h_hi, b, prev_blk, btoks) : NULL;
+      if (hit) {
+        hit->refcount++;
+        e->qsa_pool.total_refs++;
+        e->qsa_pool.reused_blocks++;
+        e->qsa_pool.bytes_saved += hit->bytes;
+        sn->qsa_blocks[b] = hit;
+        prev_blk = hit;
+      } else {
+        if (hit_chain) { hit_chain = 0; first_miss = b; }
+        q4_qsa_block_t* nb = q4_qsa_block_alloc(h_lo, h_hi, b, prev_blk, btoks);
+        q4_qsa_pool_insert(&e->qsa_pool, nb);
+        sn->qsa_blocks[b] = nb;
+        prev_blk = nb;
+      }
+    }
+
+    if (first_miss < n_qsa_blks || tail_len > 0) {
+      const size_t blk_hq_b = (size_t)Q4_PRING_BLK_TOK * Q4_QSA_D * sizeof(int8_t);
+      const size_t blk_hs_b = (size_t)Q4_PRING_BLK_TOK * sizeof(float);
+      const size_t blk_ic_b = (size_t)Q4_PRING_IDX_BLKS * Q4_IDX_D * sizeof(uint16_t);
+      const size_t t_hq_b = (size_t)tail_len * Q4_QSA_D * sizeof(int8_t);
+      const size_t t_hs_b = (size_t)tail_len * sizeof(float);
+      const size_t t_ic_b = (size_t)tail_comp * Q4_IDX_D * sizeof(uint16_t);
+      #pragma omp parallel for schedule(static)
+      for (int hi = 0; hi < (int)n_kvh_all; ++hi) {
+        const size_t src_base = (size_t)hi * (size_t)e->max_seq;
+        const size_t b_dst_off = (size_t)hi * Q4_PRING_BLK_TOK;
+        for (int b = first_miss; b < n_qsa_blks; ++b) {
+          q4_qsa_block_t* blk = sn->qsa_blocks[b];
+          const size_t src_off = src_base + (size_t)b * Q4_PRING_BLK_TOK;
+          memcpy(blk->qsa_k_q   + b_dst_off * Q4_QSA_D, sl->qsa_k_q   + src_off * Q4_QSA_D, blk_hq_b);
+          memcpy(blk->qsa_k_sc  + b_dst_off,            sl->qsa_k_sc  + src_off,            blk_hs_b);
+          memcpy(blk->qsa_k_sum + b_dst_off,            sl->qsa_k_sum + src_off,            blk_hs_b);
+          memcpy(blk->qsa_v_q   + b_dst_off * Q4_QSA_D, sl->qsa_v_q   + src_off * Q4_QSA_D, blk_hq_b);
+          memcpy(blk->qsa_v_sc  + b_dst_off,            sl->qsa_v_sc  + src_off,            blk_hs_b);
+          if ((hi & 1) == 0) {
+            int qi = hi >> 1;
+            memcpy(blk->idx_comp_k + (size_t)qi * Q4_PRING_IDX_BLKS * Q4_IDX_D,
+                   sl->idx_comp_k + (size_t)qi * comp_slot_stride + (size_t)b * Q4_PRING_IDX_BLKS * Q4_IDX_D,
+                   blk_ic_b);
+          }
+        }
+        if (tail_len > 0) {
+          const size_t t_src_off = src_base + (size_t)n_qsa_blks * Q4_PRING_BLK_TOK;
+          const size_t t_dst_off = (size_t)hi * (size_t)tail_len;
+          memcpy(sn->qsa_k_q   + t_dst_off * Q4_QSA_D, sl->qsa_k_q   + t_src_off * Q4_QSA_D, t_hq_b);
+          memcpy(sn->qsa_k_sc  + t_dst_off,            sl->qsa_k_sc  + t_src_off,            t_hs_b);
+          memcpy(sn->qsa_k_sum + t_dst_off,            sl->qsa_k_sum + t_src_off,            t_hs_b);
+          memcpy(sn->qsa_v_q   + t_dst_off * Q4_QSA_D, sl->qsa_v_q   + t_src_off * Q4_QSA_D, t_hq_b);
+          memcpy(sn->qsa_v_sc  + t_dst_off,            sl->qsa_v_sc  + t_src_off,            t_hs_b);
+          if ((hi & 1) == 0 && tail_comp > 0) {
+            int qi = hi >> 1;
+            memcpy(sn->idx_comp_k + (size_t)qi * (size_t)tail_comp * Q4_IDX_D,
+                   sl->idx_comp_k + (size_t)qi * comp_slot_stride + (size_t)n_qsa_blks * Q4_PRING_IDX_BLKS * Q4_IDX_D,
+                   t_ic_b);
+          }
+        }
+      }
+    }
+  } else {
+    #pragma omp parallel for schedule(static)
+    for (int hi = 0; hi < (int)n_kvh_all; ++hi) {
+      size_t dst_off = (size_t)hi * (size_t)sn->seq_len;
+      size_t src_off = (size_t)hi * (size_t)e->max_seq;
+      memcpy(sn->qsa_k_q   + dst_off * Q4_QSA_D, sl->qsa_k_q   + src_off * Q4_QSA_D, kv_hq_b);
+      memcpy(sn->qsa_k_sc  + dst_off,            sl->qsa_k_sc  + src_off,            kv_hs_b);
+      memcpy(sn->qsa_k_sum + dst_off,            sl->qsa_k_sum + src_off,            kv_hs_b);
+      memcpy(sn->qsa_v_q   + dst_off * Q4_QSA_D, sl->qsa_v_q   + src_off * Q4_QSA_D, kv_hq_b);
+      memcpy(sn->qsa_v_sc  + dst_off,            sl->qsa_v_sc  + src_off,            kv_hs_b);
+      if ((hi & 1) == 0) {
+        int qi = hi >> 1;
+        memcpy(sn->idx_comp_k + (size_t)qi * (size_t)n_comp * Q4_IDX_D,
+               sl->idx_comp_k + (size_t)qi * comp_slot_stride, comp_layer_b);
+      }
     }
   }
 
@@ -19721,6 +19821,37 @@ q4_snapshot_t* q4_slot_save_snapshot(
   return sn;
 }
 
+void q4_slot_set_dedup_tokens(q4_engine_t* e, int slot_id, const int32_t* tok_ids, int n_toks) {
+  if (!e) return;
+  e->pending_dedup_toks = tok_ids;
+  e->pending_dedup_n = n_toks;
+  e->pending_dedup_slot = slot_id;
+}
+
+q4_snapshot_t* q4_slot_save_snapshot(
+    q4_engine_t* e, int slot_id, int32_t last_argmax, const float* last_logits
+) {
+  const int32_t* toks = NULL;
+  int n_toks = 0;
+  if (e && e->pending_dedup_toks && e->pending_dedup_slot == slot_id) {
+    toks = e->pending_dedup_toks;
+    n_toks = e->pending_dedup_n;
+    e->pending_dedup_toks = NULL;
+    e->pending_dedup_n = 0;
+  }
+  return q4_slot_save_snapshot_dedup(e, slot_id, last_argmax, last_logits, toks, n_toks);
+}
+
+void q4_engine_get_qsa_pool_stats(const q4_engine_t* e, uint64_t out5[5]) {
+  if (!out5) return;
+  if (!e) { memset(out5, 0, 5 * sizeof(uint64_t)); return; }
+  out5[0] = e->qsa_pool.unique_blocks;
+  out5[1] = e->qsa_pool.total_refs;
+  out5[2] = e->qsa_pool.bytes_resident;
+  out5[3] = e->qsa_pool.reused_blocks;
+  out5[4] = e->qsa_pool.bytes_saved;
+}
+
 int q4_slot_restore_snapshot(q4_engine_t* e, int slot_id, const q4_snapshot_t* sn) {
   if (!e || !sn || slot_id < 0 || slot_id >= Q4_MAX_SLOTS) return -1;
   if (sn->seq_len <= 0 || sn->seq_len > e->max_seq) return -2;
@@ -19766,19 +19897,64 @@ int q4_slot_restore_snapshot(q4_engine_t* e, int slot_id, const q4_snapshot_t* s
   memcpy(sl->idx_raw_k, sn->idx_raw_k, idx_raw_b);
 
   const size_t comp_slot_stride = (size_t)(e->max_seq / Q4_IDX_COMP + 2) * Q4_IDX_D;
-  #pragma omp parallel for schedule(static)
-  for (int hi = 0; hi < (int)n_kvh_all; ++hi) {
-    size_t dst_off = (size_t)hi * (size_t)e->max_seq;
-    size_t src_off = (size_t)hi * (size_t)sn->seq_len;
-    memcpy(sl->qsa_k_q   + dst_off * Q4_QSA_D, sn->qsa_k_q   + src_off * Q4_QSA_D, kv_hq_b);
-    memcpy(sl->qsa_k_sc  + dst_off,            sn->qsa_k_sc  + src_off,            kv_hs_b);
-    memcpy(sl->qsa_k_sum + dst_off,            sn->qsa_k_sum + src_off,            kv_hs_b);
-    memcpy(sl->qsa_v_q   + dst_off * Q4_QSA_D, sn->qsa_v_q   + src_off * Q4_QSA_D, kv_hq_b);
-    memcpy(sl->qsa_v_sc  + dst_off,            sn->qsa_v_sc  + src_off,            kv_hs_b);
-    if ((hi & 1) == 0) {
-      int qi = hi >> 1;
-      memcpy(sl->idx_comp_k + (size_t)qi * comp_slot_stride,
-             sn->idx_comp_k + (size_t)qi * (size_t)n_comp * Q4_IDX_D, comp_layer_b);
+  if (sn->n_qsa_blocks > 0 && sn->qsa_blocks) {
+    const int n_blks = sn->n_qsa_blocks;
+    const int tail_len = sn->qsa_tail_len;
+    const int tail_comp = (tail_len + Q4_IDX_COMP - 1) / Q4_IDX_COMP;
+    const size_t blk_hq_b = (size_t)Q4_PRING_BLK_TOK * Q4_QSA_D * sizeof(int8_t);
+    const size_t blk_hs_b = (size_t)Q4_PRING_BLK_TOK * sizeof(float);
+    const size_t blk_ic_b = (size_t)Q4_PRING_IDX_BLKS * Q4_IDX_D * sizeof(uint16_t);
+    const size_t t_hq_b = (size_t)tail_len * Q4_QSA_D * sizeof(int8_t);
+    const size_t t_hs_b = (size_t)tail_len * sizeof(float);
+    const size_t t_ic_b = (size_t)tail_comp * Q4_IDX_D * sizeof(uint16_t);
+    #pragma omp parallel for schedule(static)
+    for (int hi = 0; hi < (int)n_kvh_all; ++hi) {
+      const size_t dst_base = (size_t)hi * (size_t)e->max_seq;
+      const size_t b_src_off = (size_t)hi * Q4_PRING_BLK_TOK;
+      for (int b = 0; b < n_blks; ++b) {
+        const q4_qsa_block_t* blk = sn->qsa_blocks[b];
+        const size_t dst_off = dst_base + (size_t)b * Q4_PRING_BLK_TOK;
+        memcpy(sl->qsa_k_q   + dst_off * Q4_QSA_D, blk->qsa_k_q   + b_src_off * Q4_QSA_D, blk_hq_b);
+        memcpy(sl->qsa_k_sc  + dst_off,            blk->qsa_k_sc  + b_src_off,            blk_hs_b);
+        memcpy(sl->qsa_k_sum + dst_off,            blk->qsa_k_sum + b_src_off,            blk_hs_b);
+        memcpy(sl->qsa_v_q   + dst_off * Q4_QSA_D, blk->qsa_v_q   + b_src_off * Q4_QSA_D, blk_hq_b);
+        memcpy(sl->qsa_v_sc  + dst_off,            blk->qsa_v_sc  + b_src_off,            blk_hs_b);
+        if ((hi & 1) == 0) {
+          int qi = hi >> 1;
+          memcpy(sl->idx_comp_k + (size_t)qi * comp_slot_stride + (size_t)b * Q4_PRING_IDX_BLKS * Q4_IDX_D,
+                 blk->idx_comp_k + (size_t)qi * Q4_PRING_IDX_BLKS * Q4_IDX_D, blk_ic_b);
+        }
+      }
+      if (tail_len > 0) {
+        const size_t t_dst_off = dst_base + (size_t)n_blks * Q4_PRING_BLK_TOK;
+        const size_t t_src_off = (size_t)hi * (size_t)tail_len;
+        memcpy(sl->qsa_k_q   + t_dst_off * Q4_QSA_D, sn->qsa_k_q   + t_src_off * Q4_QSA_D, t_hq_b);
+        memcpy(sl->qsa_k_sc  + t_dst_off,            sn->qsa_k_sc  + t_src_off,            t_hs_b);
+        memcpy(sl->qsa_k_sum + t_dst_off,            sn->qsa_k_sum + t_src_off,            t_hs_b);
+        memcpy(sl->qsa_v_q   + t_dst_off * Q4_QSA_D, sn->qsa_v_q   + t_src_off * Q4_QSA_D, t_hq_b);
+        memcpy(sl->qsa_v_sc  + t_dst_off,            sn->qsa_v_sc  + t_src_off,            t_hs_b);
+        if ((hi & 1) == 0 && tail_comp > 0) {
+          int qi = hi >> 1;
+          memcpy(sl->idx_comp_k + (size_t)qi * comp_slot_stride + (size_t)n_blks * Q4_PRING_IDX_BLKS * Q4_IDX_D,
+                 sn->idx_comp_k + (size_t)qi * (size_t)tail_comp * Q4_IDX_D, t_ic_b);
+        }
+      }
+    }
+  } else {
+    #pragma omp parallel for schedule(static)
+    for (int hi = 0; hi < (int)n_kvh_all; ++hi) {
+      size_t dst_off = (size_t)hi * (size_t)e->max_seq;
+      size_t src_off = (size_t)hi * (size_t)sn->seq_len;
+      memcpy(sl->qsa_k_q   + dst_off * Q4_QSA_D, sn->qsa_k_q   + src_off * Q4_QSA_D, kv_hq_b);
+      memcpy(sl->qsa_k_sc  + dst_off,            sn->qsa_k_sc  + src_off,            kv_hs_b);
+      memcpy(sl->qsa_k_sum + dst_off,            sn->qsa_k_sum + src_off,            kv_hs_b);
+      memcpy(sl->qsa_v_q   + dst_off * Q4_QSA_D, sn->qsa_v_q   + src_off * Q4_QSA_D, kv_hq_b);
+      memcpy(sl->qsa_v_sc  + dst_off,            sn->qsa_v_sc  + src_off,            kv_hs_b);
+      if ((hi & 1) == 0) {
+        int qi = hi >> 1;
+        memcpy(sl->idx_comp_k + (size_t)qi * comp_slot_stride,
+               sn->idx_comp_k + (size_t)qi * (size_t)n_comp * Q4_IDX_D, comp_layer_b);
+      }
     }
   }
 
@@ -19841,6 +20017,10 @@ void q4_snapshot_free(q4_snapshot_t* sn) {
   free(sn->gdn_ssm_q8);
   free(sn->gdn_ssm_q16);
   free(sn->gdn_ssm_sc);
+  if (sn->qsa_blocks) {
+    q4_qsa_pool_release(sn->qsa_pool_owner, sn->qsa_blocks, sn->n_qsa_blocks);
+    free(sn->qsa_blocks);
+  }
   free(sn->qsa_k_q);
   free(sn->qsa_k_sc);
   free(sn->qsa_k_sum);
@@ -33178,6 +33358,7 @@ void q4_engine_destroy(q4_engine_t* e) {
   }
   for (int i = 0; i < e->snap_ssm_pool_n; ++i) free(e->snap_ssm_pool[i]);
   e->snap_ssm_pool_n = 0;
+  q4_qsa_pool_destroy(&e->qsa_pool);
 
   if (e->bo_dense)   xdna_free(e->bo_dense);
   if (e->lx_512)     xdna_free(e->lx_512);

@@ -1229,6 +1229,17 @@ class Qwen4NpuModel:
         L.q4_slot_get_seq_len.restype = ctypes.c_int
         L.q4_slot_save_snapshot.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int32, ctypes.c_void_p]
         L.q4_slot_save_snapshot.restype = ctypes.c_void_p
+        if hasattr(L, "q4_slot_set_dedup_tokens"):
+            L.q4_slot_set_dedup_tokens.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+            L.q4_slot_set_dedup_tokens.restype = None
+        if hasattr(L, "q4_slot_save_snapshot_dedup"):
+            L.q4_slot_save_snapshot_dedup.argtypes = [
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int
+            ]
+            L.q4_slot_save_snapshot_dedup.restype = ctypes.c_void_p
+        if hasattr(L, "q4_engine_get_qsa_pool_stats"):
+            L.q4_engine_get_qsa_pool_stats.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            L.q4_engine_get_qsa_pool_stats.restype = None
         if hasattr(L, "q4_snapshot_plan"):
             L.q4_snapshot_plan.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
             L.q4_snapshot_plan.restype = ctypes.c_int
@@ -1579,6 +1590,10 @@ class Qwen4NpuModel:
                 return
 
         lg_ptr = last_lg.ctypes.data if last_lg is not None else 0
+        tok_arr = None
+        if hasattr(self.lib, "q4_slot_set_dedup_tokens"):
+            tok_arr = np.asarray(toks, dtype=np.int32)
+            self.lib.q4_slot_set_dedup_tokens(self.eng, slot_id, tok_arr.ctypes.data, int(tok_arr.size))
         sn = self.lib.q4_slot_save_snapshot(self.eng, slot_id, int(last_am), lg_ptr)
         if not sn:
             return
