@@ -14006,6 +14006,126 @@ static void q4_run_qsa(q4_engine_t* e, const q4_layer_t* L, q4_slot_t* sl, const
     }
     if (sc_buf != sc_stk) free(sc_buf);
   }
+  // Q2.4: Shared-KV multi-token INT8 VNNI QSA fast path for M=2..4 (ctx <= Q4_IDX_BUDGET):
+  // 16 cores map 1:1 to 16 query heads, reusing kv.kq + in-register ZMM V-dequant across all M tokens (100% bit-exact!).
+  if (M >= 2 && M <= 4 && (start_pos + M) <= Q4_IDX_BUDGET) {
+    const int t_shared = (start_pos + 1) & ~15;
+    #pragma omp parallel for schedule(static)
+    for (int h = 0; h < Q4_QSA_NQ; ++h) {
+      const int kvh = h / Q4_QSA_GQA;
+      q4_kv_head_view_t kv = q4_slot_kv_view(sl, e->max_seq, qidx, kvh);
+      __m512i q0[4], q1[4], q2[4], q3[4];
+      float q_sc_s[4];
+      __m512 vqsc[4];
+      float m_max[4], l_sum[4];
+      float out_m[4][Q4_QSA_OD] __attribute__((aligned(64)));
+      const float* gh[4];
+      for (int m = 0; m < M; ++m) {
+        const float* qh = e->sc_qkvz + (size_t)m * Q4_QSA_QKV + (size_t)h * (2 * Q4_QSA_D);
+        gh[m] = qh + Q4_QSA_D;
+        uint8_t q_u8[Q4_QSA_D] __attribute__((aligned(64)));
+        q4_kv_quant_q_u8_256(qh, scale, q_u8, &q_sc_s[m]);
+        q0[m] = _mm512_load_si512((const void*)(q_u8 +   0));
+        q1[m] = _mm512_load_si512((const void*)(q_u8 +  64));
+        q2[m] = _mm512_load_si512((const void*)(q_u8 + 128));
+        q3[m] = _mm512_load_si512((const void*)(q_u8 + 192));
+        vqsc[m] = _mm512_set1_ps(q_sc_s[m]);
+        m_max[m] = -1e30f;
+        l_sum[m] = 0.0f;
+        memset(out_m[m], 0, sizeof(out_m[m]));
+      }
+      for (int t = 0; t < t_shared; t += 16) {
+        const int8_t* kq_t = kv.kq + (size_t)t * Q4_QSA_D;
+        const float* ksc_t = kv.ksc + t;
+        const int32_t* ksum_t = kv.ksum + t;
+        __m512 vvsc16 = _mm512_loadu_ps(kv.vsc + t);
+        float w16[4][16] __attribute__((aligned(64)));
+        for (int m = 0; m < M; ++m) {
+          __m512 vsc = q4_kv_scores16_vnni(q0[m], q1[m], q2[m], q3[m], vqsc[m], kq_t, ksc_t, ksum_t);
+          float blk_max = _mm512_reduce_max_ps(vsc);
+          if (blk_max > m_max[m]) {
+            float corr = expf(m_max[m] - blk_max);
+            l_sum[m] *= corr;
+            __m512 vc = _mm512_set1_ps(corr);
+            for (int i = 0; i < 16; ++i)
+              _mm512_store_ps(out_m[m] + i * 16, _mm512_mul_ps(_mm512_load_ps(out_m[m] + i * 16), vc));
+            m_max[m] = blk_max;
+          }
+          __m512 vw16 = q4_fast_exp_avx512(_mm512_sub_ps(vsc, _mm512_set1_ps(m_max[m])));
+          l_sum[m] += _mm512_reduce_add_ps(vw16);
+          _mm512_store_ps(w16[m], _mm512_mul_ps(vw16, vvsc16));
+        }
+        for (int j = 0; j < 16; ++j) {
+          const int8_t* vt = kv.vq + (size_t)(t + j) * Q4_QSA_D;
+          for (int i = 0; i < 16; ++i) {
+            __m512 bv = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i*)(vt + i * 16))));
+            for (int m = 0; m < M; ++m) {
+              __m512 vw = _mm512_set1_ps(w16[m][j]);
+              _mm512_store_ps(out_m[m] + i * 16, _mm512_fmadd_ps(vw, bv, _mm512_load_ps(out_m[m] + i * 16)));
+            }
+          }
+        }
+      }
+      for (int m = 0; m < M; ++m) {
+        const int kv_len = start_pos + m + 1;
+        __m512 out_r[16];
+        for (int i = 0; i < 16; ++i) out_r[i] = _mm512_load_ps(out_m[m] + i * 16);
+        int t = t_shared;
+        for (; t + 16 <= kv_len; t += 16) {
+          __m512 vsc = q4_kv_scores16_vnni(q0[m], q1[m], q2[m], q3[m], vqsc[m], kv.kq + (size_t)t * Q4_QSA_D, kv.ksc + t, kv.ksum + t);
+          float blk_max = _mm512_reduce_max_ps(vsc);
+          if (blk_max > m_max[m]) {
+            float corr = expf(m_max[m] - blk_max);
+            l_sum[m] *= corr;
+            __m512 vc = _mm512_set1_ps(corr);
+            for (int i = 0; i < 16; ++i) out_r[i] = _mm512_mul_ps(out_r[i], vc);
+            m_max[m] = blk_max;
+          }
+          __m512 vw16 = q4_fast_exp_avx512(_mm512_sub_ps(vsc, _mm512_set1_ps(m_max[m])));
+          l_sum[m] += _mm512_reduce_add_ps(vw16);
+          float w16[16] __attribute__((aligned(64)));
+          _mm512_store_ps(w16, _mm512_mul_ps(vw16, _mm512_loadu_ps(kv.vsc + t)));
+          for (int j = 0; j < 16; ++j) {
+            const int8_t* vt = kv.vq + (size_t)(t + j) * Q4_QSA_D;
+            __m512 vw = _mm512_set1_ps(w16[j]);
+            for (int i = 0; i < 16; ++i) {
+              __m512 bv = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i*)(vt + i * 16))));
+              out_r[i] = _mm512_fmadd_ps(vw, bv, out_r[i]);
+            }
+          }
+        }
+        for (; t < kv_len; ++t) {
+          const int8_t* vt = kv.vq + (size_t)t * Q4_QSA_D;
+          float sc = q4_kv_dot1_vnni(q0[m], q1[m], q2[m], q3[m], q_sc_s[m], kv.kq + (size_t)t * Q4_QSA_D, kv.ksc[t], kv.ksum[t]);
+          if (sc > m_max[m]) {
+            float corr = expf(m_max[m] - sc);
+            l_sum[m] = l_sum[m] * corr + 1.0f;
+            __m512 vc = _mm512_set1_ps(corr);
+            __m512 vvsc = _mm512_set1_ps(kv.vsc[t]);
+            for (int i = 0; i < 16; ++i) {
+              __m512 bv = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i*)(vt + i * 16))));
+              out_r[i] = _mm512_fmadd_ps(vvsc, bv, _mm512_mul_ps(out_r[i], vc));
+            }
+            m_max[m] = sc;
+          } else {
+            float w = expf(sc - m_max[m]);
+            l_sum[m] += w;
+            __m512 vw = _mm512_set1_ps(w * kv.vsc[t]);
+            for (int i = 0; i < 16; ++i) {
+              __m512 bv = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i*)(vt + i * 16))));
+              out_r[i] = _mm512_fmadd_ps(vw, bv, out_r[i]);
+            }
+          }
+        }
+        __m512 vinv_l = _mm512_set1_ps(1.0f / (l_sum[m] + 1e-12f));
+        float* dst = e->sc_attn_o + (size_t)m * (Q4_QSA_NQ * Q4_QSA_D) + (size_t)h * Q4_QSA_D;
+        for (int i = 0; i < 16; ++i) {
+          __m512 vg = q4_fast_sigmoid_avx512(_mm512_loadu_ps(gh[m] + i * 16));
+          _mm512_storeu_ps(dst + i * 16, _mm512_mul_ps(_mm512_mul_ps(out_r[i], vinv_l), vg));
+        }
+      }
+    }
+  } else
   #pragma omp parallel for schedule(dynamic, 1)
   for (int mt = 0; mt < M * Q4_QSA_NQ; ++mt) {
     int m = mt / Q4_QSA_NQ;
