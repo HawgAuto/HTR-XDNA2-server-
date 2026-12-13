@@ -91,10 +91,32 @@ class _GenRequest:
     pf_t0: float = 0.0
     cache_keys: list[int] | None = None
     vision: PreparedVisionPrompt | None = None
+    _seen_np: np.ndarray | None = None
+    _seen_np_len: int = 0
 
     @property
     def need_logits(self) -> bool:
         return (self.temperature > 1e-6) or (self.repetition_penalty != 1.0)
+
+    def seen_for_sampler(self) -> list[int] | np.ndarray:
+        """X2a: Lazily maintained int64 view of seen_ids when repetition_penalty != 1.0 (O(1) incremental sync)."""
+        if self.repetition_penalty == 1.0:
+            return self.seen_ids
+        n = len(self.seen_ids)
+        if self._seen_np is None or self._seen_np.size < n:
+            cap = max(n + 64, 256, (self._seen_np.size * 2) if self._seen_np is not None else 0)
+            new_arr = np.empty(cap, dtype=np.int64)
+            if self._seen_np is not None and self._seen_np_len > 0:
+                new_arr[:self._seen_np_len] = self._seen_np[:self._seen_np_len]
+            self._seen_np = new_arr
+        if self._seen_np_len < n:
+            if self._seen_np_len == 0:
+                self._seen_np[:n] = self.seen_ids
+            else:
+                for i in range(self._seen_np_len, n):
+                    self._seen_np[i] = self.seen_ids[i]
+            self._seen_np_len = n
+        return self._seen_np[:n]
 
 
 class Qwen4Scheduler:
@@ -376,7 +398,7 @@ class Qwen4Scheduler:
                     req.prefill_ms = (time.perf_counter() - req.pf_t0) * 1000.0
                     self._prefilling.popleft()
                     tok = (
-                        sample_token(lg, req.temperature, req.top_p, req.top_k, req.repetition_penalty, req.seen_ids, req.rng)
+                        sample_token(lg, req.temperature, req.top_p, req.top_k, req.repetition_penalty, req.seen_for_sampler(), req.rng)
                         if req.need_logits else am
                     )
                     sn_slot = req.slot
@@ -421,7 +443,7 @@ class Qwen4Scheduler:
                 req.prefill_ms = (time.perf_counter() - req.pf_t0) * 1000.0
                 self._prefilling.popleft()
                 tok = (
-                    sample_token(lg, req.temperature, req.top_p, req.top_k, req.repetition_penalty, req.seen_ids, req.rng)
+                    sample_token(lg, req.temperature, req.top_p, req.top_k, req.repetition_penalty, req.seen_for_sampler(), req.rng)
                     if req.need_logits else am
                 )
                 sn_slot = req.slot
@@ -466,7 +488,7 @@ class Qwen4Scheduler:
                 req.slot = slot
                 req.prefill_ms = (time.perf_counter() - t0) * 1000.0
                 tok = (
-                    sample_token(lg, req.temperature, req.top_p, req.top_k, req.repetition_penalty, req.seen_ids, req.rng)
+                    sample_token(lg, req.temperature, req.top_p, req.top_k, req.repetition_penalty, req.seen_for_sampler(), req.rng)
                     if req.need_logits else am
                 )
                 if self._accept_token(req, tok):
@@ -537,7 +559,7 @@ class Qwen4Scheduler:
                 if matched == len(req.prompt_ids):
                     req.prefill_ms = (time.perf_counter() - t_burst0) * 1000.0
                     tok = (
-                        sample_token(exact_lg, req.temperature, req.top_p, req.top_k, req.repetition_penalty, req.seen_ids, req.rng)
+                        sample_token(exact_lg, req.temperature, req.top_p, req.top_k, req.repetition_penalty, req.seen_for_sampler(), req.rng)
                         if req.need_logits else exact_am
                     )
                     if self._accept_token(req, tok):
@@ -593,7 +615,7 @@ class Qwen4Scheduler:
                             self.model.clear_slot_vision_embeds(req.slot)
                         req.prefill_ms = (time.perf_counter() - t0) * 1000.0
                         tok = (
-                            sample_token(lg, req.temperature, req.top_p, req.top_k, req.repetition_penalty, req.seen_ids, req.rng)
+                            sample_token(lg, req.temperature, req.top_p, req.top_k, req.repetition_penalty, req.seen_for_sampler(), req.rng)
                             if req.need_logits else am
                         )
                         sn_slot = req.slot
@@ -653,7 +675,7 @@ class Qwen4Scheduler:
                     req.prefill_ms = pf_ms
                     lg_i = lgs[idx] if (lgs is not None and req.need_logits) else None
                     tok = (
-                        sample_token(lg_i, req.temperature, req.top_p, req.top_k, req.repetition_penalty, req.seen_ids, req.rng)
+                        sample_token(lg_i, req.temperature, req.top_p, req.top_k, req.repetition_penalty, req.seen_for_sampler(), req.rng)
                         if req.need_logits else ams[idx]
                     )
                     if len(req.prompt_ids) >= 32 and len(d_toks) >= 64:
@@ -690,7 +712,7 @@ class Qwen4Scheduler:
                     self.model.clear_slot_vision_embeds(req.slot)
                 req.prefill_ms = (time.perf_counter() - t0) * 1000.0
                 tok = (
-                    sample_token(lg, req.temperature, req.top_p, req.top_k, req.repetition_penalty, req.seen_ids, req.rng)
+                    sample_token(lg, req.temperature, req.top_p, req.top_k, req.repetition_penalty, req.seen_for_sampler(), req.rng)
                     if req.need_logits else am
                 )
                 sn_slot = req.slot
@@ -738,7 +760,7 @@ class Qwen4Scheduler:
                                 req.slot, req.last_tok, ngram_d,
                                 temperature=req.temperature, top_p=req.top_p, top_k=req.top_k,
                                 repetition_penalty=req.repetition_penalty,
-                                seen_tokens=req.seen_ids, rng=req.rng,
+                                seen_tokens=req.seen_for_sampler(), rng=req.rng,
                                 source="ngram",
                             )
                         else:
@@ -755,7 +777,7 @@ class Qwen4Scheduler:
                                 req.slot, req.last_tok, k=k_use, min_margin=self.mtp_min_margin,
                                 temperature=req.temperature, top_p=req.top_p, top_k=req.top_k,
                                 repetition_penalty=req.repetition_penalty,
-                                seen_tokens=req.seen_ids, rng=req.rng,
+                                seen_tokens=req.seen_for_sampler(), rng=req.rng,
                                 preset_draft=preset_d,
                             )
                         else:
@@ -771,7 +793,7 @@ class Qwen4Scheduler:
                                 req.slot, req.last_tok, ngram_d,
                                 temperature=req.temperature, top_p=req.top_p, top_k=req.top_k,
                                 repetition_penalty=req.repetition_penalty,
-                                seen_tokens=req.seen_ids, rng=req.rng,
+                                seen_tokens=req.seen_for_sampler(), rng=req.rng,
                                 source="ngram",
                             )
                         else:
@@ -838,7 +860,7 @@ class Qwen4Scheduler:
                             top_ps=[r.top_p for r in self._active],
                             top_ks=[r.top_k for r in self._active],
                             repetition_penalties=[r.repetition_penalty for r in self._active],
-                            seen_lists=[r.seen_ids for r in self._active],
+                            seen_lists=[r.seen_for_sampler() for r in self._active],
                             rngs=[r.rng for r in self._active],
                             k_per_slot=k_mspec,
                             min_margin=mm_mspec,
@@ -871,7 +893,7 @@ class Qwen4Scheduler:
         next_active: list[_GenRequest] = []
         for idx, req in enumerate(self._active):
             tok = (
-                sample_token(lgs[idx], req.temperature, req.top_p, req.top_k, req.repetition_penalty, req.seen_ids, req.rng)
+                sample_token(lgs[idx], req.temperature, req.top_p, req.top_k, req.repetition_penalty, req.seen_for_sampler(), req.rng)
                 if req.need_logits else ams[idx]
             )
             if self._accept_token(req, tok):

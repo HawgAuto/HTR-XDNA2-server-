@@ -385,17 +385,44 @@ _FAST_TOPK_IDX = np.empty(256, dtype=np.int32)
 _FAST_TOPK_PROBS = np.empty(256, dtype=np.float64)
 
 
+def _sample_from_dist(
+    idx: np.ndarray,
+    probs: np.ndarray,
+    rng: np.random.Generator,
+    skip_single_rng: bool = True,
+) -> int:
+    n = len(idx)
+    if n == 1:
+        if not skip_single_rng:
+            rng.random()
+        return int(idx[0])
+    if n <= 64:
+        tot = 0.0
+        for k in range(n):
+            tot += float(probs[k])
+        u = float(rng.random()) * tot
+        acc = 0.0
+        for k in range(n - 1):
+            acc += float(probs[k])
+            if u < acc:
+                return int(idx[k])
+        return int(idx[n - 1])
+    return int(rng.choice(idx, p=probs))
+
+
 def _logits_to_dist(
     logits: np.ndarray,
     temperature: float = 1.0,
     top_p: float = 0.95,
     top_k: int = 20,
     repetition_penalty: float = 1.0,
-    seen_tokens: list[int] | None = None,
+    seen_tokens: list[int] | np.ndarray | None = None,
+    copy: bool = True,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Wave 62A: 16-core AVX-512 C zero-copy Top-K + Top-P distribution builder (~0.04 ms vs 0.30+ ms NumPy!)."""
+    """Wave 62A + X2a: 16-core AVX-512 C zero-copy Top-K + Top-P distribution builder."""
     # Only route to the 256-entry AVX-512 C top-k heap for greedy (T<=1e-6) or explicit 0 < top_k <= 256.
     # Non-positive top_k (0, -1) and top_k >= V mean UNFILTERED full-vocabulary sampling (X0 fix).
+    has_seen = (repetition_penalty != 1.0) and (seen_tokens is not None) and (len(seen_tokens) > 0)
     use_fast_c = (
         _FAST_TOPK_FN is not None
         and logits.dtype == np.float32
@@ -403,8 +430,11 @@ def _logits_to_dist(
         and (temperature <= 1e-6 or (0 < top_k <= 256))
     )
     if use_fast_c:
-        if repetition_penalty != 1.0 and seen_tokens:
-            seen_arr = np.ascontiguousarray(seen_tokens, dtype=np.int64)
+        if has_seen:
+            if isinstance(seen_tokens, np.ndarray) and seen_tokens.dtype == np.int64 and seen_tokens.flags.c_contiguous:
+                seen_arr = seen_tokens
+            else:
+                seen_arr = np.ascontiguousarray(seen_tokens, dtype=np.int64)
             seen_ptr = seen_arr.ctypes.data
             n_seen = int(seen_arr.size)
         else:
@@ -417,9 +447,11 @@ def _logits_to_dist(
             _FAST_TOPK_IDX.ctypes.data, _FAST_TOPK_PROBS.ctypes.data,
         ))
         if n_out > 0:
-            return _FAST_TOPK_IDX[:n_out].astype(np.int64, copy=True), _FAST_TOPK_PROBS[:n_out].copy()
+            if copy:
+                return _FAST_TOPK_IDX[:n_out].astype(np.int64, copy=True), _FAST_TOPK_PROBS[:n_out].copy()
+            return _FAST_TOPK_IDX[:n_out], _FAST_TOPK_PROBS[:n_out]
     lg = logits.astype(np.float64, copy=True)
-    if repetition_penalty != 1.0 and seen_tokens:
+    if has_seen:
         uniq = np.unique(np.asarray(seen_tokens, dtype=np.int64))
         vals = lg[uniq]
         lg[uniq] = np.where(vals < 0, vals * repetition_penalty, vals / repetition_penalty)
@@ -444,6 +476,21 @@ def _logits_to_dist(
         s_p = float(probs.sum())
         probs /= (s_p if s_p > 0.0 else 1.0)
         if 0.0 < top_p < 1.0:
+            # X2a: exact two-stage top-p probe (avoids O(V log V) full-vocab argsort when nucleus fits strictly inside top 256)
+            if lg.size > 512:
+                k_probe = 256
+                p_idx = np.argpartition(probs, -k_probe)[-k_probe:]
+                p_vals = probs[p_idx]
+                p_ord = np.argsort(p_vals)[::-1]
+                p_idx = p_idx[p_ord]
+                p_vals = p_vals[p_ord]
+                p_csum = np.cumsum(p_vals)
+                p_cut = int(np.searchsorted(p_csum, top_p, side="left")) + 1
+                if p_cut < k_probe and float(p_vals[p_cut - 1]) > float(p_vals[k_probe - 1]):
+                    p_out = p_vals[:p_cut].copy()
+                    s_c = float(p_out.sum())
+                    p_out /= (s_c if s_c > 0.0 else 1.0)
+                    return p_idx[:p_cut].astype(np.int64, copy=False), p_out
             order = np.argsort(probs)[::-1]
             idx = order
             probs = probs[order]
@@ -466,15 +513,15 @@ def sample_token(
     top_p: float = 0.95,
     top_k: int = 20,
     repetition_penalty: float = 1.0,
-    seen_tokens: list[int] | None = None,
+    seen_tokens: list[int] | np.ndarray | None = None,
     rng: np.random.Generator | None = None,
 ) -> int:
-    idx, probs = _logits_to_dist(logits, temperature, top_p, top_k, repetition_penalty, seen_tokens)
+    idx, probs = _logits_to_dist(logits, temperature, top_p, top_k, repetition_penalty, seen_tokens, copy=False)
     if len(idx) == 1:
         return int(idx[0])
     if rng is None:
         rng = np.random.default_rng()
-    return int(rng.choice(idx, p=probs))
+    return _sample_from_dist(idx, probs, rng)
 
 
 class Qwen4ChatProtocol:
@@ -751,6 +798,7 @@ class Qwen4NpuModel:
         self._slot_last_am: list[int] = [-1] * Q4_MAX_SLOTS
         self._slot_last_lg: list[np.ndarray | None] = [None] * Q4_MAX_SLOTS
         self._spec_logits_buf: np.ndarray | None = None
+        self._seen_buf: np.ndarray | None = None
         self.prefix_hits = 0
         self.hot_slot_hits = 0
         self.prefix_misses = 0
@@ -1898,6 +1946,78 @@ class Qwen4NpuModel:
             self._spec_logits_buf = np.zeros((cap, Q4_VOCAB), dtype=np.float32)
         return self._spec_logits_buf[:rows]
 
+    def _verify_draft_rows(
+        self,
+        logits_all: np.ndarray,
+        row_offset: int,
+        draft_tokens: list[int],
+        temperature: float,
+        top_p: float,
+        top_k: int,
+        repetition_penalty: float,
+        seen_tokens: list[int] | np.ndarray | None,
+        rng: np.random.Generator,
+    ) -> tuple[int, int]:
+        """X2a: Zero-copy Leviathan rejection-sampling verifier with reusable int64 seen buffer."""
+        K = len(draft_tokens)
+        seen_buf: np.ndarray | None = None
+        n_seen = 0
+        if repetition_penalty != 1.0 and seen_tokens is not None:
+            n_seen = len(seen_tokens)
+            need = n_seen + K
+            if self._seen_buf is None or self._seen_buf.size < need:
+                cap = max(need, 256, (self._seen_buf.size * 2) if self._seen_buf is not None else 0)
+                self._seen_buf = np.empty(cap, dtype=np.int64)
+            seen_buf = self._seen_buf
+            if n_seen > 0:
+                seen_buf[:n_seen] = seen_tokens
+
+        acc = 0
+        bonus = -1
+        for j in range(K):
+            cur_seen = seen_buf[:n_seen] if (seen_buf is not None and n_seen > 0) else None
+            idx, probs = _logits_to_dist(
+                logits_all[row_offset + j], temperature, top_p, top_k, repetition_penalty, cur_seen, copy=False
+            )
+            d = draft_tokens[j]
+            n_idx = len(idx)
+            hit_i = -1
+            if n_idx <= 64:
+                for k in range(n_idx):
+                    if int(idx[k]) == d:
+                        hit_i = k
+                        break
+            else:
+                hits = np.flatnonzero(idx == d)
+                if hits.size > 0:
+                    hit_i = int(hits[0])
+            p_d = float(probs[hit_i]) if hit_i >= 0 else 0.0
+            if float(rng.random()) < p_d:
+                acc += 1
+                if seen_buf is not None:
+                    seen_buf[n_seen] = d
+                    n_seen += 1
+            else:
+                # Exact residual distribution: p'(x) proportional to max(0, p(x) - 1_{x==d})
+                if hit_i >= 0:
+                    probs[hit_i] = 0.0
+                s = float(probs.sum())
+                if s > 1e-12:
+                    probs /= s
+                    bonus = _sample_from_dist(idx, probs, rng, skip_single_rng=False)
+                else:
+                    bonus = int(idx[0])
+                break
+
+        if bonus < 0:
+            cur_seen = seen_buf[:n_seen] if (seen_buf is not None and n_seen > 0) else None
+            idx, probs = _logits_to_dist(
+                logits_all[row_offset + K], temperature, top_p, top_k, repetition_penalty, cur_seen, copy=False
+            )
+            bonus = _sample_from_dist(idx, probs, rng)
+
+        return acc, bonus
+
     def spec_step_sampled(
         self,
         slot_id: int,
@@ -1930,38 +2050,9 @@ class Qwen4NpuModel:
         if rc != 0:
             raise RuntimeError(f"q4_engine_spec_verify failed rc={rc}")
 
-        cur_seen = list(seen_tokens) if (repetition_penalty != 1.0 and seen_tokens is not None) else None
-        acc = 0
-        bonus = -1
-        for i in range(K):
-            idx, probs = _logits_to_dist(
-                logits_all[i], temperature, top_p, top_k, repetition_penalty, cur_seen
-            )
-            d = draft_tokens[i]
-            hit = np.where(idx == d)[0]
-            p_d = float(probs[hit[0]]) if hit.size > 0 else 0.0
-            if float(rng.random()) < p_d:
-                acc += 1
-                if cur_seen is not None:
-                    cur_seen.append(d)
-            else:
-                # Exact residual distribution: p'(x) proportional to max(0, p(x) - 1_{x==d})
-                res_p = probs.copy()
-                if hit.size > 0:
-                    res_p[hit[0]] = 0.0
-                s = float(res_p.sum())
-                if s > 1e-12:
-                    res_p /= s
-                    bonus = int(rng.choice(idx, p=res_p))
-                else:
-                    bonus = int(idx[0])
-                break
-
-        if bonus < 0:
-            idx, probs = _logits_to_dist(
-                logits_all[K], temperature, top_p, top_k, repetition_penalty, cur_seen
-            )
-            bonus = int(idx[0]) if len(idx) == 1 else int(rng.choice(idx, p=probs))
+        acc, bonus = self._verify_draft_rows(
+            logits_all, 0, draft_tokens, temperature, top_p, top_k, repetition_penalty, seen_tokens, rng
+        )
 
         n_commit = acc + 1
         rc2 = self.lib.q4_engine_spec_commit(self.eng, slot_id, n_commit)
@@ -2089,36 +2180,9 @@ class Qwen4NpuModel:
         if nd == 0:
             return None
         draft_tokens = [int(draft_arr[i]) for i in range(nd)]
-        cur_seen = list(seen_tokens) if (repetition_penalty != 1.0 and seen_tokens is not None) else None
-        acc = 0
-        bonus = -1
-        for i in range(nd):
-            idx, probs = _logits_to_dist(
-                logits_all[i], temperature, top_p, top_k, repetition_penalty, cur_seen
-            )
-            d = draft_tokens[i]
-            hit = np.where(idx == d)[0]
-            p_d = float(probs[hit[0]]) if hit.size > 0 else 0.0
-            if float(rng.random()) < p_d:
-                acc += 1
-                if cur_seen is not None:
-                    cur_seen.append(d)
-            else:
-                res_p = probs.copy()
-                if hit.size > 0:
-                    res_p[hit[0]] = 0.0
-                s = float(res_p.sum())
-                if s > 1e-12:
-                    res_p /= s
-                    bonus = int(rng.choice(idx, p=res_p))
-                else:
-                    bonus = int(idx[0])
-                break
-        if bonus < 0:
-            idx, probs = _logits_to_dist(
-                logits_all[nd], temperature, top_p, top_k, repetition_penalty, cur_seen
-            )
-            bonus = int(idx[0]) if len(idx) == 1 else int(rng.choice(idx, p=probs))
+        acc, bonus = self._verify_draft_rows(
+            logits_all, 0, draft_tokens, temperature, top_p, top_k, repetition_penalty, seen_tokens, rng
+        )
         n_commit = acc + 1
         rc2 = self.lib.q4_engine_spec_commit(self.eng, slot_id, n_commit)
         if rc2 != 0:
@@ -2293,32 +2357,9 @@ class Qwen4NpuModel:
                 rep = repetition_penalties[s] if repetition_penalties is not None else 1.0
                 seen = seen_lists[s] if seen_lists is not None else None
                 rng = rngs[s] if (rngs is not None and rngs[s] is not None) else np.random.default_rng()
-                cur_seen = list(seen) if (rep != 1.0 and seen is not None) else None
-                acc = 0
-                bonus = -1
-                for j in range(ek):
-                    idx, probs = _logits_to_dist(logits_all[off + j], temp, tp, tk, rep, cur_seen)
-                    d = slot_drafts[j]
-                    hit = np.where(idx == d)[0]
-                    p_d = float(probs[hit[0]]) if hit.size > 0 else 0.0
-                    if float(rng.random()) < p_d:
-                        acc += 1
-                        if cur_seen is not None:
-                            cur_seen.append(d)
-                    else:
-                        res_p = probs.copy()
-                        if hit.size > 0:
-                            res_p[hit[0]] = 0.0
-                        sm = float(res_p.sum())
-                        if sm > 1e-12:
-                            res_p /= sm
-                            bonus = int(rng.choice(idx, p=res_p))
-                        else:
-                            bonus = int(idx[0])
-                        break
-                if bonus < 0:
-                    idx1, probs1 = _logits_to_dist(logits_all[off + ek], temp, tp, tk, rep, cur_seen)
-                    bonus = int(idx1[0]) if len(idx1) == 1 else int(rng.choice(idx1, p=probs1))
+                acc, bonus = self._verify_draft_rows(
+                    logits_all, off, slot_drafts, temp, tp, tk, rep, seen, rng
+                )
                 em = slot_drafts[:acc] + [bonus]
             ncs_list.append(acc + 1)
             emitted_out.append(em)
