@@ -584,8 +584,11 @@ class Qwen4Scheduler:
                     for c in merged:
                         if c in extra_lcps or all(abs(c - lc) >= 32 for lc in extra_lcps):
                             splits.append(c)
-                # Wave 42B: Interleave long arrivals (>chunk_prefill_size) whenever active streams are decoding!
-                if self.chunk_prefill_size > 0 and (self._active or self._prefilling) and len(delta) > self.chunk_prefill_size:
+                # Wave 42B + Q3.2: Always chunk long arrivals (>512 when active, >2048 when idle) so newly arriving
+                # requests never stall behind multi-thousand-token prefills (keep burst LCP split fast-path when peers share prefix)!
+                idle_lim = max(self.chunk_prefill_size, 2048) if self.chunk_prefill_size > 0 else 0
+                eff_lim = self.chunk_prefill_size if (self._active or self._prefilling) else idle_lim
+                if eff_lim > 0 and len(delta) > eff_lim and not extra_lcps:
                     req.pf_pos = matched
                     req.pf_splits = splits
                     req.pf_t0 = time.perf_counter()
