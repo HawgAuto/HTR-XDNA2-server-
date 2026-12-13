@@ -59,6 +59,26 @@ from qwen4_vision import (
 MODEL_ID = "Qwen4-35B-A3B"
 MODEL_ALIASES = ["Qwen4-35B-A3B", "Qwen/Qwen4-35B-A3B", "qwen4-35b-a3b", "qwen4"]
 
+_THINK_CLOSE_SHORT = "\n</think>\n"
+_THINK_CLOSE_LONG = (
+    "\n\nI have reached my thinking budget, so I will stop reasoning here and act on what I have.\n</think>\n\n"
+)
+
+
+def compute_think_budget_limit(start_in_think: bool, cfg_budget: int, max_tokens: int) -> int:
+    """Q4.3a (wave22e): Bound <think> tokens so small/medium max_tokens never truncate mid-thought.
+    cfg_budget < 0 disables; cfg_budget == 0 uses automatic half/capped budget; cfg_budget > 0 sets explicit cap.
+    """
+    if (not start_in_think) or cfg_budget < 0 or max_tokens <= 32:
+        return 0
+    if max_tokens <= 256:
+        answer_reserve = max(64, (max_tokens * 2) // 3)
+    else:
+        answer_reserve = min(256, max(64, max_tokens // 2))
+    cap = max(0, max_tokens - answer_reserve)
+    raw_limit = cfg_budget if cfg_budget > 0 else (max_tokens // 2)
+    return max(0, min(raw_limit, cap))
+
 
 @dataclass
 class _GenRequest:
@@ -93,6 +113,11 @@ class _GenRequest:
     vision: PreparedVisionPrompt | None = None
     _seen_np: np.ndarray | None = None
     _seen_np_len: int = 0
+    in_think: bool = False
+    think_limit: int = 0
+    think_used: int = 0
+    think_close_id: int = -1
+    think_forced_ids: list[int] = field(default_factory=list)
 
     @property
     def need_logits(self) -> bool:
@@ -140,6 +165,7 @@ class Qwen4Scheduler:
         mtp_k: int = 3,
         mtp_min_margin: float = 1.2,
         chunk_prefill_size: int = 512,
+        default_think_budget: int = 0,
     ):
         self.model_dir = model_dir
         self.repo_root = repo_root
@@ -155,6 +181,10 @@ class Qwen4Scheduler:
         self.mtp_k = max(0, min(int(mtp_k), 7))
         self.mtp_min_margin = float(mtp_min_margin)
         self.chunk_prefill_size = max(0, int(chunk_prefill_size))
+        self.default_think_budget = int(default_think_budget)
+        self._think_close_id: int = -1
+        self._think_forced_short: list[int] = []
+        self._think_forced_long: list[int] = []
         self.max_batch = max(1, min(int(max_batch), Q4_MAX_SLOTS))
         self.moe_dec_mode = int(moe_dec_mode)
         self.lm_mode = int(lm_mode)
@@ -210,13 +240,30 @@ class Qwen4Scheduler:
         loop: asyncio.AbstractEventLoop,
         cache_keys: list[int] | None = None,
         vision: PreparedVisionPrompt | None = None,
+        start_in_think: bool = False,
+        think_budget: int | None = None,
     ) -> _GenRequest:
         rng = np.random.default_rng(seed) if seed is not None else np.random.default_rng()
         stops = [s for s in stop_seqs if s]
+        mt = max(1, int(max_tokens))
+        cfg_tb = self.default_think_budget if think_budget is None else int(think_budget)
+        tb_lim = compute_think_budget_limit(bool(start_in_think), cfg_tb, mt)
+        tb_close_id = -1
+        tb_forced: list[int] = []
+        if tb_lim > 0 and self.model is not None:
+            if self._think_close_id < 0:
+                c_ids = self.model.protocol.encode("</think>")
+                self._think_close_id = int(c_ids[0]) if len(c_ids) == 1 else -1
+                self._think_forced_short = [int(x) for x in self.model.protocol.encode(_THINK_CLOSE_SHORT)]
+                self._think_forced_long = [int(x) for x in self.model.protocol.encode(_THINK_CLOSE_LONG)]
+            tb_close_id = self._think_close_id
+            tb_forced = list(self._think_forced_short if mt <= 256 else self._think_forced_long)
+            if tb_close_id < 0 or not tb_forced:
+                tb_lim = 0
         req = _GenRequest(
             req_id=req_id,
             prompt_ids=list(prompt_ids),
-            max_tokens=max(1, int(max_tokens)),
+            max_tokens=mt,
             temperature=float(temperature),
             top_p=float(top_p),
             top_k=int(top_k),
@@ -229,6 +276,11 @@ class Qwen4Scheduler:
             max_stop_len=max((len(s) for s in stops), default=0),
             cache_keys=list(cache_keys) if cache_keys is not None else None,
             vision=vision,
+            in_think=bool(start_in_think and tb_lim > 0),
+            think_limit=tb_lim,
+            think_used=0,
+            think_close_id=tb_close_id,
+            think_forced_ids=tb_forced,
         )
         with self._cv:
             self._pending.append(req)
@@ -307,6 +359,11 @@ class Qwen4Scheduler:
             req.last_tok = tok
             req.emitted += 1
             added += 1
+            if req.in_think:
+                if tok == req.think_close_id:
+                    req.in_think = False
+                else:
+                    req.think_used += 1
             if req.emitted >= req.max_tokens or len(req.seen_ids) >= self.max_seq - 1:
                 hit_len = True
                 break
@@ -353,7 +410,29 @@ class Qwen4Scheduler:
         if hit_len:
             self._finish_req(req, "length")
             return False
+        if req.in_think and req.think_limit > 0 and req.think_used >= req.think_limit and req.think_forced_ids:
+            return self._force_close_think(req)
         return True
+
+    def _force_close_think(self, req: _GenRequest) -> bool:
+        """Q4.3a: Cleanly inject </think> on an exact uncommitted token boundary and sample first answer token."""
+        assert self.model is not None
+        req.in_think = False
+        forced = req.think_forced_ids
+        rem = min(req.max_tokens - req.emitted, self.max_seq - 1 - len(req.seen_ids))
+        if rem <= len(forced):
+            return True
+        feed = [int(req.last_tok)] + forced
+        try:
+            am, lg = self.model.forward(feed, slot_id=req.slot, return_logits=req.need_logits)
+        except Exception as exc:
+            self._finish_req(req, error=str(exc))
+            return False
+        post_tok = (
+            sample_token(lg, req.temperature, req.top_p, req.top_k, req.repetition_penalty, req.seen_for_sampler(), req.rng)
+            if (req.need_logits and lg is not None) else int(am)
+        )
+        return self._accept_tokens(req, forced + [post_tok])
 
     def _accept_token(self, req: _GenRequest, tok: int) -> bool:
         return self._accept_tokens(req, [tok])
@@ -748,6 +827,8 @@ class Qwen4Scheduler:
         if B == 1 and self.spec_enable:
             req = self._active[0]
             rem_toks = min(req.max_tokens - req.emitted, self.max_seq - 1 - len(req.seen_ids))
+            if req.in_think and req.think_limit > 0:
+                rem_toks = min(rem_toks, max(1, req.think_limit - req.think_used))
             if rem_toks >= 2:
                 use_mtp = self.mtp_enable and self.model.mtp_enabled and self.mtp_k > 0
                 if req.ngram_idx is None:
@@ -824,7 +905,11 @@ class Qwen4Scheduler:
         # Concurrent Multi-Slot Speculative Decoding with Per-Slot Ragged M<=12 Water-Filling!
         if 2 <= B <= 8 and self.mspec_enable:
             rooms = [
-                min(r.max_tokens - r.emitted, self.max_seq - 1 - len(r.seen_ids))
+                min(
+                    r.max_tokens - r.emitted,
+                    self.max_seq - 1 - len(r.seen_ids),
+                    max(1, r.think_limit - r.think_used) if (r.in_think and r.think_limit > 0) else 10**9,
+                )
                 for r in self._active
             ]
             if max(rooms) >= 2:
@@ -981,6 +1066,7 @@ class ChatRequest(BaseModel):
     seed: int | None = None
     enable_thinking: bool | None = None
     reasoning_effort: str | None = None
+    think_budget: int | None = None
     chat_template_kwargs: dict[str, Any] | None = None
     tools: list[dict[str, Any]] | None = None
 
@@ -1063,6 +1149,7 @@ def create_app(args: argparse.Namespace) -> FastAPI:
             mtp_k=args.mtp_k,
             mtp_min_margin=args.mtp_min_margin,
             chunk_prefill_size=args.chunk_prefill_size,
+            default_think_budget=int(getattr(args, "think_budget", 0)),
         )
         await asyncio.to_thread(sched.wait_ready)
         if vision_enc is not None and getattr(args, "preload_vision", False):
@@ -1172,6 +1259,8 @@ def create_app(args: argparse.Namespace) -> FastAPI:
             loop=loop,
             cache_keys=cache_keys,
             vision=vision_prep,
+            start_in_think=thinking_prefilled,
+            think_budget=req.think_budget,
         )
 
         if not req.stream:
@@ -1463,6 +1552,7 @@ def main() -> None:
     ap.add_argument("--chunk-prefill-size", type=int, default=512, help="Max prefill tokens per chunk when active decode streams exist (0=disable)")
     ap.add_argument("--default-thinking", action="store_true", help="Enable Qwen4 thinking (<think>) by default when not specified in request")
     ap.add_argument("--reasoning-effort", default=None, choices=["xhigh", "high", "low", "off"], help="Default Qwen4 reasoning effort")
+    ap.add_argument("--think-budget", type=int, default=int(os.environ.get("HTR_THINK_BUDGET", "0")), help="Max <think> tokens (0=auto capped half, >0=explicit, -1=disabled)")
     ap.add_argument("--vision-weights", default=None, help="Optional path to vision_bf16.safetensors (auto-detected in --model-dir)")
     ap.add_argument("--vision-min-pixels", type=int, default=DEFAULT_MIN_PIXELS, help="Minimum image pixels for Qwen4 vision smart_resize")
     ap.add_argument("--vision-max-pixels", type=int, default=DEFAULT_MAX_PIXELS, help="Maximum image pixels for Qwen4 vision smart_resize (default 1024x1024 = 1024 tokens)")

@@ -782,6 +782,7 @@ typedef struct {
   uint32_t hash_next;
   uint32_t prev;
   uint32_t next;
+  uint32_t hits; /* Q4.3b BraidKV: occupies existing 4B struct-tail padding (sizeof==24B unchanged) */
 } ple_rc_entry_t;
 
 typedef struct qwen4_ple_ssd {
@@ -864,6 +865,7 @@ static uint32_t rc_lookup(qwen4_ple_ssd_t *c, int64_t id) {
   uint32_t b = rc_bucket(c, id);
   for (uint32_t s = c->buckets[b]; s != PLE_RC_NIL; s = c->entries[s].hash_next) {
     if (c->entries[s].id == id) {
+      if (c->entries[s].hits < 65535u) c->entries[s].hits++;
       if (s != c->head) { rc_unlink(c, s); rc_push_head(c, s); }
       return s;
     }
@@ -880,7 +882,30 @@ static void rc_insert(qwen4_ple_ssd_t *c, int64_t id, const char *row) {
     s = c->used++;
     c->stats[2] = c->used;
   } else {
-    s = c->tail;
+    /* Q4.3b BraidKV 4-slot tail marginal-stall/frequency-aware eviction (aged LFU-LRU). */
+    uint32_t best = c->tail;
+    uint32_t best_h = c->entries[best].hits;
+    if (best_h > 1u) {
+      uint32_t cur = c->entries[best].prev;
+      for (int step = 0; step < 3 && cur != PLE_RC_NIL; ++step) {
+        uint32_t h = c->entries[cur].hits;
+        if (h < best_h) {
+          best = cur;
+          best_h = h;
+          if (best_h <= 1u) break;
+        }
+        cur = c->entries[cur].prev;
+      }
+      /* Age skipped hot tail entries so historically-hot-now-cold rows eventually decay. */
+      uint32_t age = c->tail;
+      for (int step = 0; step < 4 && age != PLE_RC_NIL; ++step) {
+        if (age != best && c->entries[age].hits > 1u) {
+          c->entries[age].hits >>= 1;
+        }
+        age = c->entries[age].prev;
+      }
+    }
+    s = best;
     rc_unlink(c, s);
     uint32_t ob = rc_bucket(c, c->entries[s].id);
     uint32_t *pp = &c->buckets[ob];
@@ -891,6 +916,7 @@ static void rc_insert(qwen4_ple_ssd_t *c, int64_t id, const char *row) {
     c->stats[8]++;
   }
   c->entries[s].id = id;
+  c->entries[s].hits = 1u;
   uint32_t b = rc_bucket(c, id);
   c->entries[s].hash_next = c->buckets[b];
   c->buckets[b] = s;
