@@ -394,7 +394,15 @@ def _logits_to_dist(
     seen_tokens: list[int] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Wave 62A: 16-core AVX-512 C zero-copy Top-K + Top-P distribution builder (~0.04 ms vs 0.30+ ms NumPy!)."""
-    if _FAST_TOPK_FN is not None and logits.dtype == np.float32 and logits.flags.c_contiguous and (top_k <= 256):
+    # Only route to the 256-entry AVX-512 C top-k heap for greedy (T<=1e-6) or explicit 0 < top_k <= 256.
+    # Non-positive top_k (0, -1) and top_k >= V mean UNFILTERED full-vocabulary sampling (X0 fix).
+    use_fast_c = (
+        _FAST_TOPK_FN is not None
+        and logits.dtype == np.float32
+        and logits.flags.c_contiguous
+        and (temperature <= 1e-6 or (0 < top_k <= 256))
+    )
+    if use_fast_c:
         if repetition_penalty != 1.0 and seen_tokens:
             seen_arr = np.ascontiguousarray(seen_tokens, dtype=np.int64)
             seen_ptr = seen_arr.ctypes.data
@@ -410,7 +418,7 @@ def _logits_to_dist(
         ))
         if n_out > 0:
             return _FAST_TOPK_IDX[:n_out].astype(np.int64, copy=True), _FAST_TOPK_PROBS[:n_out].copy()
-    lg = logits.astype(np.float32, copy=True)
+    lg = logits.astype(np.float64, copy=True)
     if repetition_penalty != 1.0 and seen_tokens:
         uniq = np.unique(np.asarray(seen_tokens, dtype=np.int64))
         vals = lg[uniq]
@@ -419,23 +427,37 @@ def _logits_to_dist(
         am = int(np.argmax(lg))
         return np.array([am], dtype=np.int64), np.array([1.0], dtype=np.float64)
     lg /= float(temperature)
-    k = top_k if (0 < top_k < lg.size) else min(256, lg.size)
-    idx = np.argpartition(lg, -k)[-k:]
-    sub = lg[idx]
-    order = np.argsort(sub)[::-1]
-    idx = idx[order]
-    sub = sub[order]
-    sub = sub - float(sub[0])
-    probs = np.exp(sub).astype(np.float64)
-    probs /= float(probs.sum() + 1e-12)
+    if 0 < top_k < lg.size:
+        idx = np.argpartition(lg, -top_k)[-top_k:]
+        sub = lg[idx]
+        order = np.argsort(sub)[::-1]
+        idx = idx[order]
+        sub = sub[order]
+        sub = sub - float(sub[0])
+        probs = np.exp(sub)
+        s_p = float(probs.sum())
+        probs /= (s_p if s_p > 0.0 else 1.0)
+    else:
+        # Unfiltered full-vocabulary softmax (top_k <= 0 or top_k >= V)
+        m_lg = float(np.max(lg))
+        probs = np.exp(lg - m_lg)
+        s_p = float(probs.sum())
+        probs /= (s_p if s_p > 0.0 else 1.0)
+        if 0.0 < top_p < 1.0:
+            order = np.argsort(probs)[::-1]
+            idx = order
+            probs = probs[order]
+        else:
+            return np.arange(lg.size, dtype=np.int64), probs
     if 0.0 < top_p < 1.0:
         csum = np.cumsum(probs)
-        cut = int(np.searchsorted(csum, top_p)) + 1
+        cut = int(np.searchsorted(csum, top_p, side="left")) + 1
         cut = max(1, min(cut, len(probs)))
         idx = idx[:cut]
         probs = probs[:cut]
-        probs /= float(probs.sum())
-    return idx, probs
+        s_c = float(probs.sum())
+        probs /= (s_c if s_c > 0.0 else 1.0)
+    return idx.astype(np.int64, copy=False), probs
 
 
 def sample_token(
@@ -686,6 +708,20 @@ class Qwen4ChatProtocol:
         return body, reasoning, (tool_calls if tool_calls else None)
 
 
+class _Q4SnapshotPlan(ctypes.Structure):
+    _fields_ = [
+        ("total_bytes", ctypes.c_uint64),
+        ("base_bytes", ctypes.c_uint64),
+        ("logits_bytes", ctypes.c_uint64),
+        ("mtp_bytes", ctypes.c_uint64),
+        ("seq_len", ctypes.c_int32),
+        ("mtp_kv_len", ctypes.c_int32),
+        ("mtp_pend_n", ctypes.c_int32),
+        ("gdn_rep_pending", ctypes.c_int32),
+        ("eligible", ctypes.c_int32),
+    ]
+
+
 class Qwen4NpuModel:
     def __init__(
         self,
@@ -720,6 +756,7 @@ class Qwen4NpuModel:
         self.prefix_misses = 0
         self.prefix_saved_tokens = 0
         self.prefix_evictions = 0
+        self.prefix_saves_rejected_budget = 0
         self.spec_attempts = 0
         self.spec_drafted = 0
         self.spec_accepted = 0
@@ -1144,6 +1181,12 @@ class Qwen4NpuModel:
         L.q4_slot_get_seq_len.restype = ctypes.c_int
         L.q4_slot_save_snapshot.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int32, ctypes.c_void_p]
         L.q4_slot_save_snapshot.restype = ctypes.c_void_p
+        if hasattr(L, "q4_snapshot_plan"):
+            L.q4_snapshot_plan.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+            L.q4_snapshot_plan.restype = ctypes.c_int
+        if hasattr(L, "q4_slot_flush_gdn"):
+            L.q4_slot_flush_gdn.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            L.q4_slot_flush_gdn.restype = ctypes.c_int
         L.q4_slot_restore_snapshot.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
         L.q4_slot_restore_snapshot.restype = ctypes.c_int
         L.q4_snapshot_get_last.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
@@ -1460,38 +1503,72 @@ class Qwen4NpuModel:
                 self._prefix_cache.move_to_end(key)
             return
         existing = self._prefix_cache.get(key)
+        is_upgrade = False
         if existing is not None:
-            # Upgrade greedy-only snapshot with logits if needed, else just touch LRU
             if last_lg is not None and not existing[3]:
-                self._prefix_cache.pop(key)
-                self._prefix_cache_bytes -= existing[1]
-                self.lib.q4_snapshot_free_pooled(self.eng, ctypes.c_void_p(existing[0]))
+                is_upgrade = True
             else:
                 self._prefix_cache.move_to_end(key)
                 return
+
+        prot_bytes = (
+            self._prefix_cache[protect_key][1]
+            if (protect_key is not None and protect_key in self._prefix_cache)
+            else 0
+        )
+
+        # X1 transactional pre-admission: plan exact payload bytes BEFORE mutating cache, copying, or freeing existing upgrade entry.
+        if hasattr(self.lib, "q4_snapshot_plan"):
+            plan = _Q4SnapshotPlan()
+            rc = int(self.lib.q4_snapshot_plan(self.eng, slot_id, 1 if last_lg is not None else 0, ctypes.byref(plan)))
+            if rc != 0 or not plan.eligible:
+                return
+            if int(plan.total_bytes) + prot_bytes > self.prefix_cache_max_bytes:
+                # Preserve exact GDN canonicalization point without allocating or copying snapshot payload!
+                if plan.gdn_rep_pending > 0 and hasattr(self.lib, "q4_slot_flush_gdn"):
+                    self.lib.q4_slot_flush_gdn(self.eng, slot_id)
+                self.prefix_saves_rejected_budget += 1
+                return
+
         lg_ptr = last_lg.ctypes.data if last_lg is not None else 0
         sn = self.lib.q4_slot_save_snapshot(self.eng, slot_id, int(last_am), lg_ptr)
         if not sn:
             return
         nb = int(self.lib.q4_snapshot_bytes(ctypes.c_void_p(sn)))
-        prot_bytes = self._prefix_cache[protect_key][1] if (protect_key is not None and protect_key in self._prefix_cache) else 0
         if nb + prot_bytes > self.prefix_cache_max_bytes:
-            # Cannot fit without evicting the snapshot we are about to restore -> skip caching outgoing slot
             self.lib.q4_snapshot_free_pooled(self.eng, ctypes.c_void_p(sn))
+            self.prefix_saves_rejected_budget += 1
             return
-        while self._prefix_cache and (self._prefix_cache_bytes + nb > self.prefix_cache_max_bytes):
-            evict_k = None
-            for k in self._prefix_cache.keys():
-                if k != protect_key:
-                    evict_k = k
+
+        # Commit transactionally: compute net bytes accounting for replaced upgrade entry, evict non-protected LRU victims, then install.
+        replace_bytes = existing[1] if is_upgrade else 0
+        net_bytes = self._prefix_cache_bytes - replace_bytes + nb
+        victims: list[tuple[int, ...]] = []
+        if net_bytes > self.prefix_cache_max_bytes:
+            cur = net_bytes
+            for k, v in self._prefix_cache.items():
+                if k == protect_key or (is_upgrade and k == key):
+                    continue
+                victims.append(k)
+                cur -= v[1]
+                if cur <= self.prefix_cache_max_bytes:
                     break
-            if evict_k is None:
+            if cur > self.prefix_cache_max_bytes:
                 self.lib.q4_snapshot_free_pooled(self.eng, ctypes.c_void_p(sn))
+                self.prefix_saves_rejected_budget += 1
                 return
-            old = self._prefix_cache.pop(evict_k)
+
+        for vk in victims:
+            old = self._prefix_cache.pop(vk)
             self._prefix_cache_bytes -= old[1]
             self.lib.q4_snapshot_free_pooled(self.eng, ctypes.c_void_p(old[0]))
             self.prefix_evictions += 1
+
+        if is_upgrade:
+            old_up = self._prefix_cache.pop(key)
+            self._prefix_cache_bytes -= old_up[1]
+            self.lib.q4_snapshot_free_pooled(self.eng, ctypes.c_void_p(old_up[0]))
+
         self._prefix_cache[key] = (int(sn), nb, int(last_am), last_lg is not None)
         self._prefix_cache_bytes += nb
 

@@ -19227,6 +19227,82 @@ int q4_slot_get_seq_len(const q4_engine_t* e, int slot_id) {
   return e->slots[slot_id].active ? e->slots[slot_id].seq_len : 0;
 }
 
+typedef struct {
+  uint64_t total_bytes;
+  uint64_t base_bytes;
+  uint64_t logits_bytes;
+  uint64_t mtp_bytes;
+  int32_t  seq_len;
+  int32_t  mtp_kv_len;
+  int32_t  mtp_pend_n;
+  int32_t  gdn_rep_pending;
+  int32_t  eligible;
+} q4_snapshot_plan_t;
+
+int q4_snapshot_plan(const q4_engine_t* e, int slot_id, int want_logits, q4_snapshot_plan_t* out) {
+  if (!out) return -1;
+  memset(out, 0, sizeof(*out));
+  if (!e || slot_id < 0 || slot_id >= Q4_MAX_SLOTS) return -1;
+  const q4_slot_t* sl = &e->slots[slot_id];
+  if (!sl->active || !sl->ple_conv_state || sl->seq_len <= 0) return 0;
+
+  const size_t n = (size_t)sl->seq_len;
+  const size_t ple_b = (size_t)Q4_PLE_STATE_LEN * Q4_HC_H * sizeof(float);
+  const size_t gconv_b = (size_t)Q4_N_GDN * 3 * Q4_GDN_QKV * sizeof(float);
+  const size_t gssm_b = (size_t)Q4_N_GDN * Q4_GDN_NV * Q4_GDN_D * Q4_GDN_D * sizeof(float);
+  const size_t n_kvh_all = (size_t)Q4_N_QSA * Q4_QSA_NKV;
+  const size_t kv_hq_b = n * Q4_QSA_D * sizeof(int8_t);
+  const size_t kv_hs_b = n * sizeof(float);
+  const size_t kv_tot_q_b = n_kvh_all * kv_hq_b;
+  const size_t kv_tot_s_b = n_kvh_all * kv_hs_b;
+  const size_t idx_raw_b = (size_t)Q4_N_QSA * Q4_IDX_COMP * Q4_IDX_D * sizeof(float);
+  const size_t n_comp = (n + Q4_IDX_COMP - 1) / Q4_IDX_COMP;
+  const size_t comp_tot_b = (size_t)Q4_N_QSA * n_comp * Q4_IDX_D * sizeof(uint16_t);
+  const size_t base_b = ple_b + gconv_b + gssm_b + 2 * kv_tot_q_b + 3 * kv_tot_s_b + idx_raw_b + comp_tot_b;
+  const size_t lg_b = want_logits ? ((size_t)Q4_VOCAB * sizeof(float)) : 0;
+
+  size_t mtp_b = 0;
+  int32_t m_kv = 0, m_pend = 0;
+  if (sl->mtp_k_q && sl->mtp_kv_len + sl->mtp_pend_n == sl->seq_len &&
+      (sl->mtp_kv_len > 0 || sl->mtp_pend_n > 0)) {
+    m_kv = sl->mtp_kv_len;
+    m_pend = sl->mtp_pend_n;
+    if (m_pend > 0) {
+      mtp_b += (size_t)m_pend * Q4_HC_H * sizeof(float);
+    }
+    if (m_kv > 0) {
+      size_t m_hq_b = (size_t)m_kv * Q4_QSA_D * sizeof(int8_t);
+      size_t m_hs_b = (size_t)m_kv * sizeof(float);
+      size_t m_raw_b = (size_t)Q4_IDX_COMP * Q4_IDX_D * sizeof(float);
+      size_t m_ncomp = ((size_t)m_kv + Q4_IDX_COMP - 1) / Q4_IDX_COMP;
+      size_t m_comp_b = m_ncomp * Q4_IDX_D * sizeof(uint16_t);
+      mtp_b += 2 * Q4_QSA_NKV * m_hq_b + 3 * Q4_QSA_NKV * m_hs_b + m_raw_b + m_comp_b;
+    }
+  }
+
+  out->base_bytes = (uint64_t)base_b;
+  out->logits_bytes = (uint64_t)lg_b;
+  out->mtp_bytes = (uint64_t)mtp_b;
+  out->total_bytes = (uint64_t)(base_b + lg_b + mtp_b);
+  out->seq_len = sl->seq_len;
+  out->mtp_kv_len = m_kv;
+  out->mtp_pend_n = m_pend;
+  out->gdn_rep_pending = sl->gdn_rep_n;
+  out->eligible = 1;
+  return 0;
+}
+
+int q4_slot_flush_gdn(q4_engine_t* e, int slot_id) {
+  if (!e || slot_id < 0 || slot_id >= Q4_MAX_SLOTS) return -1;
+  q4_slot_t* sl = &e->slots[slot_id];
+  if (!sl->active || !sl->gdn_ssm_state) return 0;
+  if (sl->gdn_rep_n > 0) {
+    q4_gdn_flush_rep(e, sl);
+    return 1;
+  }
+  return 0;
+}
+
 q4_snapshot_t* q4_slot_save_snapshot(
     q4_engine_t* e, int slot_id, int32_t last_argmax, const float* last_logits
 ) {
