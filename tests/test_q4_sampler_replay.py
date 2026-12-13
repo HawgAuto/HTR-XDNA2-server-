@@ -118,12 +118,7 @@ class _DummyModel:
 
 def main():
     L = ctypes.CDLL(str(REPO / "libqwen4_so4.so"))
-    L.q4_logits_topk_probs.argtypes = [
-        ctypes.c_void_p, ctypes.c_int, ctypes.c_float, ctypes.c_float, ctypes.c_int,
-        ctypes.c_float, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
-    ]
-    L.q4_logits_topk_probs.restype = ctypes.c_int
-    R._FAST_TOPK_FN = L.q4_logits_topk_probs
+    R.bind_fast_sampler(L)
 
     V = R.Q4_VOCAB
     data_rng = np.random.default_rng(20261213)
@@ -252,6 +247,42 @@ def main():
     t_opt = measure("k0_opt", lambda: R._logits_to_dist(rows[0], 1.0, 0.95, 0, 1.0, None, copy=False), 30)
     print(f"  top_k=0 top_p=0.95 peaked row : {t_ref:7.1f} -> {t_opt:7.1f} us/row  ({t_ref/t_opt:.2f}x)")
 
+
+    # 3) Q9.0 AVX-512 full-vocab dense (top_k=0, top_p=1.0) precision, rep_pen, and speedup checks
+    print("\n=== Q9.0 Dense Full-Vocab Sampler (top_k=0, top_p=1.0) ===")
+    worst_p_diff = 0.0
+    for temp in (0.7, 1.0):
+        for rep_p in (1.0, 1.15):
+            sn_list = seen_4096 if rep_p != 1.0 else None
+            sn_use = seen_arr if rep_p != 1.0 else None
+            for row_i in (0, 4, 5):
+                idx_r, p_r = _ref_logits_to_dist(rows[row_i], temp, 1.0, 0, rep_p, sn_list)
+                focus = int(np.argmax(rows[row_i]))
+                sp, ns, _k = R._prep_seen_ptr(rep_p, sn_use)
+                rc = int(R._FAST_DENSE_EVAL_FN(
+                    rows[row_i].ctypes.data, V, ctypes.c_float(temp), ctypes.c_float(rep_p),
+                    sp, ns, focus, R._FAST_DENSE_THR_SUMS.ctypes.data, R._FAST_DENSE_META.ctypes.data,
+                ))
+                assert rc == 0
+                p_c = float(R._FAST_DENSE_META[2]) / float(R._FAST_DENSE_META[1])
+                diff = abs(p_c - float(p_r[focus]))
+                if diff > worst_p_diff:
+                    worst_p_diff = diff
+                assert diff < 1e-6, f"Q9.0 p_focus diff too large: {diff}"
+                # Check exact draw + RNG parity for sample_token on 8 seeds
+                for sd in range(8):
+                    r1 = np.random.default_rng(7000 + sd * 13 + row_i)
+                    r2 = np.random.default_rng(7000 + sd * 13 + row_i)
+                    t_ref = int(r1.choice(idx_r, p=p_r))
+                    t_opt = R.sample_token(rows[row_i], temp, 1.0, 0, rep_p, sn_use, r2)
+                    assert t_ref == t_opt, f"Q9.0 sample_token mismatch T={temp} rep={rep_p} row={row_i} sd={sd}: {t_ref} vs {t_opt}"
+                    assert r1.bit_generator.state == r2.bit_generator.state
+    rng_d1 = np.random.default_rng(99)
+    rng_d2 = np.random.default_rng(99)
+    t_ref_d = measure("dense_ref", lambda: _ref_verify_draft_rows(rows, 0, top_toks, 0.7, 1.0, 0, 1.0, None, rng_d1), 20)
+    t_opt_d = measure("dense_opt", lambda: dummy._verify_draft_rows(rows, 0, top_toks, 0.7, 1.0, 0, 1.0, None, rng_d2), 200)
+    print(f"  Q9.0 worst |p_focus_c - p_focus_fp64| = {worst_p_diff:.3e} (< 1e-6 PASS)")
+    print(f"  B=1 K=3 T=0.7 top_p=1.0 top_k=0: {t_ref_d:7.1f} -> {t_opt_d:7.1f} us/step ({t_ref_d/t_opt_d:.1f}x faster!)")
 
 if __name__ == "__main__":
     main()

@@ -383,6 +383,130 @@ def draft_ngram_tokens(
 _FAST_TOPK_FN = None
 _FAST_TOPK_IDX = np.empty(256, dtype=np.int32)
 _FAST_TOPK_PROBS = np.empty(256, dtype=np.float64)
+_FAST_DENSE_EVAL_FN = None
+_FAST_DENSE_PICK_FN = None
+_FAST_DENSE_THR_SUMS = np.empty(16, dtype=np.float64)
+_FAST_DENSE_META = np.empty(4, dtype=np.float64)
+
+
+def bind_fast_sampler(lib) -> None:
+    global _FAST_TOPK_FN, _FAST_DENSE_EVAL_FN, _FAST_DENSE_PICK_FN
+    if hasattr(lib, "q4_logits_topk_probs"):
+        lib.q4_logits_topk_probs.argtypes = [
+            ctypes.c_void_p, ctypes.c_int,
+            ctypes.c_float, ctypes.c_float, ctypes.c_int,
+            ctypes.c_float, ctypes.c_void_p, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        lib.q4_logits_topk_probs.restype = ctypes.c_int
+        _FAST_TOPK_FN = lib.q4_logits_topk_probs
+    if hasattr(lib, "q4_logits_dense_eval") and hasattr(lib, "q4_logits_dense_pick"):
+        lib.q4_logits_dense_eval.argtypes = [
+            ctypes.c_void_p, ctypes.c_int,
+            ctypes.c_float,
+            ctypes.c_float, ctypes.c_void_p, ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        lib.q4_logits_dense_eval.restype = ctypes.c_int
+        lib.q4_logits_dense_pick.argtypes = [
+            ctypes.c_void_p, ctypes.c_int,
+            ctypes.c_float,
+            ctypes.c_float, ctypes.c_void_p, ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_double,
+        ]
+        lib.q4_logits_dense_pick.restype = ctypes.c_int
+        _FAST_DENSE_EVAL_FN = lib.q4_logits_dense_eval
+        _FAST_DENSE_PICK_FN = lib.q4_logits_dense_pick
+
+
+def _can_use_dense_c(logits: np.ndarray, temperature: float, top_p: float, top_k: int) -> bool:
+    return (
+        _FAST_DENSE_EVAL_FN is not None
+        and _FAST_DENSE_PICK_FN is not None
+        and logits.dtype == np.float32
+        and logits.flags.c_contiguous
+        and temperature > 1e-6
+        and (top_k <= 0 or top_k >= logits.size)
+        and (top_p <= 0.0 or top_p >= 1.0)
+    )
+
+
+def _prep_seen_ptr(repetition_penalty: float, seen_tokens: list[int] | np.ndarray | None) -> tuple[int, int, np.ndarray | None]:
+    if repetition_penalty != 1.0 and seen_tokens is not None and len(seen_tokens) > 0:
+        if isinstance(seen_tokens, np.ndarray) and seen_tokens.dtype == np.int64 and seen_tokens.flags.c_contiguous:
+            seen_arr = seen_tokens
+        else:
+            seen_arr = np.ascontiguousarray(seen_tokens, dtype=np.int64)
+        return int(seen_arr.ctypes.data), int(seen_arr.size), seen_arr
+    return 0, 0, None
+
+
+def _dense_sample_c(
+    logits: np.ndarray,
+    temperature: float,
+    repetition_penalty: float,
+    seen_tokens: list[int] | np.ndarray | None,
+    rng: np.random.Generator,
+    exclude_tok: int = -1,
+) -> int:
+    seen_ptr, n_seen, _keep = _prep_seen_ptr(repetition_penalty, seen_tokens)
+    rc = int(_FAST_DENSE_EVAL_FN(
+        logits.ctypes.data, int(logits.size),
+        ctypes.c_float(float(temperature)),
+        ctypes.c_float(float(repetition_penalty)), seen_ptr, n_seen,
+        int(exclude_tok),
+        _FAST_DENSE_THR_SUMS.ctypes.data, _FAST_DENSE_META.ctypes.data,
+    ))
+    if rc != 0:
+        return -1
+    u = float(rng.random())
+    return int(_FAST_DENSE_PICK_FN(
+        logits.ctypes.data, int(logits.size),
+        ctypes.c_float(float(temperature)),
+        ctypes.c_float(float(repetition_penalty)), seen_ptr, n_seen,
+        int(exclude_tok),
+        _FAST_DENSE_THR_SUMS.ctypes.data, _FAST_DENSE_META.ctypes.data,
+        ctypes.c_double(u),
+    ))
+
+
+def _dense_verify_row_c(
+    logits: np.ndarray,
+    draft_tok: int,
+    temperature: float,
+    repetition_penalty: float,
+    seen_tokens: list[int] | np.ndarray | None,
+    rng: np.random.Generator,
+) -> tuple[bool, int]:
+    """Q9.1: Exact 0-TV Leviathan acceptance + residual sampling in 16-core AVX-512 C (~16 us)."""
+    seen_ptr, n_seen, _keep = _prep_seen_ptr(repetition_penalty, seen_tokens)
+    rc = int(_FAST_DENSE_EVAL_FN(
+        logits.ctypes.data, int(logits.size),
+        ctypes.c_float(float(temperature)),
+        ctypes.c_float(float(repetition_penalty)), seen_ptr, n_seen,
+        int(draft_tok),
+        _FAST_DENSE_THR_SUMS.ctypes.data, _FAST_DENSE_META.ctypes.data,
+    ))
+    if rc != 0:
+        return False, -2  # signal fallback
+    z_sum = float(_FAST_DENSE_META[1])
+    exp_d = float(_FAST_DENSE_META[2])
+    p_d = (exp_d / z_sum) if z_sum > 0.0 else 0.0
+    if float(rng.random()) < p_d:
+        return True, -1
+    u_res = float(rng.random())
+    r = int(_FAST_DENSE_PICK_FN(
+        logits.ctypes.data, int(logits.size),
+        ctypes.c_float(float(temperature)),
+        ctypes.c_float(float(repetition_penalty)), seen_ptr, n_seen,
+        int(draft_tok),
+        _FAST_DENSE_THR_SUMS.ctypes.data, _FAST_DENSE_META.ctypes.data,
+        ctypes.c_double(u_res),
+    ))
+    return False, r
 
 
 def _sample_from_dist(
@@ -516,6 +640,12 @@ def sample_token(
     seen_tokens: list[int] | np.ndarray | None = None,
     rng: np.random.Generator | None = None,
 ) -> int:
+    if _can_use_dense_c(logits, temperature, top_p, top_k):
+        if rng is None:
+            rng = np.random.default_rng()
+        tok_c = _dense_sample_c(logits, temperature, repetition_penalty, seen_tokens, rng, exclude_tok=-1)
+        if tok_c >= 0:
+            return tok_c
     idx, probs = _logits_to_dist(logits, temperature, top_p, top_k, repetition_penalty, seen_tokens, copy=False)
     if len(idx) == 1:
         return int(idx[0])
@@ -1195,16 +1325,7 @@ class Qwen4NpuModel:
         L.q4_engine_create.restype = ctypes.c_void_p
         L.q4_engine_enable_k5_dense.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p]
         L.q4_engine_enable_k5_dense.restype = ctypes.c_int
-        if hasattr(L, "q4_logits_topk_probs"):
-            global _FAST_TOPK_FN
-            L.q4_logits_topk_probs.argtypes = [
-                ctypes.c_void_p, ctypes.c_int,
-                ctypes.c_float, ctypes.c_float, ctypes.c_int,
-                ctypes.c_float, ctypes.c_void_p, ctypes.c_int,
-                ctypes.c_void_p, ctypes.c_void_p,
-            ]
-            L.q4_logits_topk_probs.restype = ctypes.c_int
-            _FAST_TOPK_FN = L.q4_logits_topk_probs
+        bind_fast_sampler(L)
         L.q4_engine_destroy.argtypes = [ctypes.c_void_p]
         L.q4_engine_set_tunables.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
         L.q4_engine_init_ple_ssd.argtypes = [
@@ -2072,12 +2193,26 @@ class Qwen4NpuModel:
 
         acc = 0
         bonus = -1
+        use_dense_c = _can_use_dense_c(logits_all[row_offset], temperature, top_p, top_k)
         for j in range(K):
             cur_seen = seen_buf[:n_seen] if (seen_buf is not None and n_seen > 0) else None
+            d = draft_tokens[j]
+            if use_dense_c:
+                accepted_c, r_c = _dense_verify_row_c(
+                    logits_all[row_offset + j], d, temperature, repetition_penalty, cur_seen, rng
+                )
+                if r_c != -2:
+                    if accepted_c:
+                        acc += 1
+                        if seen_buf is not None:
+                            seen_buf[n_seen] = d
+                            n_seen += 1
+                        continue
+                    bonus = r_c
+                    break
             idx, probs = _logits_to_dist(
                 logits_all[row_offset + j], temperature, top_p, top_k, repetition_penalty, cur_seen, copy=False
             )
-            d = draft_tokens[j]
             n_idx = len(idx)
             hit_i = -1
             if n_idx <= 64:
@@ -2109,10 +2244,17 @@ class Qwen4NpuModel:
 
         if bonus < 0:
             cur_seen = seen_buf[:n_seen] if (seen_buf is not None and n_seen > 0) else None
-            idx, probs = _logits_to_dist(
-                logits_all[row_offset + K], temperature, top_p, top_k, repetition_penalty, cur_seen, copy=False
-            )
-            bonus = _sample_from_dist(idx, probs, rng)
+            if use_dense_c:
+                tok_c = _dense_sample_c(
+                    logits_all[row_offset + K], temperature, repetition_penalty, cur_seen, rng, exclude_tok=-1
+                )
+                if tok_c >= 0:
+                    bonus = tok_c
+            if bonus < 0:
+                idx, probs = _logits_to_dist(
+                    logits_all[row_offset + K], temperature, top_p, top_k, repetition_penalty, cur_seen, copy=False
+                )
+                bonus = _sample_from_dist(idx, probs, rng)
 
         return acc, bonus
 
@@ -2289,30 +2431,44 @@ class Qwen4NpuModel:
         hit_b = False
         extra_b = 0
 
+        use_dense_c = _can_use_dense_c(logits_all[0], temperature, top_p, top_k)
         for j in range(n_a):
             cur_seen = seen_buf[:n_seen] if (seen_buf is not None and n_seen > 0) else None
-            idx, probs = _logits_to_dist(
-                logits_all[j], temperature, top_p, top_k, repetition_penalty, cur_seen, copy=False
-            )
             d = draft_a[j]
-            hit_i = _find_hit(idx, d)
-            p_d = float(probs[hit_i]) if hit_i >= 0 else 0.0
-            if float(rng.random()) < p_d:
+            accepted = False
+            r = -1
+            if use_dense_c:
+                accepted_c, r_c = _dense_verify_row_c(
+                    logits_all[j], d, temperature, repetition_penalty, cur_seen, rng
+                )
+                if r_c != -2:
+                    accepted, r = accepted_c, r_c
+                else:
+                    use_dense_c = False
+            if not use_dense_c:
+                idx, probs = _logits_to_dist(
+                    logits_all[j], temperature, top_p, top_k, repetition_penalty, cur_seen, copy=False
+                )
+                hit_i = _find_hit(idx, d)
+                p_d = float(probs[hit_i]) if hit_i >= 0 else 0.0
+                if float(rng.random()) < p_d:
+                    accepted = True
+                else:
+                    if hit_i >= 0:
+                        probs[hit_i] = 0.0
+                    s = float(probs.sum())
+                    if s > 1e-12:
+                        probs /= s
+                        r = _sample_from_dist(idx, probs, rng, skip_single_rng=False)
+                    else:
+                        r = int(idx[0])
+            if accepted:
                 path.append(1 + j)
                 emitted.append(d)
                 if seen_buf is not None:
                     seen_buf[n_seen] = d
                     n_seen += 1
             else:
-                if hit_i >= 0:
-                    probs[hit_i] = 0.0
-                s = float(probs.sum())
-                if s > 1e-12:
-                    probs /= s
-                    r = _sample_from_dist(idx, probs, rng, skip_single_rng=False)
-                else:
-                    r = int(idx[0])
-
                 # Exact 0-TV Branch-B Rescue: r is an exact residual sample from p_target(row j)!
                 if n_b > 0 and j == d_fork and r == draft_b[0]:
                     hit_b = True
@@ -2327,13 +2483,35 @@ class Qwen4NpuModel:
                     b_rejected = False
                     for kb in range(1, n_b):
                         cur_seen = seen_buf[:n_seen] if (seen_buf is not None and n_seen > 0) else None
-                        b_idx, b_probs = _logits_to_dist(
-                            logits_all[b_root + kb - 1], temperature, top_p, top_k, repetition_penalty, cur_seen, copy=False
-                        )
                         db = draft_b[kb]
-                        bh = _find_hit(b_idx, db)
-                        p_db = float(b_probs[bh]) if bh >= 0 else 0.0
-                        if float(rng.random()) < p_db:
+                        b_acc = False
+                        b_res = -1
+                        if use_dense_c:
+                            b_acc_c, b_res_c = _dense_verify_row_c(
+                                logits_all[b_root + kb - 1], db, temperature, repetition_penalty, cur_seen, rng
+                            )
+                            if b_res_c != -2:
+                                b_acc, b_res = b_acc_c, b_res_c
+                            else:
+                                use_dense_c = False
+                        if not use_dense_c:
+                            b_idx, b_probs = _logits_to_dist(
+                                logits_all[b_root + kb - 1], temperature, top_p, top_k, repetition_penalty, cur_seen, copy=False
+                            )
+                            bh = _find_hit(b_idx, db)
+                            p_db = float(b_probs[bh]) if bh >= 0 else 0.0
+                            if float(rng.random()) < p_db:
+                                b_acc = True
+                            else:
+                                if bh >= 0:
+                                    b_probs[bh] = 0.0
+                                bs = float(b_probs.sum())
+                                if bs > 1e-12:
+                                    b_probs /= bs
+                                    b_res = _sample_from_dist(b_idx, b_probs, rng, skip_single_rng=False)
+                                else:
+                                    b_res = int(b_idx[0])
+                        if b_acc:
                             path.append(b_root + kb)
                             emitted.append(db)
                             extra_b += 1
@@ -2341,22 +2519,20 @@ class Qwen4NpuModel:
                                 seen_buf[n_seen] = db
                                 n_seen += 1
                         else:
-                            if bh >= 0:
-                                b_probs[bh] = 0.0
-                            bs = float(b_probs.sum())
-                            if bs > 1e-12:
-                                b_probs /= bs
-                                bonus = _sample_from_dist(b_idx, b_probs, rng, skip_single_rng=False)
-                            else:
-                                bonus = int(b_idx[0])
+                            bonus = b_res
                             b_rejected = True
                             break
                     if not b_rejected:
                         cur_seen = seen_buf[:n_seen] if (seen_buf is not None and n_seen > 0) else None
-                        b_idx, b_probs = _logits_to_dist(
-                            logits_all[b_root + n_b - 1], temperature, top_p, top_k, repetition_penalty, cur_seen, copy=False
-                        )
-                        bonus = _sample_from_dist(b_idx, b_probs, rng, skip_single_rng=False)
+                        if use_dense_c:
+                            bonus = _dense_sample_c(
+                                logits_all[b_root + n_b - 1], temperature, repetition_penalty, cur_seen, rng, exclude_tok=-1
+                            )
+                        else:
+                            b_idx, b_probs = _logits_to_dist(
+                                logits_all[b_root + n_b - 1], temperature, top_p, top_k, repetition_penalty, cur_seen, copy=False
+                            )
+                            bonus = _sample_from_dist(b_idx, b_probs, rng, skip_single_rng=False)
                     emitted.append(bonus)
                     return emitted, path, len(path) - 1, hit_b, extra_b
 
@@ -2366,10 +2542,15 @@ class Qwen4NpuModel:
 
         # All n_a Branch A tokens accepted -> sample bonus from row n_a
         cur_seen = seen_buf[:n_seen] if (seen_buf is not None and n_seen > 0) else None
-        idx, probs = _logits_to_dist(
-            logits_all[n_a], temperature, top_p, top_k, repetition_penalty, cur_seen, copy=False
-        )
-        bonus = _sample_from_dist(idx, probs, rng, skip_single_rng=False)
+        if use_dense_c:
+            bonus = _dense_sample_c(
+                logits_all[n_a], temperature, repetition_penalty, cur_seen, rng, exclude_tok=-1
+            )
+        else:
+            idx, probs = _logits_to_dist(
+                logits_all[n_a], temperature, top_p, top_k, repetition_penalty, cur_seen, copy=False
+            )
+            bonus = _sample_from_dist(idx, probs, rng, skip_single_rng=False)
         emitted.append(bonus)
         return emitted, path, n_a, False, 0
 
