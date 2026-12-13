@@ -14033,18 +14033,18 @@ static void q4_run_qsa(q4_engine_t* e, const q4_layer_t* L, q4_slot_t* sl, const
   }
   // Q2.4: Shared-KV multi-token INT8 VNNI QSA fast path for M=2..4 (ctx <= Q4_IDX_BUDGET):
   // 16 cores map 1:1 to 16 query heads, reusing kv.kq + in-register ZMM V-dequant across all M tokens (100% bit-exact!).
-  if (M >= 2 && M <= 4 && (start_pos + M) <= Q4_IDX_BUDGET) {
+  if (M >= 2 && M <= 8 && (start_pos + M) <= Q4_IDX_BUDGET) {
     const int t_shared = (start_pos + 1) & ~15;
     #pragma omp parallel for schedule(static)
     for (int h = 0; h < Q4_QSA_NQ; ++h) {
       const int kvh = h / Q4_QSA_GQA;
       q4_kv_head_view_t kv = q4_slot_kv_view(sl, e->max_seq, qidx, kvh);
-      __m512i q0[4], q1[4], q2[4], q3[4];
-      float q_sc_s[4];
-      __m512 vqsc[4];
-      float m_max[4], l_sum[4];
-      float out_m[4][Q4_QSA_OD] __attribute__((aligned(64)));
-      const float* gh[4];
+      __m512i q0[8], q1[8], q2[8], q3[8];
+      float q_sc_s[8];
+      __m512 vqsc[8];
+      float m_max[8], l_sum[8];
+      float out_m[8][Q4_QSA_OD] __attribute__((aligned(64)));
+      const float* gh[8];
       for (int m = 0; m < M; ++m) {
         const float* qh = e->sc_qkvz + (size_t)m * Q4_QSA_QKV + (size_t)h * (2 * Q4_QSA_D);
         gh[m] = qh + Q4_QSA_D;
@@ -14064,7 +14064,7 @@ static void q4_run_qsa(q4_engine_t* e, const q4_layer_t* L, q4_slot_t* sl, const
         const float* ksc_t = kv.ksc + t;
         const int32_t* ksum_t = kv.ksum + t;
         __m512 vvsc16 = _mm512_loadu_ps(kv.vsc + t);
-        float w16[4][16] __attribute__((aligned(64)));
+        float w16[8][16] __attribute__((aligned(64)));
         for (int m = 0; m < M; ++m) {
           __m512 vsc = q4_kv_scores16_vnni(q0[m], q1[m], q2[m], q3[m], vqsc[m], kq_t, ksc_t, ksum_t);
           float blk_max = _mm512_reduce_max_ps(vsc);
@@ -22939,6 +22939,169 @@ static inline void q4_qsa_decode_gqa_group(
   }
 }
 
+
+// Q5.3: 1:1 Head-per-Core Shared-KV Speculative Verify QSA (is_spec==1, B=2..8, kv_len<=Q4_IDX_BUDGET)
+// Each of the 16 cores owns 1 query head h=0..15 (cores 0..7 lockstep on kvh=0 in CCD0 L3,
+// cores 8..15 lockstep on kvh=1 in CCD1 L3), reading kv.kq and unpacking v_tile ONCE per 16-tok block
+// across all B speculative tokens (4x..6x less KV traffic & V-dequant, 100% bit-exact!).
+static int g_q53_qsa_spec_shared = -1;
+void q4_set_qsa_spec_shared(int on) {
+  __atomic_store_n(&g_q53_qsa_spec_shared, on ? 1 : 0, __ATOMIC_RELAXED);
+}
+static inline int q4_get_qsa_spec_shared(void) {
+  int v = __atomic_load_n(&g_q53_qsa_spec_shared, __ATOMIC_RELAXED);
+  if (v < 0) {
+    const char* ev = getenv("HTR_QSA_SPEC_SHARED");
+    v = (ev && atoi(ev) == 0) ? 0 : 1;
+    __atomic_store_n(&g_q53_qsa_spec_shared, v, __ATOMIC_RELAXED);
+  }
+  return v;
+}
+
+static inline void q4_qsa_spec_head_shared_kv(
+    q4_kv_head_view_t kv, int base_seq_len, int B,
+    const float* sc_qkvz, int h, float scale,
+    const float* out_proj_su, float* x_out_rot, float head_amax[][Q4_GDN_NV]
+) {
+  const float* g_ptrs[8];
+  __m512i q0[8], q1[8], q2[8], q3[8];
+  float q_sc[8];
+  __m512 vqsc[8];
+  float out_b[8][Q4_QSA_D] __attribute__((aligned(64)));
+  float m_max[8], l_sum[8];
+  for (int b = 0; b < B; ++b) {
+    const float* qh = sc_qkvz + (size_t)b * Q4_QSA_QKV + (size_t)h * (2 * Q4_QSA_D);
+    g_ptrs[b] = qh + Q4_QSA_D;
+    uint8_t q_u8[Q4_QSA_D] __attribute__((aligned(64)));
+    q4_kv_quant_q_u8_256(qh, scale, q_u8, &q_sc[b]);
+    q0[b] = _mm512_load_si512((const void*)(q_u8 +   0));
+    q1[b] = _mm512_load_si512((const void*)(q_u8 +  64));
+    q2[b] = _mm512_load_si512((const void*)(q_u8 + 128));
+    q3[b] = _mm512_load_si512((const void*)(q_u8 + 192));
+    vqsc[b] = _mm512_set1_ps(q_sc[b]);
+    memset(out_b[b], 0, Q4_QSA_D * sizeof(float));
+    m_max[b] = -1e30f;
+    l_sum[b] = 0.0f;
+  }
+
+  float kv_tile[16][Q4_QSA_D] __attribute__((aligned(64)));
+  float w16[8][16] __attribute__((aligned(64)));
+  float corr_arr[8];
+  const int t_shared = (base_seq_len + 1) & ~15;
+
+  for (int t = 0; t < t_shared; t += 16) {
+    const int8_t* kp16 = kv.kq + (size_t)t * Q4_QSA_D;
+    const float*  ksc16 = kv.ksc + t;
+    const int32_t* ksum16 = kv.ksum + t;
+    __m512 vvsc16 = _mm512_loadu_ps(kv.vsc + t);
+    for (int b = 0; b < B; ++b) {
+      __m512 vsc = q4_kv_scores16_vnni(q0[b], q1[b], q2[b], q3[b], vqsc[b], kp16, ksc16, ksum16);
+      float blk_max = _mm512_reduce_max_ps(vsc);
+      if (blk_max > m_max[b]) {
+        float c = expf(m_max[b] - blk_max);
+        corr_arr[b] = c;
+        l_sum[b] *= c;
+        m_max[b] = blk_max;
+      } else {
+        corr_arr[b] = 1.0f;
+      }
+      __m512 vw16 = q4_fast_exp_avx512(_mm512_sub_ps(vsc, _mm512_set1_ps(m_max[b])));
+      l_sum[b] += _mm512_reduce_add_ps(vw16);
+      _mm512_store_ps(w16[b], _mm512_mul_ps(vw16, vvsc16));
+    }
+    for (int j = 0; j < 16; ++j) {
+      const int8_t* vt = kv.vq + (size_t)(t + j) * Q4_QSA_D;
+      float* dst = kv_tile[j];
+      for (int i = 0; i < 16; ++i)
+        _mm512_store_ps(dst + i * 16, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i*)(vt + i * 16)))));
+    }
+    for (int b = 0; b < B; ++b) {
+      __m512 o[16];
+      float* ob = out_b[b];
+      if (corr_arr[b] != 1.0f) {
+        __m512 vc = _mm512_set1_ps(corr_arr[b]);
+        for (int i = 0; i < 16; ++i) o[i] = _mm512_mul_ps(_mm512_load_ps(ob + i * 16), vc);
+      } else {
+        for (int i = 0; i < 16; ++i) o[i] = _mm512_load_ps(ob + i * 16);
+      }
+      for (int j = 0; j < 16; ++j) {
+        __m512 vw = _mm512_set1_ps(w16[b][j]);
+        const float* vj = kv_tile[j];
+        for (int i = 0; i < 16; ++i) o[i] = _mm512_fmadd_ps(vw, _mm512_load_ps(vj + i * 16), o[i]);
+      }
+      for (int i = 0; i < 16; ++i) _mm512_store_ps(ob + i * 16, o[i]);
+    }
+  }
+
+  const __m512 absm = _mm512_castsi512_ps(_mm512_set1_epi32(0x7FFFFFFF));
+  const float* su_h = out_proj_su + (size_t)h * Q4_QSA_D;
+  for (int b = 0; b < B; ++b) {
+    const int kv_len = base_seq_len + b + 1;
+    __m512 out_r[16];
+    for (int i = 0; i < 16; ++i) out_r[i] = _mm512_load_ps(out_b[b] + i * 16);
+    int t = t_shared;
+    for (; t + 16 <= kv_len; t += 16) {
+      __m512 vsc = q4_kv_scores16_vnni(q0[b], q1[b], q2[b], q3[b], vqsc[b],
+                                       kv.kq + (size_t)t * Q4_QSA_D, kv.ksc + t, kv.ksum + t);
+      float blk_max = _mm512_reduce_max_ps(vsc);
+      if (blk_max > m_max[b]) {
+        float c = expf(m_max[b] - blk_max);
+        l_sum[b] *= c;
+        __m512 vc = _mm512_set1_ps(c);
+        for (int i = 0; i < 16; ++i) out_r[i] = _mm512_mul_ps(out_r[i], vc);
+        m_max[b] = blk_max;
+      }
+      __m512 vw16 = q4_fast_exp_avx512(_mm512_sub_ps(vsc, _mm512_set1_ps(m_max[b])));
+      l_sum[b] += _mm512_reduce_add_ps(vw16);
+      float tw16[16] __attribute__((aligned(64)));
+      _mm512_store_ps(tw16, _mm512_mul_ps(vw16, _mm512_loadu_ps(kv.vsc + t)));
+      for (int j = 0; j < 16; ++j) {
+        const int8_t* vt = kv.vq + (size_t)(t + j) * Q4_QSA_D;
+        __m512 vw = _mm512_set1_ps(tw16[j]);
+        for (int i = 0; i < 16; ++i)
+          out_r[i] = _mm512_fmadd_ps(vw, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i*)(vt + i * 16)))), out_r[i]);
+      }
+    }
+    for (; t < kv_len; ++t) {
+      const int8_t* vt = kv.vq + (size_t)t * Q4_QSA_D;
+      __m512 vvsc = _mm512_set1_ps(kv.vsc[t]);
+      float sc = q4_kv_dot1_vnni(q0[b], q1[b], q2[b], q3[b], q_sc[b],
+                                 kv.kq + (size_t)t * Q4_QSA_D, kv.ksc[t], kv.ksum[t]);
+      if (sc > m_max[b]) {
+        float c = expf(m_max[b] - sc);
+        l_sum[b] = l_sum[b] * c + 1.0f;
+        __m512 vc = _mm512_set1_ps(c);
+        for (int i = 0; i < 16; ++i) {
+          __m512 bv = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i*)(vt + i * 16)))), vvsc);
+          out_r[i] = _mm512_fmadd_ps(out_r[i], vc, bv);
+        }
+        m_max[b] = sc;
+      } else {
+        float w = expf(sc - m_max[b]);
+        l_sum[b] += w;
+        __m512 vw = _mm512_set1_ps(w);
+        for (int i = 0; i < 16; ++i) {
+          __m512 bv = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i*)(vt + i * 16)))), vvsc);
+          out_r[i] = _mm512_fmadd_ps(vw, bv, out_r[i]);
+        }
+      }
+    }
+    __m512 vinv_l = _mm512_set1_ps(1.0f / (l_sum[b] + 1e-12f));
+    const float* gh = g_ptrs[b];
+    for (int i = 0; i < 16; ++i)
+      out_r[i] = _mm512_mul_ps(_mm512_mul_ps(_mm512_mul_ps(out_r[i], vinv_l), q4_fast_sigmoid_avx512(_mm512_loadu_ps(gh + i * 16))), _mm512_loadu_ps(su_h + i * 16));
+    q4_fwht128_regs(out_r + 0);
+    q4_fwht128_regs(out_r + 8);
+    __m512 vmax = _mm512_setzero_ps();
+    float* rdst = x_out_rot + (size_t)b * (Q4_QSA_NQ * Q4_QSA_D) + (size_t)h * Q4_QSA_D;
+    for (int i = 0; i < 16; ++i) {
+      _mm512_store_ps(rdst + i * 16, out_r[i]);
+      vmax = _mm512_max_ps(vmax, _mm512_and_ps(out_r[i], absm));
+    }
+    head_amax[b][h] = _mm512_reduce_max_ps(vmax);
+  }
+}
+
 static void q4_run_qsa_batch(q4_engine_t* e, const q4_layer_t* L, q4_slot_t** slots_b, const float* x_in, int B, float* y_out) {
   const int qidx = L->qsa_idx;
   const size_t comp_layer_stride = (size_t)(e->max_seq / Q4_IDX_COMP + 2) * Q4_IDX_D;
@@ -25626,9 +25789,17 @@ static int q4_decode_batch_fused(
             }
           }
         }
-        // Phase 4 (Wave 29A+30A): GQA-Grouped Dense OR Sparse FlashAttention-2 Decode!
-        // + register-fused out_proj.su + 2xFWHT-128 + head_amax!
+        // Phase 4 (Wave 29A+30A + Q5.3): Shared-KV 1:1 Head-per-Core Spec Verify OR GQA-Grouped Dense/Sparse FA-2!
         {
+          int q53_on = q4_get_qsa_spec_shared();
+          if (q53_on && is_spec == 1 && !any_sparse_qsa && B >= 2 && B <= 8) {
+            q4_slot_t* sl0 = slots_b[0];
+            q4_qsa_spec_head_shared_kv(
+                q4_slot_kv_view(sl0, e->max_seq, qidx, tid >> 3),
+                sl0->seq_len, B, e->sc_qkvz, tid, qsa_scale,
+                L->out_proj.su, x_out_rot, head_amax);
+            #pragma omp barrier
+          } else {
           int sub_g = (B >= 8) ? 1 : ((B >= 4) ? 2 : 4);
           int nh_grp = Q4_QSA_GQA / sub_g;
           int n_tasks = B * Q4_QSA_NKV * sub_g;
@@ -25660,6 +25831,7 @@ static int q4_decode_batch_fused(
                   x_out_rot + (size_t)b * (Q4_QSA_NQ * Q4_QSA_D),
                   head_amax[b], NULL);
             }
+          }
           }
         }
         // Phase 5+6: Wave 70A Hybrid NPU||CPU QSA out_proj on B=2..8!
