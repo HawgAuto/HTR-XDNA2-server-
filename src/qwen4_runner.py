@@ -785,6 +785,9 @@ class Qwen4NpuModel:
         prefix_cache_bytes: int | None = None,
         enable_mtp: bool | None = None,
         dfly2_path: str | None = None,
+        photon_adapter: str | None = None,
+        photon_min_len: int | None = None,
+        photon_dsa_budget: int | None = None,
     ):
         self.model_dir = Path(model_dir)
         self.repo_root = Path(repo_root)
@@ -819,6 +822,8 @@ class Qwen4NpuModel:
         self.mtp_enabled = False
         self.dfly2_loaded = False
         self.dfly2_enabled = False
+        self.photon_loaded = False
+        self.photon_enabled = False
 
         t0 = time.perf_counter()
         self.manifest = json.loads((self.model_dir / "manifest_qwen4.json").read_text())
@@ -1066,6 +1071,22 @@ class Qwen4NpuModel:
                 raise RuntimeError(f"q4_engine_load_dfly2({dfly2_path}) failed rc={rc_df}")
             self.dfly2_loaded = True
             self.dfly2_enabled = True
+
+        # 4b. Q6.2: Optional PHOTON v3 Mode-A + PHOTON-DSA prefill accelerator (opt-in!)
+        if photon_adapter is None:
+            photon_adapter = os.environ.get("HTR_PHOTON_ADAPTER", "") or None
+        if photon_min_len is None:
+            photon_min_len = int(os.environ.get("HTR_PHOTON_MIN_LEN", "8192"))
+        if photon_dsa_budget is None:
+            photon_dsa_budget = int(os.environ.get("HTR_PHOTON_DSA_BUDGET", "2048"))
+        if photon_adapter and os.path.isfile(photon_adapter) and hasattr(self.lib, "q4_engine_load_photon"):
+            rc_ph = int(self.lib.q4_engine_load_photon(
+                self.eng, str(photon_adapter).encode(), int(photon_min_len), int(photon_dsa_budget)
+            ))
+            if rc_ph != 0:
+                raise RuntimeError(f"q4_engine_load_photon({photon_adapter}) failed rc={rc_ph}")
+            self.photon_loaded = True
+            self.photon_enabled = True
 
         # 5. Wave 36A: Auto-load lean Native MTP sidecar (~344 MiB) unless DFly2 is active or MTP disabled
         mtp_manifest_path = self.model_dir / "manifest_mtp.json"
@@ -1379,6 +1400,11 @@ class Qwen4NpuModel:
             L.q4_engine_mtp_spec_verify_ex.restype = ctypes.c_int
         L.q4_engine_reset_mtp_prof.argtypes = [ctypes.c_void_p]
         L.q4_engine_get_mtp_prof.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        if hasattr(L, "q4_engine_load_photon"):
+            L.q4_engine_load_photon.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
+            L.q4_engine_load_photon.restype = ctypes.c_int
+            L.q4_engine_set_photon.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            L.q4_engine_get_photon_stats.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
         if hasattr(L, "q4_engine_load_dfly2"):
             L.q4_engine_load_dfly2.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
             L.q4_engine_load_dfly2.restype = ctypes.c_int

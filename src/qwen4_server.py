@@ -167,6 +167,9 @@ class Qwen4Scheduler:
         chunk_prefill_size: int = 512,
         default_think_budget: int = 0,
         dfly2_path: str | None = None,
+        photon_adapter: str | None = None,
+        photon_min_len: int = 8192,
+        photon_dsa_budget: int = 2048,
     ):
         self.model_dir = model_dir
         self.repo_root = repo_root
@@ -184,6 +187,9 @@ class Qwen4Scheduler:
         self.chunk_prefill_size = max(0, int(chunk_prefill_size))
         self.default_think_budget = int(default_think_budget)
         self.dfly2_path = (dfly2_path or '').strip() or None
+        self.photon_adapter = (photon_adapter or '').strip() or None
+        self.photon_min_len = int(photon_min_len)
+        self.photon_dsa_budget = int(photon_dsa_budget)
         self._think_close_id: int = -1
         self._think_forced_short: list[int] = []
         self._think_forced_long: list[int] = []
@@ -459,8 +465,9 @@ class Qwen4Scheduler:
                 # If no active decode streams need latency protection, finish in 1 pass when <= idle_lim (2048);
                 # otherwise yield every <=2048 tokens (~1.1s at peak prefill tok/s) so newly arriving requests never starve!
                 ck = req.cache_keys
+                photon_full = bool(self.model.photon_enabled and (n_tot - req.pf_pos) >= self.photon_min_len)
                 idle_lim = max(self.chunk_prefill_size, 2048) if self.chunk_prefill_size > 0 else n_tot
-                if not self._active and (self.chunk_prefill_size <= 0 or (n_tot - req.pf_pos) <= idle_lim):
+                if not self._active and (photon_full or self.chunk_prefill_size <= 0 or (n_tot - req.pf_pos) <= idle_lim):
                     while req.pf_splits:
                         split_at = req.pf_splits.pop(0)
                         if split_at > req.pf_pos:
@@ -667,9 +674,13 @@ class Qwen4Scheduler:
                             splits.append(c)
                 # Wave 42B + Q3.2: Always chunk long arrivals (>512 when active, >2048 when idle) so newly arriving
                 # requests never stall behind multi-thousand-token prefills (keep burst LCP split fast-path when peers share prefix)!
+                photon_full = bool(self.model.photon_enabled and not (self._active or self._prefilling) and len(delta) >= self.photon_min_len)
+                if photon_full and not extra_lcps:
+                    # Keep the full prompt intact so PHOTON-DSA sees the closing question/intent in the tail!
+                    splits = []
                 idle_lim = max(self.chunk_prefill_size, 2048) if self.chunk_prefill_size > 0 else 0
                 eff_lim = self.chunk_prefill_size if (self._active or self._prefilling) else idle_lim
-                if eff_lim > 0 and len(delta) > eff_lim and not extra_lcps:
+                if not photon_full and eff_lim > 0 and len(delta) > eff_lim and not extra_lcps:
                     req.pf_pos = matched
                     req.pf_splits = splits
                     req.pf_t0 = time.perf_counter()
@@ -782,9 +793,10 @@ class Qwen4Scheduler:
             try:
                 already = len(self.model._slot_tokens[req.slot])
                 rem_len = len(req.prompt_ids) - already
+                photon_full = bool(self.model.photon_enabled and not (self._active or self._prefilling) and rem_len >= self.photon_min_len)
                 idle_lim = max(self.chunk_prefill_size, 2048) if self.chunk_prefill_size > 0 else 0
                 eff_lim = self.chunk_prefill_size if (self._active or self._prefilling) else idle_lim
-                if eff_lim > 0 and rem_len > eff_lim:
+                if not photon_full and eff_lim > 0 and rem_len > eff_lim:
                     req.pf_pos = already
                     req.pf_splits = splits
                     req.pf_t0 = time.perf_counter()
@@ -1008,6 +1020,9 @@ class Qwen4Scheduler:
                 prefix_cache_bytes=self.prefix_cache_bytes,
                 enable_mtp=self.mtp_enable,
                 dfly2_path=self.dfly2_path,
+                photon_adapter=self.photon_adapter,
+                photon_min_len=self.photon_min_len,
+                photon_dsa_budget=self.photon_dsa_budget,
             )
         except BaseException as exc:
             self._init_error = exc
@@ -1050,6 +1065,7 @@ class Qwen4Scheduler:
             "chunked_prefill_chunks": self.chunked_prefill_chunks,
             "batch_steps_histogram": {str(k): v for k, v in self.batch_steps.items() if v > 0},
             "continuous_batching": True,
+            "photon_enabled": bool(self.model is not None and self.model.photon_enabled),
         })
         return base
 
@@ -1154,6 +1170,9 @@ def create_app(args: argparse.Namespace) -> FastAPI:
             chunk_prefill_size=args.chunk_prefill_size,
             default_think_budget=int(getattr(args, "think_budget", 0)),
             dfly2_path=(getattr(args, "dfly2_path", "") or None),
+            photon_adapter=(getattr(args, "photon_adapter", "") or None),
+            photon_min_len=int(getattr(args, "photon_min_len", 8192)),
+            photon_dsa_budget=int(getattr(args, "photon_dsa_budget", 2048)),
         )
         await asyncio.to_thread(sched.wait_ready)
         if vision_enc is not None and getattr(args, "preload_vision", False):
@@ -1558,6 +1577,9 @@ def main() -> None:
     ap.add_argument("--reasoning-effort", default=None, choices=["xhigh", "high", "low", "off"], help="Default Qwen4 reasoning effort")
     ap.add_argument("--think-budget", type=int, default=int(os.environ.get("HTR_THINK_BUDGET", "0")), help="Max <think> tokens (0=auto capped half, >0=explicit, -1=disabled)")
     ap.add_argument("--dfly2-path", type=str, default=os.environ.get("HTR_DFLY2_PATH", ""), help="Optional path to DFly2 .hfd drafter (116 MiB, 0 B draft KV, replaces MTP-3)")
+    ap.add_argument("--photon-adapter", type=str, default=os.environ.get("HTR_PHOTON_ADAPTER", ""), help="Optional path to PHOTON v3 .hfp adapter for long-context Mode-A + PHOTON-DSA prefill")
+    ap.add_argument("--photon-min-len", type=int, default=int(os.environ.get("HTR_PHOTON_MIN_LEN", "8192")), help="Minimum prompt token count to activate PHOTON v3 prefill (default 8192)")
+    ap.add_argument("--photon-dsa-budget", type=int, default=int(os.environ.get("HTR_PHOTON_DSA_BUDGET", "2048")), help="PHOTON-DSA exact 1x refresh token budget (default 2048, 0 disables DSA)")
     ap.add_argument("--vision-weights", default=None, help="Optional path to vision_bf16.safetensors (auto-detected in --model-dir)")
     ap.add_argument("--vision-min-pixels", type=int, default=DEFAULT_MIN_PIXELS, help="Minimum image pixels for Qwen4 vision smart_resize")
     ap.add_argument("--vision-max-pixels", type=int, default=DEFAULT_MAX_PIXELS, help="Maximum image pixels for Qwen4 vision smart_resize (default 1024x1024 = 1024 tokens)")

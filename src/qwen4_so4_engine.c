@@ -255,6 +255,9 @@ static inline __m512 q4_fast_silu_avx512(__m512 x) {
   return _mm512_mul_ps(x, q4_fast_sigmoid_avx512(x));
 }
 
+#include "qwen4_photon.h"
+
+
 static inline void q4_pack_bf16_nb16_inplace(uint16_t* mat, int N, int K) {
   size_t total = (size_t)N * (size_t)K;
   uint16_t* tmp = (uint16_t*)aligned_alloc(64, (total * 2 + 63u) & ~(size_t)63u);
@@ -3395,6 +3398,15 @@ typedef struct q4_engine {
   int          dfly2_enabled;
   float*       dfly2_spec_h;      // [Q4_MAX_VERIFY_M][Q4_H]
   int          dfly2_spec_valid;
+  // Q6.2 PHOTON v3 Mode-A + PHOTON-DSA opt-in prefill accelerator
+  void*        photon_ctx;
+  int          photon_enabled;
+  int          photon_min_len;
+  int          photon_dsa_budget;
+  int          photon_coarse_active;
+  int          photon_island_write_start;
+  int          photon_hbar_win_off;
+  const float* photon_hbar_f32;
 } q4_engine_t;
 
 static void q4_slot_ensure_mtp(q4_engine_t* e, q4_slot_t* sl);
@@ -11597,6 +11609,13 @@ static void q4_run_gdn(q4_engine_t* e, const q4_layer_t* L, q4_slot_t* sl, const
             float ax_arr[32] __attribute__((aligned(64)));
             float bx_arr[32] __attribute__((aligned(64)));
             const float* v_hm_base = e->sc_qkvz + (size_t)(32 + hv) * (size_t)M * 128;
+            const q4_photon_gdn_gate_t* pgg =
+                (e->photon_coarse_active && e->photon_ctx)
+                    ? &((const q4_photon_t*)e->photon_ctx)->gdn_gates[L->gdn_idx]
+                    : NULL;
+            const __m512 vvsc = _mm512_set1_ps(pgg ? pgg->v_scale[hv] : 1.0f);
+            const float ph_bbias = pgg ? pgg->beta_bias[hv] : 0.0f;
+            const float ph_dmult = pgg ? pgg->decay_mult[hv] : 1.0f;
             for (int t = 0; t < C; ++t) {
               int m = c0 + t;
               const float* v_raw;
@@ -11609,9 +11628,13 @@ static void q4_run_gdn(q4_engine_t* e, const q4_layer_t* L, q4_slot_t* sl, const
                 }
                 v_raw = e->sc_qkvz + (size_t)m * Q4_GDN_QKVZ + 4096 + hv * Q4_GDN_D;
               }
-              for (int i = 0; i < 8; ++i) _mm512_store_ps(vn[t] + i * 16, _mm512_loadu_ps(v_raw + i * 16));
+              if (pgg) {
+                for (int i = 0; i < 8; ++i) _mm512_store_ps(vn[t] + i * 16, _mm512_mul_ps(_mm512_loadu_ps(v_raw + i * 16), vvsc));
+              } else {
+                for (int i = 0; i < 8; ++i) _mm512_store_ps(vn[t] + i * 16, _mm512_loadu_ps(v_raw + i * 16));
+              }
               ax_arr[t] = ab_buf[m * (2 * Q4_GDN_NV) + hv] + dt_b;
-              bx_arr[t] = ab_buf[m * (2 * Q4_GDN_NV) + Q4_GDN_NV + hv];
+              bx_arr[t] = ab_buf[m * (2 * Q4_GDN_NV) + Q4_GDN_NV + hv] + ph_bbias;
             }
             for (int t = C; t < 32; ++t) { ax_arr[t] = 0.0f; bx_arr[t] = 0.0f; }
             // Wave 73A: Vectorized AVX-512 softplus, beta=sigmoid(b), and expG (ZERO scalar libm calls!)
@@ -11622,8 +11645,14 @@ static void q4_run_gdn(q4_engine_t* e, const q4_layer_t* L, q4_slot_t* sl, const
               _mm512_store_ps(sp_arr + 16, q4_fast_softplus_avx512(_mm512_load_ps(ax_arr + 16)));
               _mm512_store_ps(beta   + 16, q4_fast_sigmoid_avx512(_mm512_load_ps(bx_arr + 16)));
             }
+            if (pgg) {
+              const float ceff = pgg->c_eff[hv];
+              for (int t = 0; t < C; ++t) {
+                beta[t] = 1.0f - powf(fmaxf(1.0f - beta[t], 1e-6f), ceff);
+              }
+            }
             float g_acc = 0.0f;
-            for (int t = 0; t < C; ++t) { g_acc += -A * sp_arr[t]; G[t] = g_acc; }
+            for (int t = 0; t < C; ++t) { g_acc += -A * sp_arr[t] * ph_dmult; G[t] = g_acc; }
             _mm512_store_ps(expG +  0, q4_fast_exp_avx512(_mm512_load_ps(G +  0)));
             if (C > 16) _mm512_store_ps(expG + 16, q4_fast_exp_avx512(_mm512_load_ps(G + 16)));
 
@@ -11796,11 +11825,24 @@ static void q4_run_gdn(q4_engine_t* e, const q4_layer_t* L, q4_slot_t* sl, const
 
         float ax = ab_buf[m * (2 * Q4_GDN_NV) + hv] + dt_b;
         float sp = (ax > 20.0f) ? ax : log1pf(expf(ax));
-        float decay = expf(-A * sp);
-        float beta = 1.0f / (1.0f + expf(-ab_buf[m * (2 * Q4_GDN_NV) + Q4_GDN_NV + hv]));
+        float bv = ab_buf[m * (2 * Q4_GDN_NV) + Q4_GDN_NV + hv];
+        const q4_photon_gdn_gate_t* pgg =
+            (e->photon_coarse_active && e->photon_ctx)
+                ? &((const q4_photon_t*)e->photon_ctx)->gdn_gates[L->gdn_idx]
+                : NULL;
+        float decay = expf(-A * sp * (pgg ? pgg->decay_mult[hv] : 1.0f));
+        float beta = 1.0f / (1.0f + expf(-(bv + (pgg ? pgg->beta_bias[hv] : 0.0f))));
+        float v_scaled[Q4_GDN_D] __attribute__((aligned(64)));
+        const float* v_use = v_raw;
+        if (pgg) {
+          beta = 1.0f - powf(fmaxf(1.0f - beta, 1e-6f), pgg->c_eff[hv]);
+          const __m512 vvsc = _mm512_set1_ps(pgg->v_scale[hv]);
+          for (int i = 0; i < 8; ++i) _mm512_store_ps(v_scaled + i * 16, _mm512_mul_ps(_mm512_loadu_ps(v_raw + i * 16), vvsc));
+          v_use = v_scaled;
+        }
 
         float o_head[Q4_GDN_D] __attribute__((aligned(64)));
-        q4_gdn_step_kv(S, q_norm, k_norm, v_raw, decay, beta, o_head);
+        q4_gdn_step_kv(S, q_norm, k_norm, v_use, decay, beta, o_head);
         q4_std_rmsnorm_sig_gate(o_head, z_raw, L->gdn_norm,
                                 e->sc_attn_o + (size_t)m * Q4_GDN_Z + hv * Q4_GDN_D,
                                 Q4_GDN_D, Q4_RMS_EPS);
@@ -12946,13 +12988,198 @@ static inline void q4_qsa_sp_merge3(
   *n_u0 = nu0; *n_u1 = nu1; *n_u2 = nu2;
 }
 
+// Q6.2: PHOTON v3 Mode-A Exact-Position Skip-KV + Indexer-K Writer (Zen 5 AVX-512 INT8 VNNI)
+static void q4_photon_write_skip_kv_mode_a(
+    q4_engine_t* e, const q4_layer_t* L, q4_slot_t* sl,
+    int qidx, int base_pos, int M_c, uint16_t* comp_k_cache
+) {
+  double t0 = q4_now_s();
+  q4_photon_t* ph = (q4_photon_t*)e->photon_ctx;
+  const q4_photon_skip_layer_t* sk = &ph->qsa_skip[qidx];
+  const float* h_bar_win = e->photon_hbar_f32;
+  const int win_tok0 = e->photon_hbar_win_off;
+  const int win = M_c * Q4_PHOTON_C;
+  const int SH = sk->skip_hidden;
+
+  for (int tile_off = 0; tile_off < win; tile_off += Q4_PHOTON_SKIP_TILE) {
+    int T_tile = win - tile_off;
+    if (T_tile > Q4_PHOTON_SKIP_TILE) T_tile = Q4_PHOTON_SKIP_TILE;
+
+    // 1. Causal-conv + chunk-diff + RMSNorm + per-slot norm_w & pos_bias -> uint8 activation
+    #pragma omp parallel for schedule(static)
+    for (int lt = 0; lt < T_tile; ++lt) {
+      const int t = win_tok0 + tile_off + lt;
+      const int m = t >> 3;
+      const int r = t & 7;
+      const int c0 = m << 3;
+      const float* cur_h = h_bar_win + (size_t)t * Q4_PHOTON_H;
+      float u[Q4_PHOTON_H] __attribute__((aligned(64)));
+      __m512 vsq = _mm512_setzero_ps();
+
+      if (sk->is_v3) {
+        const float* hm3 = h_bar_win + (size_t)(t >= 3 ? t - 3 : 0) * Q4_PHOTON_H;
+        const float* hm2 = h_bar_win + (size_t)(t >= 2 ? t - 2 : 0) * Q4_PHOTON_H;
+        const float* hm1 = h_bar_win + (size_t)(t >= 1 ? t - 1 : 0) * Q4_PHOTON_H;
+        const float* h_bar = h_bar_win;
+        const float* ch0 = h_bar + (size_t)(c0 + 0) * Q4_PHOTON_H;
+        const float* ch1 = h_bar + (size_t)(c0 + 1) * Q4_PHOTON_H;
+        const float* ch2 = h_bar + (size_t)(c0 + 2) * Q4_PHOTON_H;
+        const float* ch3 = h_bar + (size_t)(c0 + 3) * Q4_PHOTON_H;
+        const float* ch4 = h_bar + (size_t)(c0 + 4) * Q4_PHOTON_H;
+        const float* ch5 = h_bar + (size_t)(c0 + 5) * Q4_PHOTON_H;
+        const float* ch6 = h_bar + (size_t)(c0 + 6) * Q4_PHOTON_H;
+        const float* ch7 = h_bar + (size_t)(c0 + 7) * Q4_PHOTON_H;
+        const float* cw0 = sk->conv_w + 0 * Q4_PHOTON_H;
+        const float* cw1 = sk->conv_w + 1 * Q4_PHOTON_H;
+        const float* cw2 = sk->conv_w + 2 * Q4_PHOTON_H;
+        const float* cw3 = sk->conv_w + 3 * Q4_PHOTON_H;
+        const float* dw  = sk->diff_w;
+        const __m512 v8  = _mm512_set1_ps(0.125f);
+        for (int d = 0; d < Q4_PHOTON_H; d += 16) {
+          __m512 cm = _mm512_add_ps(
+              _mm512_add_ps(_mm512_add_ps(_mm512_loadu_ps(ch0 + d), _mm512_loadu_ps(ch1 + d)),
+                            _mm512_add_ps(_mm512_loadu_ps(ch2 + d), _mm512_loadu_ps(ch3 + d))),
+              _mm512_add_ps(_mm512_add_ps(_mm512_loadu_ps(ch4 + d), _mm512_loadu_ps(ch5 + d)),
+                            _mm512_add_ps(_mm512_loadu_ps(ch6 + d), _mm512_loadu_ps(ch7 + d))));
+          cm = _mm512_mul_ps(cm, v8);
+          __m512 h0 = _mm512_loadu_ps(cur_h + d);
+          __m512 cv = _mm512_fmadd_ps(_mm512_loadu_ps(cw3 + d), h0,
+                        _mm512_fmadd_ps(_mm512_loadu_ps(cw2 + d), _mm512_loadu_ps(hm1 + d),
+                          _mm512_fmadd_ps(_mm512_loadu_ps(cw1 + d), _mm512_loadu_ps(hm2 + d),
+                            _mm512_mul_ps(_mm512_loadu_ps(cw0 + d), _mm512_loadu_ps(hm3 + d)))));
+          __m512 val = _mm512_add_ps(_mm512_fmadd_ps(_mm512_loadu_ps(dw + d), _mm512_sub_ps(h0, cm), h0), cv);
+          _mm512_store_ps(u + d, val);
+          vsq = _mm512_fmadd_ps(val, val, vsq);
+        }
+      } else {
+        for (int d = 0; d < Q4_PHOTON_H; d += 16) {
+          __m512 val = _mm512_loadu_ps(cur_h + d);
+          _mm512_store_ps(u + d, val);
+          vsq = _mm512_fmadd_ps(val, val, vsq);
+        }
+      }
+      const float inv = 1.0f / sqrtf(_mm512_reduce_add_ps(vsq) / (float)Q4_PHOTON_H + Q4_RMS_EPS);
+      const __m512 vinv = _mm512_set1_ps(inv);
+      const float* nw = sk->is_v3 ? (sk->norm_w + (size_t)r * Q4_PHOTON_H) : sk->norm_w;
+      const float* pb = sk->is_v3 ? (sk->pos_bias + (size_t)r * Q4_PHOTON_H) : NULL;
+      for (int d = 0; d < Q4_PHOTON_H; d += 16) {
+        __m512 x = _mm512_mul_ps(_mm512_mul_ps(_mm512_load_ps(u + d), vinv), _mm512_loadu_ps(nw + d));
+        if (pb) x = _mm512_add_ps(x, _mm512_loadu_ps(pb + d));
+        _mm512_store_ps(u + d, x);
+      }
+      q4_photon_quant_row_u8(u, Q4_PHOTON_H, ph->sc_xu8 + (size_t)lt * Q4_PHOTON_H, &ph->sc_xsc[lt]);
+    }
+
+    // 2. W1 VNNI GEMM + fused SiLU -> quantize mid
+    q4_photon_vnni_gemm(ph->sc_xu8, ph->sc_xsc, T_tile, Q4_PHOTON_H,
+                        sk->w1_vnni, sk->w1_sc, sk->w1_sum, SH,
+                        ph->sc_mid, 1);
+    #pragma omp parallel for schedule(static)
+    for (int lt = 0; lt < T_tile; ++lt) {
+      q4_photon_quant_row_u8(ph->sc_mid + (size_t)lt * SH, SH,
+                             ph->sc_mu8 + (size_t)lt * SH, &ph->sc_msc[lt]);
+    }
+
+    // 3. W2 VNNI GEMM -> skip_out[T_tile, 1152]
+    q4_photon_vnni_gemm(ph->sc_mu8, ph->sc_msc, T_tile, SH,
+                        sk->w2_vnni, sk->w2_sc, sk->w2_sum, Q4_PHOTON_SKIP_OUT,
+                        ph->sc_skip_out, 0);
+
+    // 4. Fuse causal-interpolated coarse (K_raw, V, IdxK_raw) + skip_out -> exact norm + exact RoPE + store!
+    #pragma omp parallel
+    {
+      #pragma omp for schedule(static) nowait
+      for (int lt = 0; lt < T_tile; ++lt) {
+        const int rel_t  = tile_off + lt;
+        const int m      = rel_t >> 3;
+        const int m_prev = (m > 0) ? (m - 1) : 0;
+        const int r      = rel_t & 7;
+        const int pos    = base_pos + rel_t;
+        const float ak   = sk->coarse_alpha[r * 3 + 0];
+        const float av   = sk->coarse_alpha[r * 3 + 1];
+        const __m512 vak  = _mm512_set1_ps(ak), v1ak = _mm512_set1_ps(1.0f - ak);
+        const __m512 vav  = _mm512_set1_ps(av), v1av = _mm512_set1_ps(1.0f - av);
+        const float* kc_p = (m == 0 && ph->prev_valid) ? ph->prev_k_raw : (e->sc_qkvz + (size_t)m_prev * Q4_QSA_QKV + 8192);
+        const float* kc_c = e->sc_qkvz + (size_t)m      * Q4_QSA_QKV + 8192;
+        const float* vc_p = (m == 0 && ph->prev_valid) ? ph->prev_v_raw : (e->sc_qkvz + (size_t)m_prev * Q4_QSA_QKV + 8704);
+        const float* vc_c = e->sc_qkvz + (size_t)m      * Q4_QSA_QKV + 8704;
+        const float* so   = ph->sc_skip_out + (size_t)lt * Q4_PHOTON_SKIP_OUT;
+        const float *cosp, *sinp;
+        q4_get_rope(e, sl, pos, &cosp, &sinp);
+
+        for (int kvh = 0; kvh < Q4_QSA_NKV; ++kvh) {
+          float kh[Q4_QSA_D] __attribute__((aligned(64)));
+          float vh[Q4_QSA_D] __attribute__((aligned(64)));
+          const size_t ho = (size_t)kvh * Q4_QSA_D;
+          for (int d = 0; d < Q4_QSA_D; d += 16) {
+            __m512 k0 = _mm512_fmadd_ps(vak, _mm512_loadu_ps(kc_c + ho + d),
+                                        _mm512_mul_ps(v1ak, _mm512_loadu_ps(kc_p + ho + d)));
+            __m512 v0 = _mm512_fmadd_ps(vav, _mm512_loadu_ps(vc_c + ho + d),
+                                        _mm512_mul_ps(v1av, _mm512_loadu_ps(vc_p + ho + d)));
+            _mm512_store_ps(kh + d, _mm512_add_ps(k0, _mm512_loadu_ps(so + ho + d)));
+            _mm512_store_ps(vh + d, _mm512_add_ps(v0, _mm512_loadu_ps(so + 512 + ho + d)));
+          }
+          q4_gemma_rmsnorm(kh, L->qsa_k_norm, kh, Q4_QSA_D, Q4_RMS_EPS);
+          q4_apply_neox_rope(kh, cosp, sinp);
+          q4_slot_kv_write(sl, e->max_seq, qidx, kvh, pos, kh, vh);
+        }
+      }
+
+      // 5. Fuse 4-token Indexer compressed key blocks (T_tile is a multiple of 8 -> exact T_tile/4 blocks!)
+      const int n_blks = T_tile >> 2;
+      const __m512 vq4 = _mm512_set1_ps(0.25f);
+      #pragma omp for schedule(static)
+      for (int lb = 0; lb < n_blks; ++lb) {
+        const int lt0    = lb << 2;
+        const int rel_t  = tile_off + lt0;
+        const int m      = rel_t >> 3;
+        const int m_prev = (m > 0) ? (m - 1) : 0;
+        const int r0     = rel_t & 7; // 0 or 4
+        const int blk    = (base_pos + rel_t) >> 2;
+        const float ai   = 0.25f * (sk->coarse_alpha[(r0 + 0) * 3 + 2] + sk->coarse_alpha[(r0 + 1) * 3 + 2] +
+                                    sk->coarse_alpha[(r0 + 2) * 3 + 2] + sk->coarse_alpha[(r0 + 3) * 3 + 2]);
+        const __m512 vai  = _mm512_set1_ps(ai), v1ai = _mm512_set1_ps(1.0f - ai);
+        const float* ik_p = (m == 0 && ph->prev_valid) ? ph->prev_idxk_raw : (e->sc_idx_qk_all + (size_t)m_prev * Q4_IDX_QKV + 4 * Q4_IDX_D);
+        const float* ik_c = e->sc_idx_qk_all + (size_t)m      * Q4_IDX_QKV + 4 * Q4_IDX_D;
+        const float* s0   = ph->sc_skip_out + (size_t)(lt0 + 0) * Q4_PHOTON_SKIP_OUT + 1024;
+        const float* s1   = ph->sc_skip_out + (size_t)(lt0 + 1) * Q4_PHOTON_SKIP_OUT + 1024;
+        const float* s2   = ph->sc_skip_out + (size_t)(lt0 + 2) * Q4_PHOTON_SKIP_OUT + 1024;
+        const float* s3   = ph->sc_skip_out + (size_t)(lt0 + 3) * Q4_PHOTON_SKIP_OUT + 1024;
+        float avg[Q4_IDX_D] __attribute__((aligned(64)));
+        for (int d = 0; d < Q4_IDX_D; d += 16) {
+          __m512 bk = _mm512_fmadd_ps(vai, _mm512_loadu_ps(ik_c + d),
+                                      _mm512_mul_ps(v1ai, _mm512_loadu_ps(ik_p + d)));
+          __m512 ds = _mm512_add_ps(_mm512_add_ps(_mm512_loadu_ps(s0 + d), _mm512_loadu_ps(s1 + d)),
+                                    _mm512_add_ps(_mm512_loadu_ps(s2 + d), _mm512_loadu_ps(s3 + d)));
+          _mm512_store_ps(avg + d, _mm512_fmadd_ps(vq4, ds, bk));
+        }
+        q4_gemma_rmsnorm(avg, L->qsa_idx_k_norm, avg, Q4_IDX_D, Q4_RMS_EPS);
+        { const float *rc, *rs; q4_get_rope(e, sl, blk * Q4_IDX_COMP, &rc, &rs); q4_apply_neox_rope(avg, rc, rs); }
+        fp32_to_fp16_vec(avg, comp_k_cache + (size_t)blk * Q4_IDX_D, Q4_IDX_D);
+      }
+    }
+  }
+  // Save last coarse chunk's raw K, V, IdxK for next 512-chunk in Layer-Outer Stage 2
+  if (M_c > 0) {
+    memcpy(ph->prev_k_raw,    e->sc_qkvz + (size_t)(M_c - 1) * Q4_QSA_QKV + 8192, 512 * sizeof(float));
+    memcpy(ph->prev_v_raw,    e->sc_qkvz + (size_t)(M_c - 1) * Q4_QSA_QKV + 8704, 512 * sizeof(float));
+    memcpy(ph->prev_idxk_raw, e->sc_idx_qk_all + (size_t)(M_c - 1) * Q4_IDX_QKV + 4 * Q4_IDX_D, 128 * sizeof(float));
+    ph->prev_valid = 1;
+  }
+  ph->last_ms_skipkv += (q4_now_s() - t0) * 1000.0;
+}
+
 static void q4_run_qsa(q4_engine_t* e, const q4_layer_t* L, q4_slot_t* sl, const float* x_in, int M, int start_pos, float* y_out) {
+  const int ph_c = (e->photon_coarse_active && e->photon_ctx != NULL);
+  const int q_stride = ph_c ? Q4_PHOTON_C : 1;
+  const int end_kv_pos = start_pos + M * q_stride;
+  const int isl_w0 = e->photon_island_write_start;
   const int qidx = L->qsa_idx;
   const size_t comp_layer_stride = (size_t)(e->max_seq / Q4_IDX_COMP + 2) * Q4_IDX_D;
   uint16_t* comp_k_cache = sl->idx_comp_k + (size_t)qidx * comp_layer_stride;
   float* raw_k_ring = sl->idx_raw_k + (size_t)qidx * Q4_IDX_COMP * Q4_IDX_D;
   float* idx_q_all = e->sc_idx_q;
-  int need_indexer = (start_pos + M > Q4_IDX_BUDGET);
+  int need_indexer = (end_kv_pos > Q4_IDX_BUDGET);
 
   const uint8_t* dense_src = e->dense_cpu ? e->dense_cpu : (const uint8_t*)xdna_buf_ptr(e->bo_dense);
 
@@ -13216,8 +13443,14 @@ static void q4_run_qsa(q4_engine_t* e, const q4_layer_t* L, q4_slot_t* sl, const
       if (need_indexer) {
         #pragma omp for schedule(static) nowait
         for (int m = 0; m < M; ++m) {
-          int pos = start_pos + m;
-          const float *cosp, *sinp; q4_get_rope(e, sl, pos, &cosp, &sinp);
+          float rc_f[32], rs_f[32];
+          const float *cosp, *sinp;
+          if (ph_c) {
+            q4_photon_rope_frac((float)start_pos + 8.0f * (float)m + 3.5f, rc_f, rs_f);
+            cosp = rc_f; sinp = rs_f;
+          } else {
+            q4_get_rope(e, sl, start_pos + m, &cosp, &sinp);
+          }
           const float* idx_qk = e->sc_idx_qk_all + (size_t)m * Q4_IDX_QKV;
           for (int ih = 0; ih < Q4_IDX_NQ; ++ih) {
             float* iq = idx_q_all + ((size_t)m * Q4_IDX_NQ + ih) * Q4_IDX_D;
@@ -13226,12 +13459,14 @@ static void q4_run_qsa(q4_engine_t* e, const q4_layer_t* L, q4_slot_t* sl, const
           }
         }
       }
+      if (!ph_c) {
       // Wave 35D-3b: Parallel vectorized comp_k_cache for all complete 4-token blocks (bit-exact!)
       const __m512 vq4 = _mm512_set1_ps(0.25f);
       #pragma omp for schedule(static) nowait
       for (int fb = 0; fb < ck_nfull; ++fb) {
         int m0 = ck_pre + fb * Q4_IDX_COMP;
         int first_pos = start_pos + m0;
+        if (isl_w0 > 0 && first_pos < isl_w0) continue;
         int gblk = first_pos / Q4_IDX_COMP;
         const float* k0 = e->sc_idx_qk_all + (size_t)(m0 + 0) * Q4_IDX_QKV + 4 * Q4_IDX_D;
         const float* k1 = e->sc_idx_qk_all + (size_t)(m0 + 1) * Q4_IDX_QKV + 4 * Q4_IDX_D;
@@ -13249,16 +13484,19 @@ static void q4_run_qsa(q4_engine_t* e, const q4_layer_t* L, q4_slot_t* sl, const
       }
       #pragma omp single nowait
       {
-        for (int m = 0; m < ck_pre; ++m)
-          q4_qsa_comp_k_step1(e, sl, L, e->sc_idx_qk_all + (size_t)m * Q4_IDX_QKV + 4 * Q4_IDX_D, start_pos + m, raw_k_ring, comp_k_cache);
-        if (ck_nfull > 0 && ck_full_end == M) {
-          for (int r = 0; r < Q4_IDX_COMP; ++r)
-            memcpy(raw_k_ring + (size_t)r * Q4_IDX_D,
-                   e->sc_idx_qk_all + (size_t)(ck_full_end - Q4_IDX_COMP + r) * Q4_IDX_QKV + 4 * Q4_IDX_D,
-                   Q4_IDX_D * sizeof(float));
+        if (isl_w0 == 0) {
+          for (int m = 0; m < ck_pre; ++m)
+            q4_qsa_comp_k_step1(e, sl, L, e->sc_idx_qk_all + (size_t)m * Q4_IDX_QKV + 4 * Q4_IDX_D, start_pos + m, raw_k_ring, comp_k_cache);
+          if (ck_nfull > 0 && ck_full_end == M) {
+            for (int r = 0; r < Q4_IDX_COMP; ++r)
+              memcpy(raw_k_ring + (size_t)r * Q4_IDX_D,
+                     e->sc_idx_qk_all + (size_t)(ck_full_end - Q4_IDX_COMP + r) * Q4_IDX_QKV + 4 * Q4_IDX_D,
+                     Q4_IDX_D * sizeof(float));
+          }
+          for (int m = ck_full_end; m < M; ++m)
+            q4_qsa_comp_k_step1(e, sl, L, e->sc_idx_qk_all + (size_t)m * Q4_IDX_QKV + 4 * Q4_IDX_D, start_pos + m, raw_k_ring, comp_k_cache);
         }
-        for (int m = ck_full_end; m < M; ++m)
-          q4_qsa_comp_k_step1(e, sl, L, e->sc_idx_qk_all + (size_t)m * Q4_IDX_QKV + 4 * Q4_IDX_D, start_pos + m, raw_k_ring, comp_k_cache);
+      }
       }
     }
     if (async_out && !e->out_proj_predeq) {
@@ -13319,18 +13557,28 @@ static void q4_run_qsa(q4_engine_t* e, const q4_layer_t* L, q4_slot_t* sl, const
     for (int m = 0; m < M; ++m) {
       int pos = start_pos + m;
       float* qkv = e->sc_qkvz + (size_t)m * Q4_QSA_QKV;
-      const float *cosp, *sinp; q4_get_rope(e, sl, pos, &cosp, &sinp);
+      float rc_f[32], rs_f[32];
+      const float *cosp, *sinp;
+      if (ph_c) {
+        q4_photon_rope_frac((float)start_pos + 8.0f * (float)m + 3.5f, rc_f, rs_f);
+        cosp = rc_f; sinp = rs_f;
+      } else {
+        q4_get_rope(e, sl, pos, &cosp, &sinp);
+      }
       for (int h = 0; h < Q4_QSA_NQ; ++h) {
         float* qh = qkv + (size_t)h * (2 * Q4_QSA_D);
         q4_gemma_rmsnorm(qh, L->qsa_q_norm, qh, Q4_QSA_D, Q4_RMS_EPS);
         q4_apply_neox_rope(qh, cosp, sinp);
       }
-      for (int kvh = 0; kvh < Q4_QSA_NKV; ++kvh) {
-        float* kh = qkv + 8192 + (size_t)kvh * Q4_QSA_D;
-        const float* vh = qkv + 8704 + (size_t)kvh * Q4_QSA_D;
-        q4_gemma_rmsnorm(kh, L->qsa_k_norm, kh, Q4_QSA_D, Q4_RMS_EPS);
-        q4_apply_neox_rope(kh, cosp, sinp);
-        q4_slot_kv_write(sl, e->max_seq, qidx, kvh, pos, kh, vh);
+      if (!ph_c) {
+        for (int kvh = 0; kvh < Q4_QSA_NKV; ++kvh) {
+          float* kh = qkv + 8192 + (size_t)kvh * Q4_QSA_D;
+          const float* vh = qkv + 8704 + (size_t)kvh * Q4_QSA_D;
+          q4_gemma_rmsnorm(kh, L->qsa_k_norm, kh, Q4_QSA_D, Q4_RMS_EPS);
+          q4_apply_neox_rope(kh, cosp, sinp);
+          if (isl_w0 == 0 || pos >= isl_w0)
+            q4_slot_kv_write(sl, e->max_seq, qidx, kvh, pos, kh, vh);
+        }
       }
       if (!async_in)
         f32_to_bf16_vec(x_in + (size_t)m * Q4_H, e->sc_xbf16 + (size_t)m * Q4_H, Q4_H);
@@ -13345,8 +13593,14 @@ static void q4_run_qsa(q4_engine_t* e, const q4_layer_t* L, q4_slot_t* sl, const
       if (need_indexer) {
         #pragma omp for schedule(static) nowait
         for (int m = 0; m < M; ++m) {
-          int pos = start_pos + m;
-          const float *cosp, *sinp; q4_get_rope(e, sl, pos, &cosp, &sinp);
+          float rc_f[32], rs_f[32];
+          const float *cosp, *sinp;
+          if (ph_c) {
+            q4_photon_rope_frac((float)start_pos + 8.0f * (float)m + 3.5f, rc_f, rs_f);
+            cosp = rc_f; sinp = rs_f;
+          } else {
+            q4_get_rope(e, sl, start_pos + m, &cosp, &sinp);
+          }
           const float* idx_qk = e->sc_idx_qk_all + (size_t)m * Q4_IDX_QKV;
           for (int ih = 0; ih < Q4_IDX_NQ; ++ih) {
             float* iq = idx_q_all + ((size_t)m * Q4_IDX_NQ + ih) * Q4_IDX_D;
@@ -13355,11 +13609,13 @@ static void q4_run_qsa(q4_engine_t* e, const q4_layer_t* L, q4_slot_t* sl, const
           }
         }
       }
+      if (!ph_c) {
       const __m512 vq4 = _mm512_set1_ps(0.25f);
       #pragma omp for schedule(static) nowait
       for (int fb = 0; fb < ck_nfull_na; ++fb) {
         int m0 = ck_pre_na + fb * Q4_IDX_COMP;
         int first_pos = start_pos + m0;
+        if (isl_w0 > 0 && first_pos < isl_w0) continue;
         int gblk = first_pos / Q4_IDX_COMP;
         const float* k0 = e->sc_idx_qk_all + (size_t)(m0 + 0) * Q4_IDX_QKV + 4 * Q4_IDX_D;
         const float* k1 = e->sc_idx_qk_all + (size_t)(m0 + 1) * Q4_IDX_QKV + 4 * Q4_IDX_D;
@@ -13377,18 +13633,24 @@ static void q4_run_qsa(q4_engine_t* e, const q4_layer_t* L, q4_slot_t* sl, const
       }
       #pragma omp single nowait
       {
-        for (int m = 0; m < ck_pre_na; ++m)
-          q4_qsa_comp_k_step1(e, sl, L, e->sc_idx_qk_all + (size_t)m * Q4_IDX_QKV + 4 * Q4_IDX_D, start_pos + m, raw_k_ring, comp_k_cache);
-        if (ck_nfull_na > 0 && ck_full_end_na == M) {
-          for (int r = 0; r < Q4_IDX_COMP; ++r)
-            memcpy(raw_k_ring + (size_t)r * Q4_IDX_D,
-                   e->sc_idx_qk_all + (size_t)(ck_full_end_na - Q4_IDX_COMP + r) * Q4_IDX_QKV + 4 * Q4_IDX_D,
-                   Q4_IDX_D * sizeof(float));
+        if (isl_w0 == 0) {
+          for (int m = 0; m < ck_pre_na; ++m)
+            q4_qsa_comp_k_step1(e, sl, L, e->sc_idx_qk_all + (size_t)m * Q4_IDX_QKV + 4 * Q4_IDX_D, start_pos + m, raw_k_ring, comp_k_cache);
+          if (ck_nfull_na > 0 && ck_full_end_na == M) {
+            for (int r = 0; r < Q4_IDX_COMP; ++r)
+              memcpy(raw_k_ring + (size_t)r * Q4_IDX_D,
+                     e->sc_idx_qk_all + (size_t)(ck_full_end_na - Q4_IDX_COMP + r) * Q4_IDX_QKV + 4 * Q4_IDX_D,
+                     Q4_IDX_D * sizeof(float));
+          }
+          for (int m = ck_full_end_na; m < M; ++m)
+            q4_qsa_comp_k_step1(e, sl, L, e->sc_idx_qk_all + (size_t)m * Q4_IDX_QKV + 4 * Q4_IDX_D, start_pos + m, raw_k_ring, comp_k_cache);
         }
-        for (int m = ck_full_end_na; m < M; ++m)
-          q4_qsa_comp_k_step1(e, sl, L, e->sc_idx_qk_all + (size_t)m * Q4_IDX_QKV + 4 * Q4_IDX_D, start_pos + m, raw_k_ring, comp_k_cache);
+      }
       }
     }
+  }
+  if (ph_c) {
+    q4_photon_write_skip_kv_mode_a(e, L, sl, qidx, start_pos, M, comp_k_cache);
   }
 
   if (e->spec_recording && M <= Q4_MAX_VERIFY_M) {
@@ -13399,8 +13661,12 @@ static void q4_run_qsa(q4_engine_t* e, const q4_layer_t* L, q4_slot_t* sl, const
 
   const float scale = 1.0f / sqrtf((float)Q4_QSA_D);
 
+  if (isl_w0 > 0) {
+    e->dense_pack_layer = -1;
+    e->sp_pack_layer = -1;
+  }
   // Wave 22C + 35D-3b + 43B: Contiguous kb4-Interleaved BF16 FA2 + incremental kb_start caching!
-  if (M >= 8 && start_pos + M <= Q4_IDX_BUDGET) {
+  if (!ph_c && isl_w0 == 0 && M >= 8 && start_pos + M <= Q4_IDX_BUDGET) {
     int kb_start = 0;
     if (e->dense_pack_layer == qidx && e->dense_pack_slot == (const void*)sl &&
         e->dense_pack_kv > 0 && start_pos == e->dense_pack_kv) {
@@ -13417,9 +13683,9 @@ static void q4_run_qsa(q4_engine_t* e, const q4_layer_t* L, q4_slot_t* sl, const
     //   - 4-Token Tiled BF16 Indexer (4x less comp_k L2/L3 BW!)
     //   - 4-Way (R=32) + 2-Way Pair (R=16) + 1-Way (R=8, 6x4+2x4 4-pass PV) Exact Block Intersection
     //   - Anti-aliased K_tile[128][4][16] & out_g[*][272] + pre-scaled qb + fused out_proj.su * 2x FWHT-128!
-    const int has_sparse = (start_pos + M > Q4_IDX_BUDGET);
+    const int has_sparse = (end_kv_pos > Q4_IDX_BUDGET);
     int32_t* sel_blks_all = NULL;
-    int total_blks = (start_pos + M + Q4_IDX_COMP - 1) / Q4_IDX_COMP;
+    int total_blks = (end_kv_pos + Q4_IDX_COMP - 1) / Q4_IDX_COMP;
     const int top_blks = Q4_IDX_BUDGET / Q4_IDX_COMP;
     if (has_sparse) {
       int n_b16_tot = (total_blks + 15) / 16;
@@ -13441,7 +13707,7 @@ static void q4_run_qsa(q4_engine_t* e, const q4_layer_t* L, q4_slot_t* sl, const
       }
       const int n_blks_pack = total_blks - blk_start;
       sel_blks_all = e->sc_qsa_sel_blks;
-      const int total_kv = start_pos + M;
+      const int total_kv = end_kv_pos;
       const size_t sp_kt_head = (size_t)e->sc_qsa_sp_cap_blks * (Q4_QSA_D / 2) * Q4_IDX_COMP;
       const size_t sp_vp_head = (size_t)e->sc_qsa_sp_cap_blks * (Q4_IDX_COMP / 2) * Q4_QSA_D;
       static const uint16_t V_INTERLEAVE_SP[32] __attribute__((aligned(64))) = {
@@ -13535,8 +13801,8 @@ static void q4_run_qsa(q4_engine_t* e, const q4_layer_t* L, q4_slot_t* sl, const
           int m0 = m6 * 6;
           int bm = M - m0; if (bm > 6) bm = 6;
           const __m512 vzero_f = _mm512_setzero_ps();
-          if (bm == 6 && start_pos + m0 + 1 > Q4_IDX_BUDGET && (int)((size_t)e->sc_idx_blk_stride * 6) >= ((start_pos + m0 + 6 + Q4_IDX_COMP - 1) / Q4_IDX_COMP + 15) / 16 * 16 * 6) {
-            int n_blks_max = (start_pos + m0 + 6 + Q4_IDX_COMP - 1) / Q4_IDX_COMP;
+          if (bm == 6 && start_pos + (m0 + 1) * q_stride > Q4_IDX_BUDGET && (int)((size_t)e->sc_idx_blk_stride * 6) >= ((start_pos + (m0 + 6) * q_stride + Q4_IDX_COMP - 1) / Q4_IDX_COMP + 15) / 16 * 16 * 6) {
+            int n_blks_max = (start_pos + (m0 + 6) * q_stride + Q4_IDX_COMP - 1) / Q4_IDX_COMP;
             int n_b16_max  = (n_blks_max + 15) / 16;
             uint32_t iq_u32[6][Q4_IDX_NQ][Q4_IDX_D / 2] __attribute__((aligned(64)));
             for (int dm = 0; dm < 6; ++dm) {
@@ -13609,7 +13875,7 @@ static void q4_run_qsa(q4_engine_t* e, const q4_layer_t* L, q4_slot_t* sl, const
             }
             for (int dm = 0; dm < 6; ++dm) {
               int m = m0 + dm;
-              int n_blks = (start_pos + m + 1 + Q4_IDX_COMP - 1) / Q4_IDX_COMP;
+              int n_blks = (start_pos + (m + 1) * q_stride + Q4_IDX_COMP - 1) / Q4_IDX_COMP;
               const float* scores = scores_6 + (size_t)dm * sc_stride;
               int32_t* dst_sel = sel_blks_all + (size_t)m * top_blks;
               q4_select_top_blks_radix(scores, n_blks, top_blks, dst_sel);
@@ -13619,7 +13885,7 @@ static void q4_run_qsa(q4_engine_t* e, const q4_layer_t* L, q4_slot_t* sl, const
             float* scores = e->sc_idx_scores + (size_t)tid_sp * 6 * (size_t)e->sc_idx_blk_stride;
             for (int dm = 0; dm < bm; ++dm) {
               int m = m0 + dm;
-              int kv_len = start_pos + m + 1;
+              int kv_len = start_pos + (m + 1) * q_stride;
               if (kv_len <= Q4_IDX_BUDGET) continue;
               int n_blks = (kv_len + Q4_IDX_COMP - 1) / Q4_IDX_COMP;
               int n_b16  = (n_blks + 15) / 16;
@@ -13679,8 +13945,8 @@ static void q4_run_qsa(q4_engine_t* e, const q4_layer_t* L, q4_slot_t* sl, const
           int m0 = grp3 * 3;
           int bm = M - m0; if (bm > 3) bm = 3;
 
-      if (has_sparse && bm == 3 && start_pos + m0 + 1 > Q4_IDX_BUDGET) {
-        const int max_nomask = (start_pos + m0 + 1) / Q4_IDX_COMP;
+      if (has_sparse && bm == 3 && start_pos + (m0 + 1) * q_stride > Q4_IDX_BUDGET) {
+        const int max_nomask = (start_pos + (m0 + 1) * q_stride) / Q4_IDX_COMP;
         int32_t common[512], p01[512], p02[512], p12[512];
         int32_t rem[3][512];
         int n_common = 0, n_p01 = 0, n_p02 = 0, n_p12 = 0, rem_n[3] = {0, 0, 0};
@@ -13877,7 +14143,7 @@ static void q4_run_qsa(q4_engine_t* e, const q4_layer_t* L, q4_slot_t* sl, const
         // Exact per-token unique + causal boundary blocks (only ~4.2%!) + fused writeout!
         for (int dm = 0; dm < 3; ++dm) {
           if (rem_n[dm] > 0) {
-            q4_qsa_sp_run_1tok_blks(qb + dm * Q4_QSA_GQA, rem[dm], rem_n[dm], start_pos + m0 + dm + 1,
+            q4_qsa_sp_run_1tok_blks(qb + dm * Q4_QSA_GQA, rem[dm], rem_n[dm], start_pos + (m0 + dm + 1) * q_stride,
                                     kt_head, vp_head, out_g + dm * Q4_QSA_GQA, m_max + dm * Q4_QSA_GQA, l_sum + dm * Q4_QSA_GQA);
           }
           for (int g = 0; g < Q4_QSA_GQA; ++g) {
@@ -13894,8 +14160,7 @@ static void q4_run_qsa(q4_engine_t* e, const q4_layer_t* L, q4_slot_t* sl, const
         const __m512 vscale = _mm512_set1_ps(scale);
         for (int dm = 0; dm < bm; ++dm) {
           int m = m0 + dm;
-          int pos = start_pos + m;
-          int kv_len = pos + 1;
+          int kv_len = start_pos + (m + 1) * q_stride;
           const float* q_ptrs[Q4_QSA_GQA];
           const float* g_ptrs[Q4_QSA_GQA];
           for (int g = 0; g < Q4_QSA_GQA; ++g) {
@@ -22036,6 +22301,376 @@ static int q4_forward_m1_fused(
   return 0;
 }
 
+// ============================================================================
+// Q6.2: PHOTON v3 Mode-A + PHOTON-DSA Prefill Accelerator Driver + C API
+// ============================================================================
+int q4_engine_load_photon(q4_engine_t* e, const char* path, int min_len, int dsa_budget) {
+  if (!e || !path || !path[0]) return -1;
+  if (e->photon_ctx) {
+    q4_photon_free((q4_photon_t*)e->photon_ctx);
+    e->photon_ctx = NULL;
+    e->photon_enabled = 0;
+  }
+  q4_photon_t* ph = q4_photon_load(path);
+  if (!ph) return -1;
+  e->photon_ctx = (void*)ph;
+  e->photon_enabled = 1;
+  e->photon_min_len = (min_len > 0) ? min_len : 8192;
+  e->photon_dsa_budget = (dsa_budget >= 0) ? dsa_budget : 2048;
+  return 0;
+}
+
+void q4_engine_set_photon(q4_engine_t* e, int enable) {
+  if (!e) return;
+  e->photon_enabled = (enable && e->photon_ctx != NULL) ? 1 : 0;
+}
+
+void q4_engine_get_photon_stats(const q4_engine_t* e, double out9[9]) {
+  if (!out9) return;
+  memset(out9, 0, 9 * sizeof(double));
+  if (!e || !e->photon_ctx) return;
+  const q4_photon_t* ph = (const q4_photon_t*)e->photon_ctx;
+  out9[0] = ph->last_ms_front;
+  out9[1] = ph->last_ms_stage1;
+  out9[2] = ph->last_ms_stage2;
+  out9[3] = ph->last_ms_skipkv;
+  out9[4] = ph->last_ms_dsa;
+  out9[5] = ph->last_ms_tail;
+  out9[6] = (double)ph->last_n_mid;
+  out9[7] = (double)ph->last_dsa_toks;
+  out9[8] = (double)ph->last_dsa_islands;
+}
+
+int q4_engine_forward(q4_engine_t* e, int slot_id, const int64_t* token_ids, int num_tokens, float* logits_out, int32_t* argmax_out);
+
+static int q4_engine_forward_photon(
+    q4_engine_t* e, int slot_id, const int64_t* token_ids, int num_tokens,
+    float* logits_out, int32_t* argmax_out
+) {
+  q4_slot_t* sl = &e->slots[slot_id];
+  q4_photon_t* ph = (q4_photon_t*)e->photon_ctx;
+  const int start_seq0 = sl->seq_len;
+
+  // Compute exact 48-aligned partition: [0..N_front) exact 1x, [N_front..N_front+N_mid) PHOTON, [N_front+N_mid..N) exact 1x tail
+  int N_front = (num_tokens / 8) & ~7;
+  if (N_front < 512) N_front = 512;
+  if (N_front > 1024) N_front = 1024;
+  int rem8 = (start_seq0 + N_front) & 7;
+  if (rem8 != 0) N_front += (8 - rem8);
+  const int N_tail_min = 2304;
+  if (num_tokens < N_front + N_tail_min + 960) {
+    int saved = e->photon_enabled;
+    e->photon_enabled = 0;
+    int rc = q4_engine_forward(e, slot_id, token_ids, num_tokens, logits_out, argmax_out);
+    e->photon_enabled = saved;
+    return rc;
+  }
+  const int N_mid  = ((num_tokens - N_front - N_tail_min) / 48) * 48;
+  const int N_tail = num_tokens - N_front - N_mid;
+
+  ph->last_ms_front = ph->last_ms_stage1 = ph->last_ms_stage2 = 0.0;
+  ph->last_ms_skipkv = ph->last_ms_dsa = ph->last_ms_tail = 0.0;
+  ph->last_n_mid = N_mid;
+  ph->last_dsa_toks = 0;
+  ph->last_dsa_islands = 0;
+
+  const int saved_ph_en = e->photon_enabled;
+  e->photon_enabled = 0;
+
+  // ------------------------------------------------------------------
+  // STAGE 0: Exact 1x Front Anchor [0 .. N_front)
+  // ------------------------------------------------------------------
+  double t0 = q4_now_s();
+  if (N_front > 0) {
+    int rc = q4_engine_forward(e, slot_id, token_ids, N_front, NULL, NULL);
+    if (rc != 0) { e->photon_enabled = saved_ph_en; return rc; }
+  }
+  ph->last_ms_front = (q4_now_s() - t0) * 1000.0;
+
+  // FP16 GDN SSM checkpoints (one per macro-window) for Stage 2c PHOTON-DSA
+  const int n_wins = (N_mid + Q4_PHOTON_MAX_WIN - 1) / Q4_PHOTON_MAX_WIN;
+  const size_t gdn_layer_floats = (size_t)Q4_GDN_NV * Q4_GDN_D * Q4_GDN_D;
+  const size_t gdn_ssm_floats   = (size_t)Q4_N_GDN * gdn_layer_floats;
+  uint16_t** gdn_ckpts = NULL;
+  int* ckpt_pos = NULL;
+  int n_ckpts = 0;
+  if (e->photon_dsa_budget > 0 && n_wins > 0) {
+    gdn_ckpts = (uint16_t**)calloc((size_t)n_wins, sizeof(uint16_t*));
+    ckpt_pos  = (int*)calloc((size_t)n_wins, sizeof(int));
+  }
+
+  float* mtp_exp_H = (e->mtp_loaded && e->mtp_enabled)
+      ? (float*)q4_ph_alloc64((size_t)Q4_PHOTON_MAX_WIN * Q4_HC_H * sizeof(float))
+      : NULL;
+
+  // ------------------------------------------------------------------
+  // STAGE 1 (L0..L2 Layer-Outer exact 1x) + STAGE 2 (L3..L39 Layer-Outer 1/8x + Skip-KV Mode-A)
+  // ------------------------------------------------------------------
+  int pos = 0;
+  while (pos < N_mid) {
+    int win = N_mid - pos;
+    if (win > Q4_PHOTON_MAX_WIN) win = Q4_PHOTON_MAX_WIN; // <= 15,360 (multiple of 48)
+    const int M_c = win >> 3;                             // <= 1,920 <= Q4_MAX_LO_M (8,192)!
+    const int kv_win_start = sl->seq_len;
+    const int64_t* win_toks = token_ids + N_front + pos;
+
+    if (gdn_ckpts && n_ckpts < n_wins) {
+      gdn_ckpts[n_ckpts] = (uint16_t*)aligned_alloc(64, gdn_ssm_floats * sizeof(uint16_t));
+      if (gdn_ckpts[n_ckpts]) {
+        ckpt_pos[n_ckpts] = N_front + pos;
+        fp32_to_fp16_vec(sl->gdn_ssm_state, gdn_ckpts[n_ckpts], (int)gdn_ssm_floats);
+        n_ckpts++;
+      }
+    }
+
+    // --- STAGE 1 (Layer-Outer L0..L2 in macro-chunks <= 7680 using q4_run_moe_lo!) ---
+    double ts1 = q4_now_s();
+    const int S1_MAX = 7680; // 160 * 48 <= Q4_MAX_LO_M (8192)
+    for (int s1_off = 0; s1_off < win; s1_off += S1_MAX) {
+      int M1 = win - s1_off;
+      if (M1 > S1_MAX) M1 = S1_MAX;
+      const int64_t* toks = win_toks + s1_off;
+      #pragma omp parallel for schedule(static)
+      for (int m = 0; m < M1; ++m) {
+        float emb[Q4_H] __attribute__((aligned(64)));
+        q4_load_tok_embed(e, sl, kv_win_start + s1_off + m, toks[m], emb);
+        float* hm = e->sc_H + (size_t)m * Q4_HC_H;
+        for (int c = 0; c < Q4_HC; ++c) memcpy(hm + c * Q4_H, emb, Q4_H * sizeof(float));
+      }
+      e->has_pre_inj = 0;
+      e->in_proj_predeq = 0;
+      e->ple_key_predeq = 0;
+      e->sh_w13_predeq = 0;
+      e->pf_ref_m = M1;
+      for (int l = 0; l < 3; ++l) {
+        const q4_layer_t* L = &e->layers[l];
+        if (l == Q4_PLE_LAYER && e->ple_ssd) {
+          for (int c0 = 0; c0 < M1; c0 += Q4_MAX_CHUNK) {
+            int mc = M1 - c0; if (mc > Q4_MAX_CHUNK) mc = Q4_MAX_CHUNK;
+            q4_run_ple_core(e, sl, toks + c0, mc, e->sc_H + (size_t)c0 * Q4_HC_H, 0);
+          }
+        }
+        if (l == 0 || l == Q4_PLE_LAYER) {
+          q4_hc_mix(e, &L->attn_hc, e->sc_H, M1, e->sc_Hn, e->sc_in);
+        }
+        e->in_proj_predeq = 0;
+        e->out_proj_predeq = 0;
+        e->sh_w13_predeq = 0;
+        e->has_pre_inj = 0;
+        e->lo_inj_off = 0;
+        e->lo_inj_done = 0;
+        e->skip_sh13_predeq = 1;
+        for (int c0 = 0; c0 < M1; c0 += Q4_MAX_CHUNK) {
+          int mc = M1 - c0; if (mc > Q4_MAX_CHUNK) mc = Q4_MAX_CHUNK;
+          int is_last = (c0 + mc >= M1);
+          e->skip_predeq_next = 1;
+          e->lo_predeq_sh13 = is_last ? 1 : 0;
+          e->lo_inj_off = c0;
+          q4_run_gdn(e, L, sl, e->sc_in + (size_t)c0 * Q4_H, mc, e->sc_out + (size_t)c0 * Q4_H);
+          if (!is_last && mc >= e->npu_pf_min_m) {
+            e->in_proj_predeq = 1;
+            e->out_proj_predeq = 1;
+          }
+        }
+        e->skip_predeq_next = 0;
+        e->skip_sh13_predeq = 0;
+        e->lo_predeq_sh13 = 0;
+        e->in_proj_predeq = 0;
+        e->out_proj_predeq = 0;
+        e->has_pre_inj = (e->lo_inj_done == M1) ? 1 : 0;
+        e->lo_inj_off = 0;
+        e->lo_inj_done = 0;
+        q4_hc_combine_and_mix_batch(e, &L->attn_hc, &L->mlp_hc, e->sc_H, e->sc_Hn, e->sc_out, M1, e->sc_in);
+        if (M1 > Q4_MAX_CHUNK) q4_run_moe_lo(e, L, e->sc_in, M1, e->sc_out);
+        else                   q4_run_moe(e, L, e->sc_in, M1, e->sc_out);
+        e->sh_w13_predeq = 0;
+        if (l + 1 < 3 && (l + 1) != Q4_PLE_LAYER) {
+          q4_hc_combine_and_mix_batch(e, &L->mlp_hc, &e->layers[l + 1].attn_hc, e->sc_H, e->sc_Hn, e->sc_out, M1, e->sc_in);
+        } else {
+          q4_hc_combine_ex(e, &L->mlp_hc, e->sc_H, e->sc_Hn, e->sc_out, M1);
+        }
+      }
+      q4_photon_fast_rmspool_c8(ph, e->sc_H, M1,
+                                ph->sc_hbar + (size_t)s1_off * Q4_PHOTON_H,
+                                ph->sc_hcoarse + (size_t)(s1_off >> 3) * Q4_HC_H);
+    }
+    ph->last_ms_stage1 += (q4_now_s() - ts1) * 1000.0;
+
+    // --- STAGE 2 (Layer-Outer L3..L39 on ALL M_c <= 1920 coarse chunks in ONE pass!) ---
+    double ts2 = q4_now_s();
+    memcpy(e->sc_H, ph->sc_hcoarse, (size_t)M_c * Q4_HC_H * sizeof(float));
+    e->has_pre_inj = 0;
+    e->in_proj_predeq = 0;
+    e->ple_key_predeq = 0;
+    e->sh_w13_predeq = 0;
+    e->pf_ref_m = M_c;
+    e->photon_coarse_active = 1;
+    e->photon_hbar_f32 = ph->sc_hbar;
+
+    for (int l = 3; l < Q4_N_LAYERS; ++l) {
+      const q4_layer_t* L = &e->layers[l];
+      if (l == 3) {
+        q4_hc_mix(e, &L->attn_hc, e->sc_H, M_c, e->sc_Hn, e->sc_in);
+      }
+      if (L->is_qsa) {
+        ph->prev_valid = 0;
+        e->sp_pack_layer = -1;
+        e->dense_pack_layer = -1;
+      }
+      e->in_proj_predeq = 0;
+      e->out_proj_predeq = 0;
+      e->sh_w13_predeq = 0;
+      e->has_pre_inj = 0;
+      e->lo_inj_off = 0;
+      e->lo_inj_done = 0;
+      e->skip_sh13_predeq = 1;
+      for (int c0 = 0; c0 < M_c; c0 += Q4_MAX_CHUNK) {
+        int mc = M_c - c0; if (mc > Q4_MAX_CHUNK) mc = Q4_MAX_CHUNK;
+        int is_last = (c0 + mc >= M_c);
+        e->skip_predeq_next = 1;
+        e->lo_predeq_sh13 = is_last ? 1 : 0;
+        e->lo_inj_off = c0;
+        if (!L->is_qsa) {
+          q4_run_gdn(e, L, sl, e->sc_in + (size_t)c0 * Q4_H, mc, e->sc_out + (size_t)c0 * Q4_H);
+        } else {
+          e->photon_hbar_win_off = c0 * Q4_PHOTON_C;
+          q4_run_qsa(e, L, sl, e->sc_in + (size_t)c0 * Q4_H, mc, kv_win_start + c0 * Q4_PHOTON_C, e->sc_out + (size_t)c0 * Q4_H);
+        }
+        if (!is_last && mc >= e->npu_pf_min_m) {
+          e->in_proj_predeq = 1;
+          e->out_proj_predeq = 1;
+        }
+      }
+      e->photon_hbar_win_off = 0;
+      e->skip_predeq_next = 0;
+      e->skip_sh13_predeq = 0;
+      e->lo_predeq_sh13 = 0;
+      e->in_proj_predeq = 0;
+      e->out_proj_predeq = 0;
+      e->has_pre_inj = (e->lo_inj_done == M_c) ? 1 : 0;
+      e->lo_inj_off = 0;
+      e->lo_inj_done = 0;
+      q4_hc_combine_and_mix_batch(e, &L->attn_hc, &L->mlp_hc, e->sc_H, e->sc_Hn, e->sc_out, M_c, e->sc_in);
+      if (M_c > Q4_MAX_CHUNK) q4_run_moe_lo(e, L, e->sc_in, M_c, e->sc_out);
+      else                    q4_run_moe(e, L, e->sc_in, M_c, e->sc_out);
+      e->sh_w13_predeq = 0;
+      if (l + 1 < Q4_N_LAYERS) {
+        q4_hc_combine_and_mix_batch(e, &L->mlp_hc, &e->layers[l + 1].attn_hc, e->sc_H, e->sc_Hn, e->sc_out, M_c, e->sc_in);
+      } else if (mtp_exp_H) {
+        q4_hc_combine_ex(e, &L->mlp_hc, e->sc_H, e->sc_Hn, e->sc_out, M_c);
+      }
+    }
+    e->photon_coarse_active = 0;
+    e->photon_hbar_f32 = NULL;
+    e->photon_hbar_win_off = 0;
+
+    sl->seq_len += win;
+    e->total_prefill_tokens += (uint64_t)win;
+    if (mtp_exp_H) {
+      for (int t = 0; t < win; ++t) {
+        memcpy(mtp_exp_H + (size_t)t * Q4_HC_H, e->sc_H + (size_t)(t >> 3) * Q4_HC_H, Q4_HC_H * sizeof(float));
+      }
+      q4_mtp_push_target_states(e, sl, win_toks, mtp_exp_H, win);
+    }
+    ph->last_ms_stage2 += (q4_now_s() - ts2) * 1000.0;
+    pos += win;
+  }
+  free(mtp_exp_H);
+
+  // ------------------------------------------------------------------
+  // STAGE 2c: PHOTON-DSA Exact 1x Island KV Refresh (via exact q4_engine_forward!)
+  // ------------------------------------------------------------------
+  if (e->photon_dsa_budget > 0) {
+    double tdsa = q4_now_s();
+    q4_photon_island_t islands[64];
+    int n_sel_toks = 0;
+    int n_isl = q4_photon_dsa_select_islands(
+        token_ids, num_tokens, N_front, N_mid, e->photon_dsa_budget, 16,
+        islands, 64, &n_sel_toks);
+    ph->last_dsa_toks = n_sel_toks;
+    ph->last_dsa_islands = n_isl;
+    if (n_isl > 0) {
+      const size_t ple_bytes   = (size_t)Q4_PLE_STATE_LEN * Q4_HC_H * sizeof(float);
+      const size_t gconv_bytes = (size_t)Q4_N_GDN * 3 * Q4_GDN_QKV * sizeof(float);
+      const size_t gssm_bytes  = gdn_ssm_floats * sizeof(float);
+      const size_t iraw_bytes  = (size_t)Q4_N_QSA * Q4_IDX_COMP * Q4_IDX_D * sizeof(float);
+      float* bak_ple   = (float*)malloc(ple_bytes);
+      float* bak_gconv = (float*)malloc(gconv_bytes);
+      float* bak_gssm  = (float*)malloc(gssm_bytes);
+      float* bak_iraw  = (float*)malloc(iraw_bytes);
+      int    bak_seq   = sl->seq_len;
+      int    bak_ppos  = sl->ple_conv_pos;
+      int64_t bak_p2[2] = { sl->ple_prev2[0], sl->ple_prev2[1] };
+      int    bak_mtp   = e->mtp_enabled;
+      if (bak_ple && bak_gconv && bak_gssm && bak_iraw) {
+        memcpy(bak_ple,   sl->ple_conv_state, ple_bytes);
+        memcpy(bak_gconv, sl->gdn_conv_state, gconv_bytes);
+        memcpy(bak_gssm,  sl->gdn_ssm_state,  gssm_bytes);
+        memcpy(bak_iraw,  sl->idx_raw_k,      iraw_bytes);
+        e->mtp_enabled = 0;
+
+        for (int ii = 0; ii < n_isl; ++ii) {
+          const int istart = islands[ii].start_pos;
+          const int ilen   = islands[ii].total_len;
+          const int ihalo  = islands[ii].halo_len;
+          int best_c = -1;
+          for (int c = 0; c < n_ckpts; ++c) {
+            if (ckpt_pos[c] <= istart) best_c = c;
+            else break;
+          }
+          if (best_c >= 0 && gdn_ckpts[best_c]) {
+            const uint16_t* src16 = gdn_ckpts[best_c];
+            #pragma omp parallel for schedule(static)
+            for (size_t k = 0; k < gdn_ssm_floats; k += 16) {
+              _mm512_storeu_ps(sl->gdn_ssm_state + k, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(src16 + k))));
+            }
+          } else {
+            q4_parallel_zero_nt(sl->gdn_ssm_state, gssm_bytes);
+          }
+          q4_parallel_zero_nt(sl->gdn_conv_state, gconv_bytes);
+          memset(sl->ple_conv_state, 0, ple_bytes);
+          sl->ple_conv_pos = 0;
+          sl->ple_prev2[0] = (istart >= 2) ? token_ids[istart - 2] : Q4_EOS_ID;
+          sl->ple_prev2[1] = (istart >= 1) ? token_ids[istart - 1] : Q4_EOS_ID;
+          sl->seq_len = start_seq0 + istart;
+          e->photon_island_write_start = start_seq0 + istart + ihalo;
+          e->dense_pack_layer = -1;
+          e->sp_pack_layer = -1;
+          q4_engine_forward(e, slot_id, token_ids + istart, ilen, NULL, NULL);
+          e->photon_island_write_start = 0;
+        }
+
+        memcpy(sl->ple_conv_state, bak_ple,   ple_bytes);
+        memcpy(sl->gdn_conv_state, bak_gconv, gconv_bytes);
+        memcpy(sl->gdn_ssm_state,  bak_gssm,  gssm_bytes);
+        memcpy(sl->idx_raw_k,      bak_iraw,  iraw_bytes);
+        sl->seq_len = bak_seq;
+        sl->ple_conv_pos = bak_ppos;
+        sl->ple_prev2[0] = bak_p2[0];
+        sl->ple_prev2[1] = bak_p2[1];
+        e->mtp_enabled = bak_mtp;
+        e->dense_pack_layer = -1;
+        e->sp_pack_layer = -1;
+      }
+      free(bak_ple); free(bak_gconv); free(bak_gssm); free(bak_iraw);
+    }
+    ph->last_ms_dsa = (q4_now_s() - tdsa) * 1000.0;
+  }
+  for (int c = 0; c < n_ckpts; ++c) free(gdn_ckpts[c]);
+  free(gdn_ckpts);
+  free(ckpt_pos);
+
+  // ------------------------------------------------------------------
+  // STAGE 3: Exact 1x Tail [N_front + N_mid .. num_tokens) + LM head
+  // ------------------------------------------------------------------
+  double tt = q4_now_s();
+  int rc = q4_engine_forward(e, slot_id, token_ids + N_front + N_mid, N_tail, logits_out, argmax_out);
+  ph->last_ms_tail = (q4_now_s() - tt) * 1000.0;
+
+  e->photon_enabled = saved_ph_en;
+  return rc;
+}
+
 int q4_engine_forward(
     q4_engine_t* e, int slot_id, const int64_t* token_ids, int num_tokens,
     float* logits_out, int32_t* argmax_out
@@ -22047,6 +22682,12 @@ int q4_engine_forward(
   if (sl->gdn_rep_n > 0) q4_gdn_flush_rep(e, sl);
   e->sp_pack_layer = -1; e->sp_pack_blks = 0; e->sp_pack_slot = NULL;
   e->dense_pack_layer = -1; e->dense_pack_kv = 0; e->dense_pack_slot = NULL;
+  // Q6.2: Opt-in PHOTON v3 Mode-A + PHOTON-DSA prefill acceleration for long prompts
+  if (e->photon_enabled && e->photon_ctx &&
+      num_tokens >= e->photon_min_len &&
+      !sl->mrope_active && !e->spec_recording && !e->photon_coarse_active && e->photon_island_write_start == 0) {
+    return q4_engine_forward_photon(e, slot_id, token_ids, num_tokens, logits_out, argmax_out);
+  }
 
   if (num_tokens == 1 && e->hybrid_dec_m1 && e->hc_int8 && e->lm_mode == 2 &&
       e->moe_dec_mode == 0 && !e->spec_recording &&
@@ -33762,6 +34403,10 @@ void q4_engine_destroy(q4_engine_t* e) {
     q4_dfly2_free((q4_dfly2_t*)e->dfly2_ctx);
     free(e->dfly2_ctx);
     e->dfly2_ctx = NULL;
+  }
+  if (e->photon_ctx) {
+    q4_photon_free((q4_photon_t*)e->photon_ctx);
+    e->photon_ctx = NULL;
   }
   free(e->dfly2_spec_h);
   for (int s_i = 0; s_i < Q4_MAX_SLOTS; ++s_i) free(e->slots[s_i].dfly2_last_h);
