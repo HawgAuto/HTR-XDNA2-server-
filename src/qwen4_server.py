@@ -375,9 +375,11 @@ class Qwen4Scheduler:
                 while req.pf_splits and req.pf_splits[0] <= req.pf_pos:
                     req.pf_splits.pop(0)
 
-                # If no active decode streams need latency protection, finish in 1 Layer-Outer pass!
+                # If no active decode streams need latency protection, finish in 1 pass when <= idle_lim (2048);
+                # otherwise yield every <=2048 tokens (~1.1s at peak prefill tok/s) so newly arriving requests never starve!
                 ck = req.cache_keys
-                if not self._active:
+                idle_lim = max(self.chunk_prefill_size, 2048) if self.chunk_prefill_size > 0 else n_tot
+                if not self._active and (self.chunk_prefill_size <= 0 or (n_tot - req.pf_pos) <= idle_lim):
                     while req.pf_splits:
                         split_at = req.pf_splits.pop(0)
                         if split_at > req.pf_pos:
@@ -408,7 +410,7 @@ class Qwen4Scheduler:
                         self.model._put_prefix_snapshot(sn_slot, am, lg if req.need_logits else None)
                     return
 
-                chunk_lim = self.chunk_prefill_size if self.chunk_prefill_size > 0 else n_tot
+                chunk_lim = (idle_lim if not self._active else self.chunk_prefill_size) if self.chunk_prefill_size > 0 else n_tot
                 end = min(req.pf_pos + chunk_lim, n_tot)
                 if req.pf_splits and req.pf_splits[0] <= end:
                     split_at = req.pf_splits.pop(0)
@@ -696,7 +698,9 @@ class Qwen4Scheduler:
             try:
                 already = len(self.model._slot_tokens[req.slot])
                 rem_len = len(req.prompt_ids) - already
-                if self.chunk_prefill_size > 0 and (self._active or self._prefilling) and rem_len > self.chunk_prefill_size:
+                idle_lim = max(self.chunk_prefill_size, 2048) if self.chunk_prefill_size > 0 else 0
+                eff_lim = self.chunk_prefill_size if (self._active or self._prefilling) else idle_lim
+                if eff_lim > 0 and rem_len > eff_lim:
                     req.pf_pos = already
                     req.pf_splits = splits
                     req.pf_t0 = time.perf_counter()

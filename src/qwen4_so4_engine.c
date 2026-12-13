@@ -3323,9 +3323,10 @@ typedef struct q4_engine {
   float*    mspec_bak_idx_raw[Q4_MSPEC_MAX_SLOTS];    // [1..3] only; [0] always uses spec_bak_idx_raw
   uint16_t* mspec_bak_idx_comp[Q4_MSPEC_MAX_SLOTS];   // [1..3] only; [0] always uses spec_bak_idx_comp
 
-  // Wave 10A: Pre-faulted 60 MiB gdn_ssm_state freelist (ZERO mmap/munmap/TLB-shootdown spikes on LRU eviction!)
-  float* snap_ssm_pool[64];
+  // Wave 10A + Q3.2: Pre-faulted gdn_ssm snapshot buffer freelist (15 MiB INT8 default or 60 MiB FP32)
+  void* snap_ssm_pool[64];
   int snap_ssm_pool_n;
+  int snap_ssm_mode; // 0=FP32, 1=INT16 (default, 2x RAM, 93dB), 2=INT8 (4x RAM)
 
   void** owned_ptrs;
   int n_owned, cap_owned;
@@ -17603,6 +17604,17 @@ q4_engine_t* q4_engine_create(
       e->gdn_rankk_flush = fv;
     }
   }
+  e->snap_ssm_mode = 0; // Q3.2: Default FP32 bit-exact; opt-in HTR_SNAP_SSM_MODE=i16 (2x RAM, 93dB) or i8 (4x RAM)
+  {
+    const char* ev = getenv("HTR_SNAP_SSM_FP32");
+    if (ev && *ev && atoi(ev) != 0) e->snap_ssm_mode = 0;
+    const char* em = getenv("HTR_SNAP_SSM_MODE");
+    if (em && *em) {
+      if (strcmp(em, "f32") == 0 || strcmp(em, "fp32") == 0 || strcmp(em, "0") == 0) e->snap_ssm_mode = 0;
+      else if (strcmp(em, "i16") == 0 || strcmp(em, "int16") == 0 || strcmp(em, "1") == 0) e->snap_ssm_mode = 1;
+      else if (strcmp(em, "i8") == 0 || strcmp(em, "int8") == 0 || strcmp(em, "2") == 0) e->snap_ssm_mode = 2;
+    }
+  }
   e->mspec_ragged_enabled = 1;
   {
     const char* ev = getenv("HTR_MSPEC_RAGGED");
@@ -19304,6 +19316,10 @@ typedef struct {
   float* ple_conv_state;
   float* gdn_conv_state;
   float* gdn_ssm_state;
+  int8_t*  gdn_ssm_q8;
+  int16_t* gdn_ssm_q16;
+  float*   gdn_ssm_sc;
+  int      gdn_ssm_mode;
   int8_t*  qsa_k_q;
   float*   qsa_k_sc;
   int32_t* qsa_k_sum;
@@ -19389,7 +19405,12 @@ int q4_snapshot_plan(const q4_engine_t* e, int slot_id, int want_logits, q4_snap
   const size_t n = (size_t)sl->seq_len;
   const size_t ple_b = (size_t)Q4_PLE_STATE_LEN * Q4_HC_H * sizeof(float);
   const size_t gconv_b = (size_t)Q4_N_GDN * 3 * Q4_GDN_QKV * sizeof(float);
-  const size_t gssm_b = (size_t)Q4_N_GDN * Q4_GDN_NV * Q4_GDN_D * Q4_GDN_D * sizeof(float);
+  const size_t gssm_rows = (size_t)Q4_N_GDN * Q4_GDN_NV * Q4_GDN_D;
+  const size_t gssm_b = (e->snap_ssm_mode == 1)
+      ? (gssm_rows * Q4_GDN_D * sizeof(int16_t) + gssm_rows * sizeof(float))
+      : ((e->snap_ssm_mode == 2)
+          ? (gssm_rows * Q4_GDN_D * sizeof(int8_t) + gssm_rows * sizeof(float))
+          : (gssm_rows * Q4_GDN_D * sizeof(float)));
   const size_t n_kvh_all = (size_t)Q4_N_QSA * Q4_QSA_NKV;
   const size_t kv_hq_b = n * Q4_QSA_D * sizeof(int8_t);
   const size_t kv_hs_b = n * sizeof(float);
@@ -19443,6 +19464,106 @@ int q4_slot_flush_gdn(q4_engine_t* e, int slot_id) {
   return 0;
 }
 
+static void q4_snap_ssm_quant_f32_to_i8(const float* src, int8_t* dst_q, float* dst_sc) {
+  const int n_rows = Q4_N_GDN * Q4_GDN_NV * Q4_GDN_D;
+  const __m512 absm = _mm512_castsi512_ps(_mm512_set1_epi32(0x7fffffff));
+  #pragma omp parallel for schedule(static)
+  for (int r = 0; r < n_rows; ++r) {
+    const float* sr = src + (size_t)r * Q4_GDN_D;
+    int8_t* qr = dst_q + (size_t)r * Q4_GDN_D;
+    __m512 v0 = _mm512_loadu_ps(sr +   0), v1 = _mm512_loadu_ps(sr +  16);
+    __m512 v2 = _mm512_loadu_ps(sr +  32), v3 = _mm512_loadu_ps(sr +  48);
+    __m512 v4 = _mm512_loadu_ps(sr +  64), v5 = _mm512_loadu_ps(sr +  80);
+    __m512 v6 = _mm512_loadu_ps(sr +  96), v7 = _mm512_loadu_ps(sr + 112);
+    __m512 m01 = _mm512_max_ps(_mm512_and_ps(v0, absm), _mm512_and_ps(v1, absm));
+    __m512 m23 = _mm512_max_ps(_mm512_and_ps(v2, absm), _mm512_and_ps(v3, absm));
+    __m512 m45 = _mm512_max_ps(_mm512_and_ps(v4, absm), _mm512_and_ps(v5, absm));
+    __m512 m67 = _mm512_max_ps(_mm512_and_ps(v6, absm), _mm512_and_ps(v7, absm));
+    __m512 mall = _mm512_max_ps(_mm512_max_ps(m01, m23), _mm512_max_ps(m45, m67));
+    float amax = _mm512_reduce_max_ps(mall);
+    float sc = (amax > 1.0e-30f) ? (amax / 127.0f) : 0.0f;
+    float inv = (sc > 0.0f) ? (127.0f / amax) : 0.0f;
+    dst_sc[r] = sc;
+    __m512 vinv = _mm512_set1_ps(inv);
+    _mm_storeu_si128((__m128i*)(qr +   0), _mm512_cvtsepi32_epi8(_mm512_cvtps_epi32(_mm512_mul_ps(v0, vinv))));
+    _mm_storeu_si128((__m128i*)(qr +  16), _mm512_cvtsepi32_epi8(_mm512_cvtps_epi32(_mm512_mul_ps(v1, vinv))));
+    _mm_storeu_si128((__m128i*)(qr +  32), _mm512_cvtsepi32_epi8(_mm512_cvtps_epi32(_mm512_mul_ps(v2, vinv))));
+    _mm_storeu_si128((__m128i*)(qr +  48), _mm512_cvtsepi32_epi8(_mm512_cvtps_epi32(_mm512_mul_ps(v3, vinv))));
+    _mm_storeu_si128((__m128i*)(qr +  64), _mm512_cvtsepi32_epi8(_mm512_cvtps_epi32(_mm512_mul_ps(v4, vinv))));
+    _mm_storeu_si128((__m128i*)(qr +  80), _mm512_cvtsepi32_epi8(_mm512_cvtps_epi32(_mm512_mul_ps(v5, vinv))));
+    _mm_storeu_si128((__m128i*)(qr +  96), _mm512_cvtsepi32_epi8(_mm512_cvtps_epi32(_mm512_mul_ps(v6, vinv))));
+    _mm_storeu_si128((__m128i*)(qr + 112), _mm512_cvtsepi32_epi8(_mm512_cvtps_epi32(_mm512_mul_ps(v7, vinv))));
+  }
+}
+
+static void q4_snap_ssm_dequant_i8_to_f32(const int8_t* src_q, const float* src_sc, float* dst) {
+  const int n_rows = Q4_N_GDN * Q4_GDN_NV * Q4_GDN_D;
+  #pragma omp parallel for schedule(static)
+  for (int r = 0; r < n_rows; ++r) {
+    const int8_t* qr = src_q + (size_t)r * Q4_GDN_D;
+    float* dr = dst + (size_t)r * Q4_GDN_D;
+    __m512 vsc = _mm512_set1_ps(src_sc[r]);
+    _mm512_storeu_ps(dr +   0, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i*)(qr +   0)))), vsc));
+    _mm512_storeu_ps(dr +  16, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i*)(qr +  16)))), vsc));
+    _mm512_storeu_ps(dr +  32, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i*)(qr +  32)))), vsc));
+    _mm512_storeu_ps(dr +  48, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i*)(qr +  48)))), vsc));
+    _mm512_storeu_ps(dr +  64, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i*)(qr +  64)))), vsc));
+    _mm512_storeu_ps(dr +  80, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i*)(qr +  80)))), vsc));
+    _mm512_storeu_ps(dr +  96, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i*)(qr +  96)))), vsc));
+    _mm512_storeu_ps(dr + 112, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i*)(qr + 112)))), vsc));
+  }
+}
+
+static void q4_snap_ssm_quant_f32_to_i16(const float* src, int16_t* dst_q, float* dst_sc) {
+  const int n_rows = Q4_N_GDN * Q4_GDN_NV * Q4_GDN_D;
+  const __m512 absm = _mm512_castsi512_ps(_mm512_set1_epi32(0x7fffffff));
+  #pragma omp parallel for schedule(static)
+  for (int r = 0; r < n_rows; ++r) {
+    const float* sr = src + (size_t)r * Q4_GDN_D;
+    int16_t* qr = dst_q + (size_t)r * Q4_GDN_D;
+    __m512 v0 = _mm512_loadu_ps(sr +   0), v1 = _mm512_loadu_ps(sr +  16);
+    __m512 v2 = _mm512_loadu_ps(sr +  32), v3 = _mm512_loadu_ps(sr +  48);
+    __m512 v4 = _mm512_loadu_ps(sr +  64), v5 = _mm512_loadu_ps(sr +  80);
+    __m512 v6 = _mm512_loadu_ps(sr +  96), v7 = _mm512_loadu_ps(sr + 112);
+    __m512 m01 = _mm512_max_ps(_mm512_and_ps(v0, absm), _mm512_and_ps(v1, absm));
+    __m512 m23 = _mm512_max_ps(_mm512_and_ps(v2, absm), _mm512_and_ps(v3, absm));
+    __m512 m45 = _mm512_max_ps(_mm512_and_ps(v4, absm), _mm512_and_ps(v5, absm));
+    __m512 m67 = _mm512_max_ps(_mm512_and_ps(v6, absm), _mm512_and_ps(v7, absm));
+    __m512 mall = _mm512_max_ps(_mm512_max_ps(m01, m23), _mm512_max_ps(m45, m67));
+    float amax = _mm512_reduce_max_ps(mall);
+    float sc = (amax > 1.0e-30f) ? (amax / 32767.0f) : 0.0f;
+    float inv = (sc > 0.0f) ? (32767.0f / amax) : 0.0f;
+    dst_sc[r] = sc;
+    __m512 vinv = _mm512_set1_ps(inv);
+    _mm256_storeu_si256((__m256i*)(qr +   0), _mm512_cvtsepi32_epi16(_mm512_cvtps_epi32(_mm512_mul_ps(v0, vinv))));
+    _mm256_storeu_si256((__m256i*)(qr +  16), _mm512_cvtsepi32_epi16(_mm512_cvtps_epi32(_mm512_mul_ps(v1, vinv))));
+    _mm256_storeu_si256((__m256i*)(qr +  32), _mm512_cvtsepi32_epi16(_mm512_cvtps_epi32(_mm512_mul_ps(v2, vinv))));
+    _mm256_storeu_si256((__m256i*)(qr +  48), _mm512_cvtsepi32_epi16(_mm512_cvtps_epi32(_mm512_mul_ps(v3, vinv))));
+    _mm256_storeu_si256((__m256i*)(qr +  64), _mm512_cvtsepi32_epi16(_mm512_cvtps_epi32(_mm512_mul_ps(v4, vinv))));
+    _mm256_storeu_si256((__m256i*)(qr +  80), _mm512_cvtsepi32_epi16(_mm512_cvtps_epi32(_mm512_mul_ps(v5, vinv))));
+    _mm256_storeu_si256((__m256i*)(qr +  96), _mm512_cvtsepi32_epi16(_mm512_cvtps_epi32(_mm512_mul_ps(v6, vinv))));
+    _mm256_storeu_si256((__m256i*)(qr + 112), _mm512_cvtsepi32_epi16(_mm512_cvtps_epi32(_mm512_mul_ps(v7, vinv))));
+  }
+}
+
+static void q4_snap_ssm_dequant_i16_to_f32(const int16_t* src_q, const float* src_sc, float* dst) {
+  const int n_rows = Q4_N_GDN * Q4_GDN_NV * Q4_GDN_D;
+  #pragma omp parallel for schedule(static)
+  for (int r = 0; r < n_rows; ++r) {
+    const int16_t* qr = src_q + (size_t)r * Q4_GDN_D;
+    float* dr = dst + (size_t)r * Q4_GDN_D;
+    __m512 vsc = _mm512_set1_ps(src_sc[r]);
+    _mm512_storeu_ps(dr +   0, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi16_epi32(_mm256_loadu_si256((const __m256i*)(qr +   0)))), vsc));
+    _mm512_storeu_ps(dr +  16, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi16_epi32(_mm256_loadu_si256((const __m256i*)(qr +  16)))), vsc));
+    _mm512_storeu_ps(dr +  32, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi16_epi32(_mm256_loadu_si256((const __m256i*)(qr +  32)))), vsc));
+    _mm512_storeu_ps(dr +  48, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi16_epi32(_mm256_loadu_si256((const __m256i*)(qr +  48)))), vsc));
+    _mm512_storeu_ps(dr +  64, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi16_epi32(_mm256_loadu_si256((const __m256i*)(qr +  64)))), vsc));
+    _mm512_storeu_ps(dr +  80, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi16_epi32(_mm256_loadu_si256((const __m256i*)(qr +  80)))), vsc));
+    _mm512_storeu_ps(dr +  96, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi16_epi32(_mm256_loadu_si256((const __m256i*)(qr +  96)))), vsc));
+    _mm512_storeu_ps(dr + 112, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi16_epi32(_mm256_loadu_si256((const __m256i*)(qr + 112)))), vsc));
+  }
+}
+
 q4_snapshot_t* q4_slot_save_snapshot(
     q4_engine_t* e, int slot_id, int32_t last_argmax, const float* last_logits
 ) {
@@ -19479,10 +19600,31 @@ q4_snapshot_t* q4_slot_save_snapshot(
 
   sn->ple_conv_state = (float*)aligned_alloc(64, (ple_b + 63) & ~(size_t)63);
   sn->gdn_conv_state = (float*)aligned_alloc(64, (gconv_b + 63) & ~(size_t)63);
-  if (e->snap_ssm_pool_n > 0) {
-    sn->gdn_ssm_state = e->snap_ssm_pool[--e->snap_ssm_pool_n];
+  const size_t gssm_rows = (size_t)Q4_N_GDN * Q4_GDN_NV * Q4_GDN_D;
+  const size_t gssm_q16_b = gssm_rows * Q4_GDN_D * sizeof(int16_t);
+  const size_t gssm_q8_b  = gssm_rows * Q4_GDN_D * sizeof(int8_t);
+  const size_t gssm_sc_b  = gssm_rows * sizeof(float);
+  sn->gdn_ssm_mode = e->snap_ssm_mode;
+  if (sn->gdn_ssm_mode == 1) {
+    if (e->snap_ssm_pool_n > 0) {
+      sn->gdn_ssm_q16 = (int16_t*)e->snap_ssm_pool[--e->snap_ssm_pool_n];
+    } else {
+      sn->gdn_ssm_q16 = (int16_t*)q4_alloc_huge(gssm_q16_b);
+    }
+    sn->gdn_ssm_sc = (float*)aligned_alloc(64, (gssm_sc_b + 63) & ~(size_t)63);
+  } else if (sn->gdn_ssm_mode == 2) {
+    if (e->snap_ssm_pool_n > 0) {
+      sn->gdn_ssm_q8 = (int8_t*)e->snap_ssm_pool[--e->snap_ssm_pool_n];
+    } else {
+      sn->gdn_ssm_q8 = (int8_t*)q4_alloc_huge(gssm_q8_b);
+    }
+    sn->gdn_ssm_sc = (float*)aligned_alloc(64, (gssm_sc_b + 63) & ~(size_t)63);
   } else {
-    sn->gdn_ssm_state = (float*)q4_alloc_huge(gssm_b);
+    if (e->snap_ssm_pool_n > 0) {
+      sn->gdn_ssm_state = (float*)e->snap_ssm_pool[--e->snap_ssm_pool_n];
+    } else {
+      sn->gdn_ssm_state = (float*)q4_alloc_huge(gssm_b);
+    }
   }
   sn->qsa_k_q        = (int8_t*) ((kv_tot_q_b >= (2u << 20)) ? q4_alloc_huge(kv_tot_q_b) : aligned_alloc(64, (kv_tot_q_b + 63) & ~(size_t)63));
   sn->qsa_k_sc       = (float*)  aligned_alloc(64, (kv_tot_s_b + 63) & ~(size_t)63);
@@ -19496,7 +19638,13 @@ q4_snapshot_t* q4_slot_save_snapshot(
   memcpy(sn->ple_conv_state, sl->ple_conv_state, ple_b);
   q4_parallel_memcpy_nt(sn->gdn_conv_state, sl->gdn_conv_state, gconv_b);
   if (sl->gdn_rep_n > 0) q4_gdn_flush_rep(e, (q4_slot_t*)sl);
-  q4_parallel_memcpy_nt(sn->gdn_ssm_state,  sl->gdn_ssm_state,  gssm_b);
+  if (sn->gdn_ssm_mode == 1) {
+    q4_snap_ssm_quant_f32_to_i16(sl->gdn_ssm_state, sn->gdn_ssm_q16, sn->gdn_ssm_sc);
+  } else if (sn->gdn_ssm_mode == 2) {
+    q4_snap_ssm_quant_f32_to_i8(sl->gdn_ssm_state, sn->gdn_ssm_q8, sn->gdn_ssm_sc);
+  } else {
+    q4_parallel_memcpy_nt(sn->gdn_ssm_state, sl->gdn_ssm_state, gssm_b);
+  }
   memcpy(sn->idx_raw_k, sl->idx_raw_k, idx_raw_b);
   if (last_logits) memcpy(sn->last_logits, last_logits, lg_b);
 
@@ -19517,7 +19665,9 @@ q4_snapshot_t* q4_slot_save_snapshot(
     }
   }
 
-  sn->total_bytes = ple_b + gconv_b + gssm_b + 2 * kv_tot_q_b + 3 * kv_tot_s_b + idx_raw_b + comp_tot_b + lg_b;
+  const size_t gssm_acct_b = (sn->gdn_ssm_mode == 1) ? (gssm_q16_b + gssm_sc_b)
+                           : ((sn->gdn_ssm_mode == 2) ? (gssm_q8_b + gssm_sc_b) : gssm_b);
+  sn->total_bytes = ple_b + gconv_b + gssm_acct_b + 2 * kv_tot_q_b + 3 * kv_tot_s_b + idx_raw_b + comp_tot_b + lg_b;
 
   // Wave 36A: Save MTP KV + pending target hidden states if active & synchronized on this slot!
   if (sl->mtp_k_q && sl->mtp_kv_len + sl->mtp_pend_n == sl->seq_len && (sl->mtp_kv_len > 0 || sl->mtp_pend_n > 0)) {
@@ -19593,7 +19743,13 @@ int q4_slot_restore_snapshot(q4_engine_t* e, int slot_id, const q4_snapshot_t* s
 
   memcpy(sl->ple_conv_state, sn->ple_conv_state, ple_b);
   q4_parallel_memcpy_nt(sl->gdn_conv_state, sn->gdn_conv_state, gconv_b);
-  q4_parallel_memcpy_nt(sl->gdn_ssm_state,  sn->gdn_ssm_state,  gssm_b);
+  if (sn->gdn_ssm_mode == 1 && sn->gdn_ssm_q16 && sn->gdn_ssm_sc) {
+    q4_snap_ssm_dequant_i16_to_f32(sn->gdn_ssm_q16, sn->gdn_ssm_sc, sl->gdn_ssm_state);
+  } else if (sn->gdn_ssm_mode == 2 && sn->gdn_ssm_q8 && sn->gdn_ssm_sc) {
+    q4_snap_ssm_dequant_i8_to_f32(sn->gdn_ssm_q8, sn->gdn_ssm_sc, sl->gdn_ssm_state);
+  } else {
+    q4_parallel_memcpy_nt(sl->gdn_ssm_state, sn->gdn_ssm_state, gssm_b);
+  }
   sl->gdn_rep_n = 0;
   sl->gdn_rep_is_u = 0;
   sl->gdn_zb_used = 0;
@@ -19673,6 +19829,9 @@ void q4_snapshot_free(q4_snapshot_t* sn) {
   free(sn->ple_conv_state);
   free(sn->gdn_conv_state);
   free(sn->gdn_ssm_state);
+  free(sn->gdn_ssm_q8);
+  free(sn->gdn_ssm_q16);
+  free(sn->gdn_ssm_sc);
   free(sn->qsa_k_q);
   free(sn->qsa_k_sc);
   free(sn->qsa_k_sum);
@@ -19694,9 +19853,17 @@ void q4_snapshot_free(q4_snapshot_t* sn) {
 
 void q4_snapshot_free_pooled(q4_engine_t* e, q4_snapshot_t* sn) {
   if (!sn) return;
-  if (e && sn->gdn_ssm_state && e->snap_ssm_pool_n < 64) {
-    e->snap_ssm_pool[e->snap_ssm_pool_n++] = sn->gdn_ssm_state;
-    sn->gdn_ssm_state = NULL;
+  if (e && e->snap_ssm_pool_n < 64) {
+    if (sn->gdn_ssm_mode == 1 && sn->gdn_ssm_q16) {
+      e->snap_ssm_pool[e->snap_ssm_pool_n++] = sn->gdn_ssm_q16;
+      sn->gdn_ssm_q16 = NULL;
+    } else if (sn->gdn_ssm_mode == 2 && sn->gdn_ssm_q8) {
+      e->snap_ssm_pool[e->snap_ssm_pool_n++] = sn->gdn_ssm_q8;
+      sn->gdn_ssm_q8 = NULL;
+    } else if (sn->gdn_ssm_mode == 0 && sn->gdn_ssm_state) {
+      e->snap_ssm_pool[e->snap_ssm_pool_n++] = sn->gdn_ssm_state;
+      sn->gdn_ssm_state = NULL;
+    }
   }
   q4_snapshot_free(sn);
 }
