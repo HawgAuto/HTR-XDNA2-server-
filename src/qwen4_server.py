@@ -164,7 +164,7 @@ class Qwen4Scheduler:
         mtp_enable: bool = True,
         mtp_k: int = 3,
         mtp_min_margin: float = 1.2,
-        chunk_prefill_size: int = 512,
+        chunk_prefill_size: int = 1024,
         default_think_budget: int = 0,
         dfly2_path: str | None = None,
         photon_adapter: str | None = None,
@@ -446,7 +446,7 @@ class Qwen4Scheduler:
         return self._accept_tokens(req, [tok])
 
     def _step_prefill_chunk(self) -> None:
-        """Wave 42B: Advance head of _prefilling by ONE <=512-tok chunk so active streaming
+        """Wave 42B / Spec Q8.0 (X4): Advance head of _prefilling by ONE <=chunk_prefill_size (default 1024-tok Layer-Outer) chunk so active streaming
         clients interleave decode steps instead of stalling behind multi-thousand-token arrivals.
         Automatically collapses to a single full Layer-Outer pass if _active becomes empty!
         """
@@ -1572,7 +1572,7 @@ def main() -> None:
     ap.add_argument("--no-mtp", action="store_true", help="Disable Native MTP drafting (keep n-gram)")
     ap.add_argument("--mtp-k", type=int, default=3, help="Native MTP speculative draft depth (1..7)")
     ap.add_argument("--mtp-min-margin", type=float, default=1.2, help="MTP top1-top2 logit margin early-stop threshold")
-    ap.add_argument("--chunk-prefill-size", type=int, default=512, help="Max prefill tokens per chunk when active decode streams exist (0=disable)")
+    ap.add_argument("--chunk-prefill-size", type=int, default=int(os.environ.get("HTR_CHUNK_PREFILL_SIZE", "1024")), help="Max prefill tokens per chunk when active decode streams exist (default 1024 Layer-Outer; 0=disable)")
     ap.add_argument("--default-thinking", action="store_true", help="Enable Qwen4 thinking (<think>) by default when not specified in request")
     ap.add_argument("--reasoning-effort", default=None, choices=["xhigh", "high", "low", "off"], help="Default Qwen4 reasoning effort")
     ap.add_argument("--think-budget", type=int, default=int(os.environ.get("HTR_THINK_BUDGET", "0")), help="Max <think> tokens (0=auto capped half, >0=explicit, -1=disabled)")
