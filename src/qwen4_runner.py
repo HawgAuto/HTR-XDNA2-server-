@@ -818,6 +818,12 @@ class Qwen4NpuModel:
         self.mtp_attempts = 0
         self.mtp_drafted = 0
         self.mtp_accepted = 0
+        self.tree_forks = 0
+        self.tree_branch_b_hits = 0
+        self.tree_branch_b_extra_toks = 0
+        self.tree_enabled = os.environ.get('HTR_Q4_TREE', '1') != '0'
+        self.tree_kb = int(os.environ.get('HTR_Q4_TREE_KB', '1'))
+        self.tree_min_p2 = float(os.environ.get('HTR_Q4_TREE_MIN_P2', '0.22'))
         self.mtp_loaded = False
         self.mtp_enabled = False
         self.dfly2_loaded = False
@@ -1398,6 +1404,26 @@ class Qwen4NpuModel:
                 ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
             ]
             L.q4_engine_mtp_spec_verify_ex.restype = ctypes.c_int
+        if hasattr(L, "q4_engine_spec_verify_tree"):
+            L.q4_engine_spec_verify_tree.argtypes = [
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+                ctypes.c_void_p, ctypes.c_void_p,
+            ]
+            L.q4_engine_spec_verify_tree.restype = ctypes.c_int
+        if hasattr(L, "q4_engine_spec_commit_tree"):
+            L.q4_engine_spec_commit_tree.argtypes = [
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int,
+            ]
+            L.q4_engine_spec_commit_tree.restype = ctypes.c_int
+        if hasattr(L, "q4_engine_mtp_spec_verify_tree"):
+            L.q4_engine_mtp_spec_verify_tree.argtypes = [
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_int64,
+                ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_float, ctypes.c_float,
+                ctypes.c_void_p, ctypes.c_int,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p,
+            ]
+            L.q4_engine_mtp_spec_verify_tree.restype = ctypes.c_int
         L.q4_engine_reset_mtp_prof.argtypes = [ctypes.c_void_p]
         L.q4_engine_get_mtp_prof.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
         if hasattr(L, "q4_engine_load_photon"):
@@ -2217,6 +2243,136 @@ class Qwen4NpuModel:
             self.mtp_accepted += acc
         return emitted, acc
 
+    def _verify_tree_rows(
+        self,
+        logits_all: np.ndarray,
+        draft_a: list[int],
+        draft_b: list[int],
+        d_fork: int,
+        temperature: float,
+        top_p: float,
+        top_k: int,
+        repetition_penalty: float,
+        seen_tokens: list[int] | np.ndarray | None,
+        rng: np.random.Generator,
+    ) -> tuple[list[int], list[int], int, bool, int]:
+        """Q7.1: Exact 0-TV Leviathan tree rejection sampling with Branch-B rescue!
+        Returns (emitted, path, n_accepted, hit_branch_b, extra_b_toks).
+        """
+        n_a = len(draft_a)
+        n_b = len(draft_b)
+        seen_buf: np.ndarray | None = None
+        n_seen = 0
+        if repetition_penalty != 1.0 and seen_tokens is not None:
+            n_seen = len(seen_tokens)
+            need = n_seen + n_a + n_b
+            if self._seen_buf is None or self._seen_buf.size < need:
+                cap = max(need, 256, (self._seen_buf.size * 2) if self._seen_buf is not None else 0)
+                self._seen_buf = np.empty(cap, dtype=np.int64)
+            seen_buf = self._seen_buf
+            if n_seen > 0:
+                seen_buf[:n_seen] = seen_tokens
+
+        def _find_hit(idx: np.ndarray, d: int) -> int:
+            n_idx = len(idx)
+            if n_idx <= 64:
+                for k_i in range(n_idx):
+                    if int(idx[k_i]) == d:
+                        return k_i
+                return -1
+            hits = np.flatnonzero(idx == d)
+            return int(hits[0]) if hits.size > 0 else -1
+
+        path: list[int] = [0]
+        emitted: list[int] = []
+        bonus = -1
+        hit_b = False
+        extra_b = 0
+
+        for j in range(n_a):
+            cur_seen = seen_buf[:n_seen] if (seen_buf is not None and n_seen > 0) else None
+            idx, probs = _logits_to_dist(
+                logits_all[j], temperature, top_p, top_k, repetition_penalty, cur_seen, copy=False
+            )
+            d = draft_a[j]
+            hit_i = _find_hit(idx, d)
+            p_d = float(probs[hit_i]) if hit_i >= 0 else 0.0
+            if float(rng.random()) < p_d:
+                path.append(1 + j)
+                emitted.append(d)
+                if seen_buf is not None:
+                    seen_buf[n_seen] = d
+                    n_seen += 1
+            else:
+                if hit_i >= 0:
+                    probs[hit_i] = 0.0
+                s = float(probs.sum())
+                if s > 1e-12:
+                    probs /= s
+                    r = _sample_from_dist(idx, probs, rng, skip_single_rng=False)
+                else:
+                    r = int(idx[0])
+
+                # Exact 0-TV Branch-B Rescue: r is an exact residual sample from p_target(row j)!
+                if n_b > 0 and j == d_fork and r == draft_b[0]:
+                    hit_b = True
+                    b_root = 1 + n_a
+                    path.append(b_root)
+                    emitted.append(r)
+                    extra_b = 1
+                    if seen_buf is not None:
+                        seen_buf[n_seen] = r
+                        n_seen += 1
+                    # Continue exact Leviathan verification along Branch B[1..n_b-1]
+                    b_rejected = False
+                    for kb in range(1, n_b):
+                        cur_seen = seen_buf[:n_seen] if (seen_buf is not None and n_seen > 0) else None
+                        b_idx, b_probs = _logits_to_dist(
+                            logits_all[b_root + kb - 1], temperature, top_p, top_k, repetition_penalty, cur_seen, copy=False
+                        )
+                        db = draft_b[kb]
+                        bh = _find_hit(b_idx, db)
+                        p_db = float(b_probs[bh]) if bh >= 0 else 0.0
+                        if float(rng.random()) < p_db:
+                            path.append(b_root + kb)
+                            emitted.append(db)
+                            extra_b += 1
+                            if seen_buf is not None:
+                                seen_buf[n_seen] = db
+                                n_seen += 1
+                        else:
+                            if bh >= 0:
+                                b_probs[bh] = 0.0
+                            bs = float(b_probs.sum())
+                            if bs > 1e-12:
+                                b_probs /= bs
+                                bonus = _sample_from_dist(b_idx, b_probs, rng, skip_single_rng=False)
+                            else:
+                                bonus = int(b_idx[0])
+                            b_rejected = True
+                            break
+                    if not b_rejected:
+                        cur_seen = seen_buf[:n_seen] if (seen_buf is not None and n_seen > 0) else None
+                        b_idx, b_probs = _logits_to_dist(
+                            logits_all[b_root + n_b - 1], temperature, top_p, top_k, repetition_penalty, cur_seen, copy=False
+                        )
+                        bonus = _sample_from_dist(b_idx, b_probs, rng, skip_single_rng=False)
+                    emitted.append(bonus)
+                    return emitted, path, len(path) - 1, hit_b, extra_b
+
+                bonus = r
+                emitted.append(bonus)
+                return emitted, path, len(path) - 1, False, 0
+
+        # All n_a Branch A tokens accepted -> sample bonus from row n_a
+        cur_seen = seen_buf[:n_seen] if (seen_buf is not None and n_seen > 0) else None
+        idx, probs = _logits_to_dist(
+            logits_all[n_a], temperature, top_p, top_k, repetition_penalty, cur_seen, copy=False
+        )
+        bonus = _sample_from_dist(idx, probs, rng, skip_single_rng=False)
+        emitted.append(bonus)
+        return emitted, path, n_a, False, 0
+
     def mtp_spec_step_sampled(
         self,
         slot_id: int,
@@ -2231,55 +2387,132 @@ class Qwen4NpuModel:
         rng: np.random.Generator | None = None,
         preset_draft: list[int] | None = None,
     ) -> tuple[list[int], int] | None:
-        """Wave 36B + 67A: Fused 1-epoch Stacked N-gram Preset + Native MTP draft + target spec_verify + Leviathan rejection sampling!"""
+        """Wave 36B + 67A + Q7.1: Fused 1-epoch SMART 2-Branch DDTree / Stacked N-gram + Native MTP + Exact 0-TV Leviathan!"""
         use_dfly2 = self.dfly2_enabled and not self.mtp_enabled
         if (not self.mtp_enabled and not use_dfly2) or k <= 0:
             return None
         if rng is None:
             rng = np.random.default_rng()
         k_c = min(int(k), 7)
-        draft_arr = np.empty(k_c, dtype=np.int64)
-        logits_all = self._get_spec_logits_buf(k_c + 1)
-        ams = np.empty(k_c + 1, dtype=np.int32)
-        np_len = 0
-        if use_dfly2:
-            df_mm = max(float(min_margin), 1.5)
-            nd = int(self.lib.q4_engine_dfly2_spec_verify(
-                self.eng, int(slot_id), int(last_tok), k_c, ctypes.c_float(df_mm),
-                draft_arr.ctypes.data, logits_all.ctypes.data, ams.ctypes.data,
-            ))
-        elif preset_draft:
-            pre_arr = np.asarray(preset_draft[:k_c], dtype=np.int64)
-            np_len = int(pre_arr.size)
-            nd = int(self.lib.q4_engine_mtp_spec_verify_ex(
-                self.eng, int(slot_id), int(last_tok), k_c, ctypes.c_float(float(min_margin)),
-                pre_arr.ctypes.data, np_len,
-                draft_arr.ctypes.data, logits_all.ctypes.data, ams.ctypes.data,
-            ))
-        else:
-            nd = int(self.lib.q4_engine_mtp_spec_verify(
-                self.eng, int(slot_id), int(last_tok), k_c, ctypes.c_float(float(min_margin)),
-                draft_arr.ctypes.data, logits_all.ctypes.data, ams.ctypes.data,
-            ))
-        if nd < 0:
-            raise RuntimeError(f"q4_engine_mtp_spec_verify failed rc={nd}")
-        if nd == 0:
-            return None
-        draft_tokens = [int(draft_arr[i]) for i in range(nd)]
-        acc, bonus = self._verify_draft_rows(
-            logits_all, 0, draft_tokens, temperature, top_p, top_k, repetition_penalty, seen_tokens, rng
+        use_tree = (
+            self.tree_enabled
+            and self.tree_kb > 0
+            and not use_dfly2
+            and temperature >= 0.5
+            and hasattr(self.lib, "q4_engine_mtp_spec_verify_tree")
+            and hasattr(self.lib, "q4_engine_spec_commit_tree")
         )
-        n_commit = acc + 1
-        rc2 = self.lib.q4_engine_spec_commit(self.eng, slot_id, n_commit)
-        if rc2 != 0:
-            raise RuntimeError(f"q4_engine_spec_commit failed rc={rc2}")
-        emitted = list(draft_tokens[:acc]) + [bonus]
-        if 0 <= slot_id < Q4_MAX_SLOTS:
-            self._slot_tokens[slot_id].append(int(last_tok))
-            if acc > 0:
-                self._slot_tokens[slot_id].extend(draft_tokens[:acc])
-            self._slot_last_am[slot_id] = int(ams[acc])
-            self._slot_last_lg[slot_id] = None
+        np_len = 0
+        if use_tree:
+            ka = min(k_c, 6)
+            kb = min(self.tree_kb, 2, max(0, 7 - ka))
+            tok_arr = np.empty(8, dtype=np.int64)
+            par_arr = np.empty(8, dtype=np.int32)
+            d_fork_c = ctypes.c_int32(-1)
+            n_a_c = ctypes.c_int32(0)
+            n_b_c = ctypes.c_int32(0)
+            logits_all = self._get_spec_logits_buf(8)
+            ams = np.empty(8, dtype=np.int32)
+            pre_ptr = 0
+            if preset_draft:
+                pre_arr = np.asarray(preset_draft[:ka], dtype=np.int64)
+                np_len = int(pre_arr.size)
+                pre_ptr = pre_arr.ctypes.data
+            m_tot = int(self.lib.q4_engine_mtp_spec_verify_tree(
+                self.eng, int(slot_id), int(last_tok),
+                ka, kb, ctypes.c_float(float(min_margin)),
+                ctypes.c_float(float(self.tree_min_p2)), ctypes.c_float(float(temperature)),
+                pre_ptr, np_len,
+                tok_arr.ctypes.data, par_arr.ctypes.data,
+                ctypes.byref(d_fork_c), ctypes.byref(n_a_c), ctypes.byref(n_b_c),
+                logits_all.ctypes.data, ams.ctypes.data,
+            ))
+            if m_tot < 0:
+                raise RuntimeError(f"q4_engine_mtp_spec_verify_tree failed rc={m_tot}")
+            if m_tot <= 1:
+                return None
+            n_a = int(n_a_c.value)
+            n_b = int(n_b_c.value)
+            d_fork = int(d_fork_c.value)
+            nd = n_a + n_b
+            draft_a = [int(tok_arr[1 + i]) for i in range(n_a)]
+            draft_b = [int(tok_arr[1 + n_a + i]) for i in range(n_b)]
+            if n_b > 0:
+                self.tree_forks += 1
+                emitted, path, acc, hit_b, extra_b = self._verify_tree_rows(
+                    logits_all, draft_a, draft_b, d_fork,
+                    temperature, top_p, top_k, repetition_penalty, seen_tokens, rng,
+                )
+                if hit_b:
+                    self.tree_branch_b_hits += 1
+                    self.tree_branch_b_extra_toks += extra_b
+                path_arr = np.asarray(path, dtype=np.int32)
+                rc2 = self.lib.q4_engine_spec_commit_tree(self.eng, slot_id, path_arr.ctypes.data, len(path))
+                if rc2 != 0:
+                    raise RuntimeError(f"q4_engine_spec_commit_tree failed rc={rc2}")
+                if 0 <= slot_id < Q4_MAX_SLOTS:
+                    self._slot_tokens[slot_id].append(int(last_tok))
+                    if len(emitted) > 1:
+                        self._slot_tokens[slot_id].extend(emitted[:-1])
+                    self._slot_last_am[slot_id] = int(ams[path[-1]])
+                    self._slot_last_lg[slot_id] = None
+            else:
+                acc, bonus = self._verify_draft_rows(
+                    logits_all, 0, draft_a, temperature, top_p, top_k, repetition_penalty, seen_tokens, rng
+                )
+                n_commit = acc + 1
+                rc2 = self.lib.q4_engine_spec_commit(self.eng, slot_id, n_commit)
+                if rc2 != 0:
+                    raise RuntimeError(f"q4_engine_spec_commit failed rc={rc2}")
+                emitted = list(draft_a[:acc]) + [bonus]
+                if 0 <= slot_id < Q4_MAX_SLOTS:
+                    self._slot_tokens[slot_id].append(int(last_tok))
+                    if acc > 0:
+                        self._slot_tokens[slot_id].extend(draft_a[:acc])
+                    self._slot_last_am[slot_id] = int(ams[acc])
+                    self._slot_last_lg[slot_id] = None
+        else:
+            draft_arr = np.empty(k_c, dtype=np.int64)
+            logits_all = self._get_spec_logits_buf(k_c + 1)
+            ams = np.empty(k_c + 1, dtype=np.int32)
+            if use_dfly2:
+                df_mm = max(float(min_margin), 1.5)
+                nd = int(self.lib.q4_engine_dfly2_spec_verify(
+                    self.eng, int(slot_id), int(last_tok), k_c, ctypes.c_float(df_mm),
+                    draft_arr.ctypes.data, logits_all.ctypes.data, ams.ctypes.data,
+                ))
+            elif preset_draft:
+                pre_arr = np.asarray(preset_draft[:k_c], dtype=np.int64)
+                np_len = int(pre_arr.size)
+                nd = int(self.lib.q4_engine_mtp_spec_verify_ex(
+                    self.eng, int(slot_id), int(last_tok), k_c, ctypes.c_float(float(min_margin)),
+                    pre_arr.ctypes.data, np_len,
+                    draft_arr.ctypes.data, logits_all.ctypes.data, ams.ctypes.data,
+                ))
+            else:
+                nd = int(self.lib.q4_engine_mtp_spec_verify(
+                    self.eng, int(slot_id), int(last_tok), k_c, ctypes.c_float(float(min_margin)),
+                    draft_arr.ctypes.data, logits_all.ctypes.data, ams.ctypes.data,
+                ))
+            if nd < 0:
+                raise RuntimeError(f"q4_engine_mtp_spec_verify failed rc={nd}")
+            if nd == 0:
+                return None
+            draft_tokens = [int(draft_arr[i]) for i in range(nd)]
+            acc, bonus = self._verify_draft_rows(
+                logits_all, 0, draft_tokens, temperature, top_p, top_k, repetition_penalty, seen_tokens, rng
+            )
+            n_commit = acc + 1
+            rc2 = self.lib.q4_engine_spec_commit(self.eng, slot_id, n_commit)
+            if rc2 != 0:
+                raise RuntimeError(f"q4_engine_spec_commit failed rc={rc2}")
+            emitted = list(draft_tokens[:acc]) + [bonus]
+            if 0 <= slot_id < Q4_MAX_SLOTS:
+                self._slot_tokens[slot_id].append(int(last_tok))
+                if acc > 0:
+                    self._slot_tokens[slot_id].extend(draft_tokens[:acc])
+                self._slot_last_am[slot_id] = int(ams[acc])
+                self._slot_last_lg[slot_id] = None
         self.spec_attempts += 1
         self.spec_drafted += nd
         self.spec_accepted += acc

@@ -49,3 +49,6 @@ q4_snapshot_bytes
 q4_snapshot_free
 q4_snapshot_free_pooled
 q4_snapshot_get_last
+  q4_engine_spec_verify_tree
+  q4_engine_spec_commit_tree
+  q4_engine_mtp_spec_verify_tree
