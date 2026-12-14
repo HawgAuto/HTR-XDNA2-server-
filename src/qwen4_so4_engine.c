@@ -7755,19 +7755,19 @@ static void q4_dense_linear(
       else if (e->dense_bpw == 5)
         np_npu = (n_sl <= 1) ? 7 : ((n_sl == 2) ? 4 : ((n_sl <= 4) ? 3 : ((n_sl <= 6) ? 2 : ((n_sl <= 12) ? 1 : 0))));
       else
-        np_npu = (n_sl <= 2) ? 7 : ((n_sl <= 12) ? 4 : 2);
+        np_npu = (n_sl <= 1) ? 7 : ((n_sl <= 12) ? 4 : 2);
     } else if (mat->K == 2048 && mat->N == 9216) {
       if (e->res_spf_qsa_np < 0) np_npu = 0;
       else if (e->res_spf_qsa_np > 0) np_npu = e->res_spf_qsa_np;
       else if (e->dense_bpw == 5)
         np_npu = (n_sl <= 1) ? 5 : ((n_sl == 2) ? 3 : ((n_sl <= 6) ? 2 : ((n_sl <= 12) ? 1 : 0)));
       else
-        np_npu = (n_sl <= 2) ? 5 : ((n_sl <= 4) ? 3 : 2);
+        np_npu = (n_sl <= 1) ? 5 : ((n_sl <= 4) ? 3 : 2);
     } else if (mat->K == 2048 && mat->N == 8192) {
       if (e->dense_bpw == 5)
         np_npu = (n_sl <= 1) ? 5 : ((n_sl == 2) ? 3 : ((n_sl <= 6) ? 2 : ((n_sl <= 12) ? 1 : 0)));
       else
-        np_npu = (n_sl <= 2) ? 5 : ((n_sl <= 4) ? 3 : 2);
+        np_npu = (n_sl <= 1) ? 5 : ((n_sl <= 4) ? 3 : 2);
     } else if (mat->K == 4096 && mat->N == 2048) {
       np_npu = (e->res_spf_out_np > 0) ? e->res_spf_out_np : 0;
     } else if (mat->K == 2048 && mat->N == 2048) {
@@ -16114,19 +16114,20 @@ static void q4_run_moe(q4_engine_t* e, const q4_layer_t* L, const float* x_in, i
     return;
   }
 
-  // Wave 11A: Block-Parallel Fused Shared + Routed MoE for M = 2..8 (Concurrent Decode B=2..8 & Spec Verify!)
-  // ONE OMP parallel region, 100% 16-core utilization across (expert, b128) blocks, ZERO w_loc, ZERO sc_moe_tacc!
-  if (M >= 2 && M <= 8 && e->moe_dec_mode == 0 && e->hybrid_dec_m1) {
+  // Wave 11A + 35B + Spec Q13.2: Multi-Slice 1-Epoch Heavy-Expert NPU||CPU MoE for M = 2..16!
+  // ONE OMP parallel region, 100% 16-core utilization across (expert, b128) blocks, ZERO sc_moe_tacc,
+  // deterministic heavy-expert NPU offload (up to 16 8-tok slices), 100% bitwise identical for M=2..8!
+  if (M >= 2 && M <= 16 && e->moe_dec_mode == 0 && e->hybrid_dec_m1) {
     double t_rt0 = q4_now_s();
     e->sh_w13_predeq = 0;
-    float router_logits[8 * Q4_N_EXPERTS] __attribute__((aligned(64)));
-    float sh_gate_arr[8];
-    int top_idx[8][Q4_TOP_K];
-    float top_w[8][Q4_TOP_K];
-    int ex_ids[66], ex_cnt[66], ex_base[66];
-    int pair_tok[72], pair_ex[72];
-    int tok_pair[8][9];
-    float tok_w9[8][9];
+    float router_logits[16 * Q4_N_EXPERTS] __attribute__((aligned(64)));
+    float sh_gate_arr[16];
+    int top_idx[16][Q4_TOP_K];
+    float top_w[16][Q4_TOP_K];
+    int ex_ids[130], ex_cnt[130], ex_base[130];
+    int pair_tok[144], pair_ex[144];
+    int tok_pair[16][9];
+    float tok_w9[16][9];
     int E_tot = 0;
     const int P_tot = 9 * M;
     const uint8_t* dense_base = e->dense_cpu ? e->dense_cpu : (const uint8_t*)xdna_buf_ptr(e->bo_dense);
@@ -16135,7 +16136,7 @@ static void q4_run_moe(q4_engine_t* e, const q4_layer_t* L, const float* x_in, i
     uint8_t* x13_all = e->sc_thr_x13;
     uint8_t* x2_all  = e->sc_thr_x2;
     float*   sx13    = e->sc_thr_sx;
-    float*   sx2     = e->sc_thr_sx + 128;
+    float*   sx2     = e->sc_thr_sx + 256;
     float*   gu_all  = e->sc_thr_gu;
     float*   yo_all  = e->sc_thr_yo;
 
@@ -16152,29 +16153,33 @@ static void q4_run_moe(q4_engine_t* e, const q4_layer_t* L, const float* x_in, i
         q4_bf16_nb16_tile_blk(L->router_w_nb16, e->sc_xbf16, Q4_H, router_logits, Q4_N_EXPERTS, M, nb, Q4_H);
       #pragma omp for schedule(static)
       for (int m = 0; m < M; ++m) {
-        float* lg = router_logits + (size_t)m * Q4_N_EXPERTS;
-        __m512 vmax = _mm512_set1_ps(-1e30f);
-        for (int ex = 0; ex < Q4_N_EXPERTS; ex += 16) vmax = _mm512_max_ps(vmax, _mm512_load_ps(lg + ex));
-        __m512 vlmax = _mm512_set1_ps(_mm512_reduce_max_ps(vmax));
-        __m512 vsum = _mm512_setzero_ps();
-        for (int ex = 0; ex < Q4_N_EXPERTS; ex += 16) {
-          __m512 ep = q4_fast_exp_avx512(_mm512_sub_ps(_mm512_load_ps(lg + ex), vlmax));
-          _mm512_store_ps(lg + ex, ep);
-          vsum = _mm512_add_ps(vsum, ep);
+        if (M <= 8) {
+          float* lg = router_logits + (size_t)m * Q4_N_EXPERTS;
+          __m512 vmax = _mm512_set1_ps(-1e30f);
+          for (int ex = 0; ex < Q4_N_EXPERTS; ex += 16) vmax = _mm512_max_ps(vmax, _mm512_load_ps(lg + ex));
+          __m512 vlmax = _mm512_set1_ps(_mm512_reduce_max_ps(vmax));
+          __m512 vsum = _mm512_setzero_ps();
+          for (int ex = 0; ex < Q4_N_EXPERTS; ex += 16) {
+            __m512 ep = q4_fast_exp_avx512(_mm512_sub_ps(_mm512_load_ps(lg + ex), vlmax));
+            _mm512_store_ps(lg + ex, ep);
+            vsum = _mm512_add_ps(vsum, ep);
+          }
+          __m512 vinv_p = _mm512_set1_ps(1.0f / (_mm512_reduce_add_ps(vsum) + 1e-20f));
+          for (int ex = 0; ex < Q4_N_EXPERTS; ex += 16)
+            _mm512_store_ps(lg + ex, _mm512_mul_ps(_mm512_load_ps(lg + ex), vinv_p));
+          uint8_t used[Q4_N_EXPERTS]; memset(used, 0, sizeof(used));
+          float wsum = 0.0f;
+          for (int k = 0; k < Q4_TOP_K; ++k) {
+            int best = 0; float bv = -1.0f;
+            for (int ex = 0; ex < Q4_N_EXPERTS; ++ex)
+              if (!used[ex] && lg[ex] > bv) { bv = lg[ex]; best = ex; }
+            used[best] = 1; top_idx[m][k] = best; top_w[m][k] = bv; wsum += bv;
+          }
+          float inv_w = 1.0f / (wsum + 1e-20f);
+          for (int k = 0; k < Q4_TOP_K; ++k) top_w[m][k] *= inv_w;
+        } else {
+          q4_router_top8_avx512(router_logits + (size_t)m * Q4_N_EXPERTS, top_idx[m], top_w[m]);
         }
-        __m512 vinv_p = _mm512_set1_ps(1.0f / (_mm512_reduce_add_ps(vsum) + 1e-20f));
-        for (int ex = 0; ex < Q4_N_EXPERTS; ex += 16)
-          _mm512_store_ps(lg + ex, _mm512_mul_ps(_mm512_load_ps(lg + ex), vinv_p));
-        uint8_t used[Q4_N_EXPERTS]; memset(used, 0, sizeof(used));
-        float wsum = 0.0f;
-        for (int k = 0; k < Q4_TOP_K; ++k) {
-          int best = 0; float bv = -1.0f;
-          for (int ex = 0; ex < Q4_N_EXPERTS; ++ex)
-            if (!used[ex] && lg[ex] > bv) { bv = lg[ex]; best = ex; }
-          used[best] = 1; top_idx[m][k] = best; top_w[m][k] = bv; wsum += bv;
-        }
-        float inv_w = 1.0f / (wsum + 1e-20f);
-        for (int k = 0; k < Q4_TOP_K; ++k) top_w[m][k] *= inv_w;
       }
 
       // Phase 2: Build descending-cnt expert list [Shared, heavy routed..., light routed...] (~1 us)
@@ -16183,7 +16188,7 @@ static void q4_run_moe(q4_engine_t* e, const q4_layer_t* L, const float* x_in, i
         int counts[Q4_N_EXPERTS]; memset(counts, 0, sizeof(counts));
         for (int m = 0; m < M; ++m)
           for (int k = 0; k < Q4_TOP_K; ++k) counts[top_idx[m][k]]++;
-        int act_ex[65], n_act = 0;
+        int act_ex[130], n_act = 0;
         for (int ex = 0; ex < Q4_N_EXPERTS; ++ex) if (counts[ex] > 0) act_ex[n_act++] = ex;
         for (int i = 1; i < n_act; ++i) {
           int kex = act_ex[i], kc = counts[kex], j = i - 1;
@@ -16197,7 +16202,7 @@ static void q4_run_moe(q4_engine_t* e, const q4_layer_t* L, const float* x_in, i
           tok_pair[m][8] = m; tok_w9[m][8] = sh_gate_arr[m];
         }
         int ex_to_ei[Q4_N_EXPERTS];
-        int ex_cur[66];
+        int ex_cur[130];
         int p_cur = M;
         for (int i = 0; i < n_act; ++i) {
           int ei = i + 1, ex = act_ex[i];
@@ -16221,9 +16226,11 @@ static void q4_run_moe(q4_engine_t* e, const q4_layer_t* L, const float* x_in, i
       int8_t*  w_loc = e->sc_thr_wloc + (size_t)tid * 64 * 4096;
       int32_t* y_loc = e->sc_thr_yloc + (size_t)tid * Q4_MAX_CHUNK * 128;
 
-      if (e->res_epoch_open && e->res_sem != 0 && e->has_bo_moe && E_tot <= 65) {
-        // Wave 35B: 1-Epoch Resident NPU||CPU Split for M=2..8 MoE (ALL 16 CPU cores + 32-core NPU!)
+      if (e->res_epoch_open && e->res_sem != 0 && e->has_bo_moe && E_tot <= 129) {
+        // Wave 35B + Q13.2: Multi-Slice 1-Epoch Resident NPU||CPU Split for M=2..16 MoE (ALL 16 CPU cores + 32-core NPU!)
         int n_npu_w13 = 0, n_npu_w2 = 0;
+        int sl_npu_w13 = 0, sl_npu_w2 = 0;
+        int sl13_ei[16], sl13_sub[16], sl2_ei[16], sl2_sub[16];
         {
           int max_n = (E_tot - 1 < 16) ? (E_tot - 1) : 16;
           float cpu13 = 0.0f, cpu2 = 0.0f;
@@ -16232,15 +16239,31 @@ static void q4_run_moe(q4_engine_t* e, const q4_layer_t* L, const float* x_in, i
             cpu2  += 3.8f + 0.65f * (float)ex_cnt[ei];
           }
           for (int ei = 0; ei < max_n; ++ei) {
+            int nsl = (ex_cnt[ei] + 7) >> 3;
             float c = 7.8f + 0.65f * (float)ex_cnt[ei];
-            if ((float)(n_npu_w13 + 1) * 26.5f <= cpu13 - c + 3.0f) { cpu13 -= c; n_npu_w13++; } else break;
+            if (sl_npu_w13 + nsl <= 16 && (float)(sl_npu_w13 + nsl) * 26.5f <= cpu13 - c + 3.0f) {
+              for (int s = 0; s < nsl; ++s) { sl13_ei[sl_npu_w13] = ei; sl13_sub[sl_npu_w13] = s; sl_npu_w13++; }
+              cpu13 -= c; n_npu_w13++;
+            } else break;
           }
           for (int ei = 0; ei < max_n; ++ei) {
+            int nsl = (ex_cnt[ei] + 7) >> 3;
             float c = 3.8f + 0.65f * (float)ex_cnt[ei];
-            if ((float)(n_npu_w2 + 1) * 22.5f <= cpu2 - c + 3.0f) { cpu2 -= c; n_npu_w2++; } else break;
+            if (sl_npu_w2 + nsl <= 16 && (float)(sl_npu_w2 + nsl) * 22.5f <= cpu2 - c + 3.0f) {
+              for (int s = 0; s < nsl; ++s) { sl2_ei[sl_npu_w2] = ei; sl2_sub[sl_npu_w2] = s; sl_npu_w2++; }
+              cpu2 -= c; n_npu_w2++;
+            } else break;
           }
-          if (n_npu_w13 <= 0) n_npu_w13 = 1;
-          if (n_npu_w2  <= 0) n_npu_w2  = 1;
+          if (n_npu_w13 <= 0) {
+            int nsl = (ex_cnt[0] + 7) >> 3;
+            for (int s = 0; s < nsl; ++s) { sl13_ei[sl_npu_w13] = 0; sl13_sub[sl_npu_w13] = s; sl_npu_w13++; }
+            n_npu_w13 = 1;
+          }
+          if (n_npu_w2 <= 0) {
+            int nsl = (ex_cnt[0] + 7) >> 3;
+            for (int s = 0; s < nsl; ++s) { sl2_ei[sl_npu_w2] = 0; sl2_sub[sl_npu_w2] = s; sl_npu_w2++; }
+            n_npu_w2 = 1;
+          }
         }
         uint8_t* res_x_ptr = (uint8_t*)xdna_buf_ptr(e->res_x_bo);
         uint8_t* y_res_u8  = (uint8_t*)xdna_buf_ptr(e->y_dec);
@@ -16248,8 +16271,8 @@ static void q4_run_moe(q4_engine_t* e, const q4_layer_t* L, const float* x_in, i
         const int layer_idx = (int)(L - e->layers);
         const uint32_t w_sel_m = (uint32_t)(1 + layer_idx / 7);
         const size_t l_base = (size_t)(layer_idx % 7) * (size_t)Q4_N_EXPERTS * Q4_MOE_STRIDE;
-        const int P_npu_w13 = ex_base[n_npu_w13];
-        const int P_npu_w2  = ex_base[n_npu_w2];
+        const int P_npu_w13 = (n_npu_w13 < E_tot) ? ex_base[n_npu_w13] : P_tot;
+        const int P_npu_w2  = (n_npu_w2  < E_tot) ? ex_base[n_npu_w2]  : P_tot;
 
         #pragma omp for schedule(static)
         for (int p = 0; p < P_npu_w13; ++p) {
@@ -16258,22 +16281,24 @@ static void q4_run_moe(q4_engine_t* e, const q4_layer_t* L, const float* x_in, i
           q4_quant_x_vnni_1(e, x_in + (size_t)pair_tok[p] * Q4_H, su13, Q4_H, &sx13[p], x13_all + (size_t)p * Q4_H);
         }
         #pragma omp for schedule(static)
-        for (int et = 0; et < n_npu_w13 * 32; ++et) {
-          int ei = et >> 5, io = et & 31;
-          q4_res_pack_tile_mb_u8_stride(res_x_ptr, ei, e->kt_map_2048[io], 3,
-                                        x13_all + (size_t)ex_base[ei] * Q4_H, Q4_H, io * 64, ex_cnt[ei]);
+        for (int st = 0; st < sl_npu_w13 * 32; ++st) {
+          int sl = st >> 5, io = st & 31;
+          int ei = sl13_ei[sl], c0 = sl13_sub[sl] * 8;
+          int cnt_s = ex_cnt[ei] - c0; if (cnt_s > 8) cnt_s = 8;
+          q4_res_pack_tile_mb_u8_stride(res_x_ptr, sl, e->kt_map_2048[io], 3,
+                                        x13_all + (size_t)(ex_base[ei] + c0) * Q4_H, Q4_H, io * 64, cnt_s);
         }
         _mm_sfence();
         #pragma omp barrier
         if (tid == 0) {
-          for (int ei = 0; ei < n_npu_w13; ++ei) {
+          for (int sl = 0; sl < sl_npu_w13; ++sl) {
             uint32_t g = ++e->res_gen;
-            int ex = ex_ids[ei];
+            int ei = sl13_ei[sl], ex = ex_ids[ei];
             size_t woff = (ex < 0) ? L->sh_w13.w_off : (l_base + (size_t)ex * Q4_MOE_STRIDE);
             size_t wlen = (ex < 0) ? L->sh_w13.w_len : (size_t)Q4_MOE_W13_B;
             uint32_t wsel = (ex < 0) ? 0u : w_sel_m;
-            q4_res_write_slot(e, g, 1u, woff, wlen, 0u, 2u, (uint32_t)ei, 1u, (uint32_t)(ei * 2),
-                              wsel, (ei == n_npu_w13 - 1) ? 1u : 0u);
+            q4_res_write_slot(e, g, 1u, woff, wlen, 0u, 2u, (uint32_t)sl, 1u, (uint32_t)(sl * 2),
+                              wsel, (sl == sl_npu_w13 - 1) ? 1u : 0u);
           }
           _mm_sfence();
         }
@@ -16310,23 +16335,26 @@ static void q4_run_moe(q4_engine_t* e, const q4_layer_t* L, const float* x_in, i
         if (tid == 0) q4_res_wait(e);
         #pragma omp barrier
         {
-          const int tot_npu_b = n_npu_w13 * 8;
+          const int tot_npu_b = sl_npu_w13 * 8;
           const int i0 = (tot_npu_b * tid) / nt, i1 = (tot_npu_b * (tid + 1)) / nt;
           if (i1 > i0) {
             for (int it = i0; it < i1; ++it) {
-              int ei = it >> 3, b128 = it & 7;
-              q4_res_inv_b128(y_res_u8, (ei * 2 << 2) + b128);
+              int sl = it >> 3, b128 = it & 7;
+              q4_res_inv_b128(y_res_u8, (sl * 2 << 2) + b128);
             }
             _mm_mfence();
             for (int it = i0; it < i1; ++it) {
-              int ei = it >> 3, b128 = it & 7, ex = ex_ids[ei], cnt = ex_cnt[ei], base = ex_base[ei];
+              int sl = it >> 3, b128 = it & 7;
+              int ei = sl13_ei[sl], c0 = sl13_sub[sl] * 8;
+              int ex = ex_ids[ei], cnt_s = ex_cnt[ei] - c0; if (cnt_s > 8) cnt_s = 8;
+              int base = ex_base[ei] + c0;
               const float* rs13; const float* sv13;
               if (ex < 0) { rs13 = L->sh_w13.rs; sv13 = L->sh_w13.sv; }
               else {
                 const float* sc = L->moe_scales + (size_t)ex * Q4_MOE_SC_F;
                 sv13 = sc + Q4_H; rs13 = sv13 + Q4_MOE_W13_N;
               }
-              q4_res_epilogue_b128_mb_raw(y_res_raw, ei * 2, rs13, sv13, b128, sx13 + base, cnt,
+              q4_res_epilogue_b128_mb_raw(y_res_raw, sl * 2, rs13, sv13, b128, sx13 + base, cnt_s,
                                           gu_all + (size_t)base * Q4_MOE_W13_N, Q4_MOE_W13_N);
             }
           }
@@ -16340,22 +16368,24 @@ static void q4_run_moe(q4_engine_t* e, const q4_layer_t* L, const float* x_in, i
           q4_swiglu_quant_x2_512(e, gu_all + (size_t)p * Q4_MOE_W13_N, su2, &sx2[p], x2_all + (size_t)p * Q4_I_MOE);
         }
         #pragma omp for schedule(static)
-        for (int et = 0; et < n_npu_w2 * 8; ++et) {
-          int ei = et >> 3, io = et & 7;
-          q4_res_pack_tile_mb_u8_stride(res_x_ptr, ei, e->kt_map_512[io], 1,
-                                        x2_all + (size_t)ex_base[ei] * Q4_I_MOE, Q4_I_MOE, io * 64, ex_cnt[ei]);
+        for (int st = 0; st < sl_npu_w2 * 8; ++st) {
+          int sl = st >> 3, io = st & 7;
+          int ei = sl2_ei[sl], c0 = sl2_sub[sl] * 8;
+          int cnt_s = ex_cnt[ei] - c0; if (cnt_s > 8) cnt_s = 8;
+          q4_res_pack_tile_mb_u8_stride(res_x_ptr, sl, e->kt_map_512[io], 1,
+                                        x2_all + (size_t)(ex_base[ei] + c0) * Q4_I_MOE, Q4_I_MOE, io * 64, cnt_s);
         }
         _mm_sfence();
         #pragma omp barrier
         if (tid == 0) {
-          for (int ei = 0; ei < n_npu_w2; ++ei) {
+          for (int sl = 0; sl < sl_npu_w2; ++sl) {
             uint32_t g = ++e->res_gen;
-            int ex = ex_ids[ei];
+            int ei = sl2_ei[sl], ex = ex_ids[ei];
             size_t woff = (ex < 0) ? L->sh_w2.w_off : (l_base + (size_t)ex * Q4_MOE_STRIDE + Q4_MOE_W13_B);
             size_t wlen = (ex < 0) ? L->sh_w2.w_len : (size_t)Q4_MOE_W2_B;
             uint32_t wsel = (ex < 0) ? 0u : w_sel_m;
-            q4_res_write_slot(e, g, 3u, woff, wlen, 0u, 4u, (uint32_t)ei, 1u, (uint32_t)(ei * 4),
-                              wsel, (ei == n_npu_w2 - 1) ? 1u : 0u);
+            q4_res_write_slot(e, g, 3u, woff, wlen, 0u, 4u, (uint32_t)sl, 1u, (uint32_t)(sl * 4),
+                              wsel, (sl == sl_npu_w2 - 1) ? 1u : 0u);
           }
           _mm_sfence();
         }
@@ -16388,23 +16418,26 @@ static void q4_run_moe(q4_engine_t* e, const q4_layer_t* L, const float* x_in, i
         if (tid == 0) q4_res_wait(e);
         #pragma omp barrier
         {
-          const int tot_npu_b = n_npu_w2 * 16;
+          const int tot_npu_b = sl_npu_w2 * 16;
           const int i0 = (tot_npu_b * tid) / nt, i1 = (tot_npu_b * (tid + 1)) / nt;
           if (i1 > i0) {
             for (int it = i0; it < i1; ++it) {
-              int ei = it >> 4, b128 = it & 15;
-              q4_res_inv_b128(y_res_u8, (ei * 4 << 2) + b128);
+              int sl = it >> 4, b128 = it & 15;
+              q4_res_inv_b128(y_res_u8, (sl * 4 << 2) + b128);
             }
             _mm_mfence();
             for (int it = i0; it < i1; ++it) {
-              int ei = it >> 4, b128 = it & 15, ex = ex_ids[ei], cnt = ex_cnt[ei], base = ex_base[ei];
+              int sl = it >> 4, b128 = it & 15;
+              int ei = sl2_ei[sl], c0 = sl2_sub[sl] * 8;
+              int ex = ex_ids[ei], cnt_s = ex_cnt[ei] - c0; if (cnt_s > 8) cnt_s = 8;
+              int base = ex_base[ei] + c0;
               const float* rs2; const float* sv2;
               if (ex < 0) { rs2 = L->sh_w2.rs; sv2 = L->sh_w2.sv; }
               else {
                 const float* sc2 = L->moe_scales + (size_t)ex * Q4_MOE_SC_F + Q4_H + 2 * Q4_MOE_W13_N;
                 sv2 = sc2 + Q4_I_MOE; rs2 = sv2 + Q4_H;
               }
-              q4_res_epilogue_b128_mb_raw(y_res_raw, ei * 4, rs2, sv2, b128, sx2 + base, cnt,
+              q4_res_epilogue_b128_mb_raw(y_res_raw, sl * 4, rs2, sv2, b128, sx2 + base, cnt_s,
                                           yo_all + (size_t)base * Q4_H, Q4_H);
             }
           }
@@ -16433,26 +16466,11 @@ static void q4_run_moe(q4_engine_t* e, const q4_layer_t* L, const float* x_in, i
             sv13 = sc + Q4_H; rs13 = sv13 + Q4_MOE_W13_N;
             ws13 = L->moe_wsum + (size_t)ex * Q4_MOE_WS_I;
           }
-          if (cnt == 1) {
-            q4_vnni_unified_b128_m1(e, w13, ws13, rs13, sv13, Q4_MOE_W13_N, Q4_H, blk,
-                                    x13_all + (size_t)base * Q4_H, sx13[base], gu_all + (size_t)base * Q4_MOE_W13_N);
-          } else if (cnt == 2) {
-            q4_vnni_unified_b128_m2(e, w13, ws13, rs13, sv13, Q4_MOE_W13_N, Q4_H, blk,
-                                    x13_all + (size_t)base * Q4_H, sx13 + base, Q4_MOE_W13_N,
-                                    gu_all + (size_t)base * Q4_MOE_W13_N);
-          } else if (cnt == 3) {
-            q4_vnni_unified_b128_m3(e, w13, ws13, rs13, sv13, Q4_MOE_W13_N, Q4_H, blk,
-                                    x13_all + (size_t)base * Q4_H, sx13 + base, Q4_MOE_W13_N,
-                                    gu_all + (size_t)base * Q4_MOE_W13_N);
-          } else if (cnt == 4) {
-            q4_vnni_unified_b128_m4(e, w13, ws13, rs13, sv13, Q4_MOE_W13_N, Q4_H, blk,
-                                    x13_all + (size_t)base * Q4_H, sx13 + base, Q4_MOE_W13_N,
-                                    gu_all + (size_t)base * Q4_MOE_W13_N);
-          } else {
-            q4_l2_fused_b128(e, w13, Q4_MOE_W13_N, Q4_H, ws13, rs13, sv13, blk,
-                             x13_all + (size_t)base * Q4_H, sx13 + base, cnt, Q4_MOE_W13_N,
-                             gu_all + (size_t)base * Q4_MOE_W13_N, w_loc, y_loc);
-          }
+          if (cnt == 1)      q4_vnni_unified_b128_m1(e, w13, ws13, rs13, sv13, Q4_MOE_W13_N, Q4_H, blk, x13_all + (size_t)base * Q4_H, sx13[base], gu_all + (size_t)base * Q4_MOE_W13_N);
+          else if (cnt == 2) q4_vnni_unified_b128_m2(e, w13, ws13, rs13, sv13, Q4_MOE_W13_N, Q4_H, blk, x13_all + (size_t)base * Q4_H, sx13 + base, Q4_MOE_W13_N, gu_all + (size_t)base * Q4_MOE_W13_N);
+          else if (cnt == 3) q4_vnni_unified_b128_m3(e, w13, ws13, rs13, sv13, Q4_MOE_W13_N, Q4_H, blk, x13_all + (size_t)base * Q4_H, sx13 + base, Q4_MOE_W13_N, gu_all + (size_t)base * Q4_MOE_W13_N);
+          else if (cnt == 4) q4_vnni_unified_b128_m4(e, w13, ws13, rs13, sv13, Q4_MOE_W13_N, Q4_H, blk, x13_all + (size_t)base * Q4_H, sx13 + base, Q4_MOE_W13_N, gu_all + (size_t)base * Q4_MOE_W13_N);
+          else               q4_l2_fused_b128(e, w13, Q4_MOE_W13_N, Q4_H, ws13, rs13, sv13, blk, x13_all + (size_t)base * Q4_H, sx13 + base, cnt, Q4_MOE_W13_N, gu_all + (size_t)base * Q4_MOE_W13_N, w_loc, y_loc);
         }
 
         #pragma omp for schedule(static)
@@ -16476,29 +16494,14 @@ static void q4_run_moe(q4_engine_t* e, const q4_layer_t* L, const float* x_in, i
             sv2 = sc2 + Q4_I_MOE; rs2 = sv2 + Q4_H;
             ws2 = L->moe_wsum + (size_t)ex * Q4_MOE_WS_I + Q4_MOE_W13_N;
           }
-          if (cnt == 1) {
-            q4_vnni_unified_b128_m1(e, w2, ws2, rs2, sv2, Q4_H, Q4_I_MOE, blk,
-                                    x2_all + (size_t)base * Q4_I_MOE, sx2[base], yo_all + (size_t)base * Q4_H);
-          } else if (cnt == 2) {
-            q4_vnni_unified_b128_m2(e, w2, ws2, rs2, sv2, Q4_H, Q4_I_MOE, blk,
-                                    x2_all + (size_t)base * Q4_I_MOE, sx2 + base, Q4_H,
-                                    yo_all + (size_t)base * Q4_H);
-          } else if (cnt == 3) {
-            q4_vnni_unified_b128_m3(e, w2, ws2, rs2, sv2, Q4_H, Q4_I_MOE, blk,
-                                    x2_all + (size_t)base * Q4_I_MOE, sx2 + base, Q4_H,
-                                    yo_all + (size_t)base * Q4_H);
-          } else if (cnt == 4) {
-            q4_vnni_unified_b128_m4(e, w2, ws2, rs2, sv2, Q4_H, Q4_I_MOE, blk,
-                                    x2_all + (size_t)base * Q4_I_MOE, sx2 + base, Q4_H,
-                                    yo_all + (size_t)base * Q4_H);
-          } else {
-            q4_l2_fused_b128(e, w2, Q4_H, Q4_I_MOE, ws2, rs2, sv2, blk,
-                             x2_all + (size_t)base * Q4_I_MOE, sx2 + base, cnt, Q4_H,
-                             yo_all + (size_t)base * Q4_H, w_loc, y_loc);
-          }
+          if (cnt == 1)      q4_vnni_unified_b128_m1(e, w2, ws2, rs2, sv2, Q4_H, Q4_I_MOE, blk, x2_all + (size_t)base * Q4_I_MOE, sx2[base], yo_all + (size_t)base * Q4_H);
+          else if (cnt == 2) q4_vnni_unified_b128_m2(e, w2, ws2, rs2, sv2, Q4_H, Q4_I_MOE, blk, x2_all + (size_t)base * Q4_I_MOE, sx2 + base, Q4_H, yo_all + (size_t)base * Q4_H);
+          else if (cnt == 3) q4_vnni_unified_b128_m3(e, w2, ws2, rs2, sv2, Q4_H, Q4_I_MOE, blk, x2_all + (size_t)base * Q4_I_MOE, sx2 + base, Q4_H, yo_all + (size_t)base * Q4_H);
+          else if (cnt == 4) q4_vnni_unified_b128_m4(e, w2, ws2, rs2, sv2, Q4_H, Q4_I_MOE, blk, x2_all + (size_t)base * Q4_I_MOE, sx2 + base, Q4_H, yo_all + (size_t)base * Q4_H);
+          else               q4_l2_fused_b128(e, w2, Q4_H, Q4_I_MOE, ws2, rs2, sv2, blk, x2_all + (size_t)base * Q4_I_MOE, sx2 + base, cnt, Q4_H, yo_all + (size_t)base * Q4_H, w_loc, y_loc);
         }
       } else {
-        // Outer-expert L2-local path (E_tot > 32: B=8 diverse prompts -> ZERO barriers between w13 & w2, 100% L2-local!)
+        // Outer-expert L2-local path (CPU-only fallback when NPU epoch closed -> ZERO barriers between w13 & w2!)
         #pragma omp for schedule(dynamic, 1)
         for (int ei = 0; ei < E_tot; ++ei) {
           int ex = ex_ids[ei], cnt = ex_cnt[ei], base = ex_base[ei];
@@ -16517,65 +16520,35 @@ static void q4_run_moe(q4_engine_t* e, const q4_layer_t* L, const float* x_in, i
             su2  = rs13 + Q4_MOE_W13_N; sv2 = su2 + Q4_I_MOE; rs2 = sv2 + Q4_H;
             ws13 = L->moe_wsum + (size_t)ex * Q4_MOE_WS_I; ws2 = ws13 + Q4_MOE_W13_N;
           }
-          uint8_t x13_l[8 * Q4_H] __attribute__((aligned(64)));
-          uint8_t x2_l[8 * Q4_I_MOE] __attribute__((aligned(64)));
-          float sx_l[8], gu_l[8 * Q4_MOE_W13_N] __attribute__((aligned(64)));
+          uint8_t x13_l[16 * Q4_H] __attribute__((aligned(64)));
+          uint8_t x2_l[16 * Q4_I_MOE] __attribute__((aligned(64)));
+          float sx_l[16], gu_l[16 * Q4_MOE_W13_N] __attribute__((aligned(64)));
           for (int i = 0; i < cnt; ++i)
             q4_quant_x_vnni_1(e, x_in + (size_t)pair_tok[base + i] * Q4_H, su13, Q4_H, &sx_l[i], x13_l + (size_t)i * Q4_H);
           if (cnt == 1) {
-            for (int loc = 0; loc < 8; ++loc) {
-              int b = (loc & 1) * 4 + (loc >> 1);
-              q4_vnni_unified_b128_m1(e, w13, ws13, rs13, sv13, Q4_MOE_W13_N, Q4_H, b, x13_l, sx_l[0], gu_l);
-            }
+            for (int loc = 0; loc < 8; ++loc) { int b = (loc & 1) * 4 + (loc >> 1); q4_vnni_unified_b128_m1(e, w13, ws13, rs13, sv13, Q4_MOE_W13_N, Q4_H, b, x13_l, sx_l[0], gu_l); }
           } else if (cnt == 2) {
-            for (int loc = 0; loc < 8; ++loc) {
-              int b = (loc & 1) * 4 + (loc >> 1);
-              q4_vnni_unified_b128_m2(e, w13, ws13, rs13, sv13, Q4_MOE_W13_N, Q4_H, b, x13_l, sx_l, Q4_MOE_W13_N, gu_l);
-            }
+            for (int loc = 0; loc < 8; ++loc) { int b = (loc & 1) * 4 + (loc >> 1); q4_vnni_unified_b128_m2(e, w13, ws13, rs13, sv13, Q4_MOE_W13_N, Q4_H, b, x13_l, sx_l, Q4_MOE_W13_N, gu_l); }
           } else if (cnt == 3) {
-            for (int loc = 0; loc < 8; ++loc) {
-              int b = (loc & 1) * 4 + (loc >> 1);
-              q4_vnni_unified_b128_m3(e, w13, ws13, rs13, sv13, Q4_MOE_W13_N, Q4_H, b, x13_l, sx_l, Q4_MOE_W13_N, gu_l);
-            }
+            for (int loc = 0; loc < 8; ++loc) { int b = (loc & 1) * 4 + (loc >> 1); q4_vnni_unified_b128_m3(e, w13, ws13, rs13, sv13, Q4_MOE_W13_N, Q4_H, b, x13_l, sx_l, Q4_MOE_W13_N, gu_l); }
           } else if (cnt == 4) {
-            for (int loc = 0; loc < 8; ++loc) {
-              int b = (loc & 1) * 4 + (loc >> 1);
-              q4_vnni_unified_b128_m4(e, w13, ws13, rs13, sv13, Q4_MOE_W13_N, Q4_H, b, x13_l, sx_l, Q4_MOE_W13_N, gu_l);
-            }
+            for (int loc = 0; loc < 8; ++loc) { int b = (loc & 1) * 4 + (loc >> 1); q4_vnni_unified_b128_m4(e, w13, ws13, rs13, sv13, Q4_MOE_W13_N, Q4_H, b, x13_l, sx_l, Q4_MOE_W13_N, gu_l); }
           } else {
-            for (int loc = 0; loc < 8; ++loc) {
-              int b = (loc & 1) * 4 + (loc >> 1);
-              q4_l2_fused_b128(e, w13, Q4_MOE_W13_N, Q4_H, ws13, rs13, sv13, b, x13_l, sx_l, cnt, Q4_MOE_W13_N, gu_l, w_loc, y_loc);
-            }
+            for (int loc = 0; loc < 8; ++loc) { int b = (loc & 1) * 4 + (loc >> 1); q4_l2_fused_b128(e, w13, Q4_MOE_W13_N, Q4_H, ws13, rs13, sv13, b, x13_l, sx_l, cnt, Q4_MOE_W13_N, gu_l, w_loc, y_loc); }
           }
           for (int i = 0; i < cnt; ++i)
             q4_swiglu_quant_x2_512(e, gu_l + (size_t)i * Q4_MOE_W13_N, su2, &sx_l[i], x2_l + (size_t)i * Q4_I_MOE);
           float* yo_dst = yo_all + (size_t)base * Q4_H;
           if (cnt == 1) {
-            for (int loc = 0; loc < 16; ++loc) {
-              int b = (loc & 3) * 4 + (loc >> 2);
-              q4_vnni_unified_b128_m1(e, w2, ws2, rs2, sv2, Q4_H, Q4_I_MOE, b, x2_l, sx_l[0], yo_dst);
-            }
+            for (int loc = 0; loc < 16; ++loc) { int b = (loc & 3) * 4 + (loc >> 2); q4_vnni_unified_b128_m1(e, w2, ws2, rs2, sv2, Q4_H, Q4_I_MOE, b, x2_l, sx_l[0], yo_dst); }
           } else if (cnt == 2) {
-            for (int loc = 0; loc < 16; ++loc) {
-              int b = (loc & 3) * 4 + (loc >> 2);
-              q4_vnni_unified_b128_m2(e, w2, ws2, rs2, sv2, Q4_H, Q4_I_MOE, b, x2_l, sx_l, Q4_H, yo_dst);
-            }
+            for (int loc = 0; loc < 16; ++loc) { int b = (loc & 3) * 4 + (loc >> 2); q4_vnni_unified_b128_m2(e, w2, ws2, rs2, sv2, Q4_H, Q4_I_MOE, b, x2_l, sx_l, Q4_H, yo_dst); }
           } else if (cnt == 3) {
-            for (int loc = 0; loc < 16; ++loc) {
-              int b = (loc & 3) * 4 + (loc >> 2);
-              q4_vnni_unified_b128_m3(e, w2, ws2, rs2, sv2, Q4_H, Q4_I_MOE, b, x2_l, sx_l, Q4_H, yo_dst);
-            }
+            for (int loc = 0; loc < 16; ++loc) { int b = (loc & 3) * 4 + (loc >> 2); q4_vnni_unified_b128_m3(e, w2, ws2, rs2, sv2, Q4_H, Q4_I_MOE, b, x2_l, sx_l, Q4_H, yo_dst); }
           } else if (cnt == 4) {
-            for (int loc = 0; loc < 16; ++loc) {
-              int b = (loc & 3) * 4 + (loc >> 2);
-              q4_vnni_unified_b128_m4(e, w2, ws2, rs2, sv2, Q4_H, Q4_I_MOE, b, x2_l, sx_l, Q4_H, yo_dst);
-            }
+            for (int loc = 0; loc < 16; ++loc) { int b = (loc & 3) * 4 + (loc >> 2); q4_vnni_unified_b128_m4(e, w2, ws2, rs2, sv2, Q4_H, Q4_I_MOE, b, x2_l, sx_l, Q4_H, yo_dst); }
           } else {
-            for (int loc = 0; loc < 16; ++loc) {
-              int b = (loc & 3) * 4 + (loc >> 2);
-              q4_l2_fused_b128(e, w2, Q4_H, Q4_I_MOE, ws2, rs2, sv2, b, x2_l, sx_l, cnt, Q4_H, yo_dst, w_loc, y_loc);
-            }
+            for (int loc = 0; loc < 16; ++loc) { int b = (loc & 3) * 4 + (loc >> 2); q4_l2_fused_b128(e, w2, Q4_H, Q4_I_MOE, ws2, rs2, sv2, b, x2_l, sx_l, cnt, Q4_H, yo_dst, w_loc, y_loc); }
           }
         }
       }
@@ -16671,8 +16644,8 @@ static void q4_run_moe(q4_engine_t* e, const q4_layer_t* L, const float* x_in, i
   int top_idx[Q4_MAX_CHUNK][Q4_TOP_K];
   float top_w[Q4_MAX_CHUNK][Q4_TOP_K];
 
-  // Wave 27B: L1D-Resident 6x4 vdpbf16ps Router + Zero-Exp 16-ZMM AVX-512 Top-8!
-  if (M >= 16) {
+  // Wave 27B + Q13.3: L1D-Resident 6x4 vdpbf16ps Router (M >= 48 so >=3 real tokens/core!)
+  if (M >= 48) {
     #pragma omp parallel
     {
       int tid = omp_get_thread_num(), nth = omp_get_num_threads();
@@ -16709,7 +16682,7 @@ static void q4_run_moe(q4_engine_t* e, const q4_layer_t* L, const float* x_in, i
       }
     }
   } else {
-    float router_logits[16 * Q4_N_EXPERTS] __attribute__((aligned(64)));
+    float router_logits[48 * Q4_N_EXPERTS] __attribute__((aligned(64)));
     #pragma omp parallel
     {
       #pragma omp for schedule(static)
