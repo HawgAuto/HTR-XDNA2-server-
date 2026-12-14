@@ -70,6 +70,9 @@ typedef struct {
   // Reusable scratch buffers
   float*                 sc_hbar;     // [Q4_PHOTON_MAX_WIN * Q4_PHOTON_H]
   float*                 sc_hcoarse;  // [(Q4_PHOTON_MAX_WIN / 8) * 4 * Q4_PHOTON_H]
+  float*                 sc_hmean;    // [(Q4_PHOTON_MAX_WIN / 8) * Q4_PHOTON_H] (Spec Q14.3: 80x fewer Skip-KV reads!)
+  float*                 sc_mtp_chunk;// [512 * 4 * Q4_PHOTON_H] (Spec Q14.1: eliminates 503 MiB per-prefill alloc/memset!)
+  float*                 sc_gdn_bak;  // [30 * 32 * 128 * 128] (Spec Q14.4: persistent 60 MiB DSA GDN backup!)
   float                  prev_k_raw[512];
   float                  prev_v_raw[512];
   float                  prev_idxk_raw[128];
@@ -176,6 +179,9 @@ static void q4_photon_free(q4_photon_t* ph) {
   }
   free(ph->sc_hbar);
   free(ph->sc_hcoarse);
+  free(ph->sc_hmean);
+  free(ph->sc_mtp_chunk);
+  free(ph->sc_gdn_bak);
   free(ph->sc_xu8);
   free(ph->sc_xsc);
   free(ph->sc_mid);
@@ -307,16 +313,19 @@ static q4_photon_t* q4_photon_load(const char* path) {
     fprintf(stderr, "[PHOTON] WARNING: %s byte mismatch read=%ld total=%ld\n", path, cur_pos, end_pos);
   }
 
-  ph->sc_hbar     = (float*)  q4_ph_alloc64((size_t)Q4_PHOTON_MAX_WIN * Q4_PHOTON_H * sizeof(float));
-  ph->sc_hcoarse  = (float*)  q4_ph_alloc64((size_t)(Q4_PHOTON_MAX_WIN / 8) * Q4_PHOTON_S * Q4_PHOTON_H * sizeof(float));
-  ph->sc_xu8      = (uint8_t*)q4_ph_alloc64((size_t)Q4_PHOTON_SKIP_TILE * Q4_PHOTON_H);
-  ph->sc_xsc      = (float*)  q4_ph_alloc64((size_t)Q4_PHOTON_SKIP_TILE * sizeof(float));
-  ph->sc_mid      = (float*)  q4_ph_alloc64((size_t)Q4_PHOTON_SKIP_TILE * SH * sizeof(float));
-  ph->sc_mu8      = (uint8_t*)q4_ph_alloc64((size_t)Q4_PHOTON_SKIP_TILE * SH);
-  ph->sc_msc      = (float*)  q4_ph_alloc64((size_t)Q4_PHOTON_SKIP_TILE * sizeof(float));
-  ph->sc_skip_out = (float*)  q4_ph_alloc64((size_t)Q4_PHOTON_SKIP_TILE * Q4_PHOTON_SKIP_OUT * sizeof(float));
-  if (!ph->sc_hbar || !ph->sc_hcoarse || !ph->sc_xu8 || !ph->sc_xsc ||
-      !ph->sc_mid || !ph->sc_mu8 || !ph->sc_msc || !ph->sc_skip_out) {
+  ph->sc_hbar      = (float*)  q4_ph_alloc64((size_t)Q4_PHOTON_MAX_WIN * Q4_PHOTON_H * sizeof(float));
+  ph->sc_hcoarse   = (float*)  q4_ph_alloc64((size_t)(Q4_PHOTON_MAX_WIN / 8) * Q4_PHOTON_S * Q4_PHOTON_H * sizeof(float));
+  ph->sc_hmean     = (float*)  q4_ph_alloc64((size_t)(Q4_PHOTON_MAX_WIN / 8) * Q4_PHOTON_H * sizeof(float));
+  ph->sc_mtp_chunk = (float*)  q4_ph_alloc64((size_t)512 * Q4_PHOTON_S * Q4_PHOTON_H * sizeof(float));
+  ph->sc_gdn_bak   = (float*)  q4_ph_alloc64((size_t)Q4_PHOTON_NGDN * 32u * 128u * 128u * sizeof(float));
+  ph->sc_xu8       = (uint8_t*)q4_ph_alloc64((size_t)Q4_PHOTON_SKIP_TILE * Q4_PHOTON_H);
+  ph->sc_xsc       = (float*)  q4_ph_alloc64((size_t)Q4_PHOTON_SKIP_TILE * sizeof(float));
+  ph->sc_mid       = (float*)  q4_ph_alloc64((size_t)Q4_PHOTON_SKIP_TILE * SH * sizeof(float));
+  ph->sc_mu8       = (uint8_t*)q4_ph_alloc64((size_t)Q4_PHOTON_SKIP_TILE * SH);
+  ph->sc_msc       = (float*)  q4_ph_alloc64((size_t)Q4_PHOTON_SKIP_TILE * sizeof(float));
+  ph->sc_skip_out  = (float*)  q4_ph_alloc64((size_t)Q4_PHOTON_SKIP_TILE * Q4_PHOTON_SKIP_OUT * sizeof(float));
+  if (!ph->sc_hbar || !ph->sc_hcoarse || !ph->sc_hmean || !ph->sc_mtp_chunk || !ph->sc_gdn_bak ||
+      !ph->sc_xu8 || !ph->sc_xsc || !ph->sc_mid || !ph->sc_mu8 || !ph->sc_msc || !ph->sc_skip_out) {
     q4_photon_free(ph);
     return NULL;
   }
@@ -340,7 +349,8 @@ static void q4_photon_fast_rmspool_c8(
     const float* H_in,
     int win,
     float* h_bar_out,
-    float* H_coarse_out
+    float* H_coarse_out,
+    float* h_mean_out
 ) {
   const int M_c = win >> 3;
   const __m512 cw0 = _mm512_set1_ps(ph->collapse_w[0]);
@@ -399,6 +409,17 @@ static void q4_photon_fast_rmspool_c8(
       float* dst = H_coarse_out + ((size_t)m * 4 + (size_t)s) * Q4_PHOTON_H;
       for (int d = 0; d < Q4_PHOTON_H; d += 16) {
         _mm512_storeu_ps(dst + d, _mm512_mul_ps(_mm512_load_ps(acc[s] + d), vg));
+      }
+    }
+    if (h_mean_out) {
+      // Spec Q14.3: Precompute chunk mean of h_bar directly from L1D acc[0..3] (0 extra DRAM reads!)
+      float* hm_dst = h_mean_out + (size_t)m * Q4_PHOTON_H;
+      for (int d = 0; d < Q4_PHOTON_H; d += 16) {
+        __m512 cm = _mm512_fmadd_ps(cw3, _mm512_load_ps(acc[3] + d),
+                      _mm512_fmadd_ps(cw2, _mm512_load_ps(acc[2] + d),
+                        _mm512_fmadd_ps(cw1, _mm512_load_ps(acc[1] + d),
+                          _mm512_mul_ps(cw0, _mm512_load_ps(acc[0] + d)))));
+        _mm512_store_ps(hm_dst + d, cm);
       }
     }
   }
