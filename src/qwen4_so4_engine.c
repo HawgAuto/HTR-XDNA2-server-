@@ -3304,8 +3304,9 @@ typedef struct q4_engine {
   float* spec_bak_ple_conv;
   float* spec_bak_gdn_conv;
   int    gdn_def_rep_enabled;
-  int    gdn_rankk_enabled; // Sprint 2I: Zero-Backup Deferred-Flush Rank-K GDN verify (HTR_GDN_RANKK=1)
-  int    gdn_rankk_flush;   // Sprint 2I: Flush threshold P >= R_FLUSH (HTR_GDN_RANKK_FLUSH=12, max 16)
+  int    gdn_rankk_enabled;     // Sprint 2I: Zero-Backup Deferred-Flush Rank-K GDN verify (HTR_GDN_RANKK=1)
+  int    gdn_rankk_flush;       // Sprint 2I: B==1 flush threshold P >= R_FLUSH (HTR_GDN_RANKK_FLUSH, default 6)
+  int    gdn_rankk_flush_batch; // Q15.1: B>=2 multi-slot flush threshold (HTR_GDN_RANKK_FLUSH_BATCH, default 16)
   float* spec_bak_gdn_ssm;
   float* spec_bak_idx_raw;
   uint16_t* spec_bak_idx_comp; // [Q4_N_QSA][4][Q4_IDX_D]
@@ -10178,7 +10179,7 @@ static inline void q4_gdn_step_kv_ex(
   _mm512_store_ps(o_head +  96, o6); _mm512_store_ps(o_head + 112, o7);
 }
 
-#define Q4_GDN_REP_MAX 16
+#define Q4_GDN_REP_MAX 24
 
 typedef struct {
   float k[Q4_N_GDN][Q4_GDN_NV / 2][Q4_GDN_REP_MAX][Q4_GDN_D];
@@ -13160,12 +13161,13 @@ static void q4_photon_write_skip_kv_mode_a(
   const int win = M_c * Q4_PHOTON_C;
   const int SH = sk->skip_hidden;
 
+  #pragma omp parallel
   for (int tile_off = 0; tile_off < win; tile_off += Q4_PHOTON_SKIP_TILE) {
     int T_tile = win - tile_off;
     if (T_tile > Q4_PHOTON_SKIP_TILE) T_tile = Q4_PHOTON_SKIP_TILE;
 
     // 1. Causal-conv + chunk-diff + RMSNorm + per-slot norm_w & pos_bias -> uint8 activation
-    #pragma omp parallel for schedule(static)
+    #pragma omp for schedule(static)
     for (int lt = 0; lt < T_tile; ++lt) {
       const int t = win_tok0 + tile_off + lt;
       const int m = t >> 3;
@@ -13228,23 +13230,22 @@ static void q4_photon_write_skip_kv_mode_a(
       }
     }
 
-    // 2. W1 VNNI GEMM + fused SiLU -> quantize mid
-    q4_photon_vnni_gemm(ph->sc_xu8, ph->sc_xsc, T_tile, Q4_PHOTON_H,
-                        sk->w1_vnni, sk->w1_sc, sk->w1_sum, SH,
-                        ph->sc_mid, 1);
-    #pragma omp parallel for schedule(static)
+    // 2. W1 VNNI GEMM (Q15.2 8x48) + fused SiLU -> quantize mid
+    q4_photon_vnni_gemm_in_omp(ph->sc_xu8, ph->sc_xsc, T_tile, Q4_PHOTON_H,
+                               sk->w1_vnni, sk->w1_sc, sk->w1_sum, SH,
+                               ph->sc_mid, 1);
+    #pragma omp for schedule(static)
     for (int lt = 0; lt < T_tile; ++lt) {
       q4_photon_quant_row_u8(ph->sc_mid + (size_t)lt * SH, SH,
                              ph->sc_mu8 + (size_t)lt * SH, &ph->sc_msc[lt]);
     }
 
-    // 3. W2 VNNI GEMM -> skip_out[T_tile, 1152]
-    q4_photon_vnni_gemm(ph->sc_mu8, ph->sc_msc, T_tile, SH,
-                        sk->w2_vnni, sk->w2_sc, sk->w2_sum, Q4_PHOTON_SKIP_OUT,
-                        ph->sc_skip_out, 0);
+    // 3. W2 VNNI GEMM (Q15.2 8x48) -> skip_out[T_tile, 1152]
+    q4_photon_vnni_gemm_in_omp(ph->sc_mu8, ph->sc_msc, T_tile, SH,
+                               sk->w2_vnni, sk->w2_sc, sk->w2_sum, Q4_PHOTON_SKIP_OUT,
+                               ph->sc_skip_out, 0);
 
     // 4. Fuse causal-interpolated coarse (K_raw, V, IdxK_raw) + skip_out -> exact norm + exact RoPE + store!
-    #pragma omp parallel
     {
       #pragma omp for schedule(static) nowait
       for (int lt = 0; lt < T_tile; ++lt) {
@@ -18264,8 +18265,9 @@ q4_engine_t* q4_engine_create(
     const char* ev = getenv("HTR_GDN_DEF_REP");
     if (ev && *ev && atoi(ev) == 0) e->gdn_def_rep_enabled = 0;
   }
-  e->gdn_rankk_enabled = 1;
-  e->gdn_rankk_flush   = 6;
+  e->gdn_rankk_enabled     = 1;
+  e->gdn_rankk_flush       = 6;
+  e->gdn_rankk_flush_batch = 16;
   {
     const char* ev = getenv("HTR_GDN_RANKK");
     if (ev && *ev && atoi(ev) == 0) e->gdn_rankk_enabled = 0;
@@ -18273,8 +18275,15 @@ q4_engine_t* q4_engine_create(
     if (ef && *ef) {
       int fv = atoi(ef);
       if (fv < 1) fv = 1;
-      if (fv > 12) fv = 12;
+      if (fv > Q4_GDN_REP_MAX - 4) fv = Q4_GDN_REP_MAX - 4;
       e->gdn_rankk_flush = fv;
+    }
+    const char* eb = getenv("HTR_GDN_RANKK_FLUSH_BATCH");
+    if (eb && *eb) {
+      int fv = atoi(eb);
+      if (fv < 1) fv = 1;
+      if (fv > Q4_GDN_REP_MAX - 4) fv = Q4_GDN_REP_MAX - 4;
+      e->gdn_rankk_flush_batch = fv;
     }
   }
   e->snap_ssm_mode = 0; // Q3.2: Default FP32 bit-exact; opt-in HTR_SNAP_SSM_MODE=i16 (2x RAM, 93dB) or i8 (4x RAM)
@@ -25056,13 +25065,14 @@ static int q4_decode_batch_fused(
       sl0->gdn_zb_flushed = 0;
     }
   } else if (is_spec == 2) {
+    const int fl_thr = (ms_B_sl >= 2) ? e->gdn_rankk_flush_batch : e->gdn_rankk_flush;
     for (int s = 0; s < ms_B_sl; ++s) {
       q4_slot_t* sls = slots_b[e->mspec_off[s]];
       const int len_s = e->mspec_len[s];
       if (use_gdn_rankk && sls->gdn_rep) {
         if (sls->gdn_rep_n > 0 && !sls->gdn_rep_is_u) q4_gdn_flush_rep(e, sls);
         sls->gdn_zb_used = 1;
-        sls->gdn_zb_flushed = (sls->gdn_rep_n >= e->gdn_rankk_flush || sls->gdn_rep_n + len_s > Q4_GDN_REP_MAX) ? 1 : 0;
+        sls->gdn_zb_flushed = (sls->gdn_rep_n >= fl_thr || sls->gdn_rep_n + len_s > Q4_GDN_REP_MAX) ? 1 : 0;
       } else {
         if (sls->gdn_rep_n > 0 && sls->gdn_rep_is_u) q4_gdn_flush_rep(e, sls);
         sls->gdn_zb_used = 0;
