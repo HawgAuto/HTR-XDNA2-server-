@@ -7116,11 +7116,22 @@ static inline void q4_l2_fused_b128_impl(
   const __m512i vzero   = _mm512_setzero_si512();
   const size_t y_stride = 128 * sizeof(int32_t);
 
+  // Spec Q21.0: K5 k3_to_k5 lookahead prefetch + half=1 next-col prefetch + zero column-end overshoot (bit-exact!)
+  static int s_q21_l2_pf = -1;
+  if (__builtin_expect(s_q21_l2_pf < 0, 0)) {
+    const char* ev = getenv("HTR_Q21_L2_PF");
+    s_q21_l2_pf = (ev && *ev) ? (atoi(ev) != 0) : 1;
+  }
+  const int l2_pf = s_q21_l2_pf;
   for (int half = 0; half < 2; ++half) {
     int n64 = b128 * 2 + half;
     int np512 = n64 >> 3, col = n64 & 7;
     const uint8_t* p_col_np_k5 = is_k5 ? (slab + (size_t)(col * n_passes_512 + np512) * (size_t)k_tiles * 2560u) : NULL;
+    const uint8_t* p_next_col_k5 = (is_k5 && half == 0)
+        ? (slab + (size_t)(((b128 * 2 + 1) & 7) * n_passes_512 + ((b128 * 2 + 1) >> 3)) * (size_t)k_tiles * 2560u) : NULL;
     const uint8_t* p_cur = is_k5 ? NULL : (slab + (size_t)(col * n_passes_512 + np512) * (size_t)k_tiles * 1536u);
+    const uint8_t* p_next_col_k3 = (!is_k5 && half == 0)
+        ? (slab + (size_t)(((b128 * 2 + 1) & 7) * n_passes_512 + ((b128 * 2 + 1) >> 3)) * (size_t)k_tiles * 1536u) : NULL;
     const int32_t* wsum_p = wsum + n64 * 64;
     int32_t* y_half = y_loc + half * 64;
 
@@ -7139,15 +7150,30 @@ static inline void q4_l2_fused_b128_impl(
         const __m512i i1o = _mm512_load_si512((const void*)Q4_K5_IDX_1O);
         const __mmask64 klo16 = (__mmask64)0x3333333333333333ULL;
         for (int di = 0; di < n_kt; ++di) {
-          const uint8_t* p_kt = p_col_np_k5 + (size_t)k3_to_k5[io0 + di] * 2560u;
+          const int io_cur = io0 + di;
+          const uint8_t* p_kt = p_col_np_k5 + (size_t)k3_to_k5[io_cur] * 2560u;
+          const uint8_t* p_kt_next = (io_cur + 1 < k_tiles)
+              ? (p_col_np_k5 + (size_t)k3_to_k5[io_cur + 1] * 2560u)
+              : (p_next_col_k5 ? (p_next_col_k5 + (size_t)k3_to_k5[0] * 2560u) : NULL);
           for (int pi = 0; pi < 8; ++pi) {
             int nh = pi >> 2, kp = pi & 3;
             const uint8_t* p = p_kt + (size_t)pi * 320u;
-            _mm_prefetch((const char*)(p + 1280), _MM_HINT_T0);
-            _mm_prefetch((const char*)(p + 1344), _MM_HINT_T0);
-            _mm_prefetch((const char*)(p + 1408), _MM_HINT_T0);
-            _mm_prefetch((const char*)(p + 1472), _MM_HINT_T0);
-            _mm_prefetch((const char*)(p + 1536), _MM_HINT_T0);
+            if (l2_pf) {
+              const uint8_t* pf_base = (pi < 4) ? (p + 1280u) : (p_kt_next ? (p_kt_next + (size_t)(pi - 4) * 320u) : NULL);
+              if (pf_base) {
+                _mm_prefetch((const char*)(pf_base +   0), _MM_HINT_T0);
+                _mm_prefetch((const char*)(pf_base +  64), _MM_HINT_T0);
+                _mm_prefetch((const char*)(pf_base + 128), _MM_HINT_T0);
+                _mm_prefetch((const char*)(pf_base + 192), _MM_HINT_T0);
+                _mm_prefetch((const char*)(pf_base + 256), _MM_HINT_T0);
+              }
+            } else {
+              _mm_prefetch((const char*)(p + 1280), _MM_HINT_T0);
+              _mm_prefetch((const char*)(p + 1344), _MM_HINT_T0);
+              _mm_prefetch((const char*)(p + 1408), _MM_HINT_T0);
+              _mm_prefetch((const char*)(p + 1472), _MM_HINT_T0);
+              _mm_prefetch((const char*)(p + 1536), _MM_HINT_T0);
+            }
             for (int hi = 0; hi < 2; ++hi) {
               size_t k4_lo = (size_t)di * 16 + (size_t)(kp * 2 + hi) * 2;
               int8_t* dst_lo = w_loc + k4_lo * 256;
@@ -7165,12 +7191,22 @@ static inline void q4_l2_fused_b128_impl(
         }
       } else {
         for (int di = 0; di < n_kt; ++di) {
+          const int is_last_kt = (io0 + di == k_tiles - 1);
           for (int pi = 0; pi < 8; ++pi) {
             int nh = pi >> 2, kp = pi & 3;
             const uint8_t* p = p_cur + pi * 192;
-            _mm_prefetch((const char*)(p + 768), _MM_HINT_T0);
-            _mm_prefetch((const char*)(p + 832), _MM_HINT_T0);
-            _mm_prefetch((const char*)(p + 896), _MM_HINT_T0);
+            if (l2_pf && is_last_kt && pi >= 4) {
+              if (p_next_col_k3) {
+                const uint8_t* pf_base = p_next_col_k3 + (size_t)(pi - 4) * 192u;
+                _mm_prefetch((const char*)(pf_base +   0), _MM_HINT_T0);
+                _mm_prefetch((const char*)(pf_base +  64), _MM_HINT_T0);
+                _mm_prefetch((const char*)(pf_base + 128), _MM_HINT_T0);
+              }
+            } else {
+              _mm_prefetch((const char*)(p + 768), _MM_HINT_T0);
+              _mm_prefetch((const char*)(p + 832), _MM_HINT_T0);
+              _mm_prefetch((const char*)(p + 896), _MM_HINT_T0);
+            }
             for (int hi = 0; hi < 2; ++hi) {
               size_t k4_lo = (size_t)di * 16 + (size_t)(kp * 2 + hi) * 2;
               int8_t* dst_lo = w_loc + k4_lo * 256;
