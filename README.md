@@ -13,17 +13,19 @@ Your Radeon 8060S iGPU stays free for other work. The server sets `ROCR_VISIBLE_
 
 A 35B-parameter, 3B-active hybrid MoE (40 layers of gated-delta-net + sparse attention, 256 experts, top-8) with native multi-token-prediction speculative decoding, served entirely on the NPU + CPU in about **17–19 GiB** of host memory.
 
-| | Result (Spec X0–Q21, `main @ c8fb55c`) |
+| | Result (Specs X0–Q23, `main @ cf24c8b`) |
 |---|---|
-| Decode, 1 stream | **64–92 tok/s** (`91.6 tok/s` mean at OpenAI-default `T=0.7, top_p=1.0, top_k=0`; `71.4` greedy mean, up to `90` on code) |
-| Decode, 4 concurrent streams | **139.7 tok/s** mean (**148.7 tok/s** peak; ~35 tok/s per user) |
-| Decode, 8 concurrent streams | **192–203 tok/s** aggregate (native batched MTP-3 + `M=16` verify + paired-BF16 GDN) |
-| Prefill (exact 1×) | **1,450–1,770 tok/s** (1.2 s for 2K tokens, 11.3 s for 16K) |
-| Prefill (opt-in PHOTON v3, 16K) | **2,850–2,910 tok/s** (`5.55 s` multi-topic / `6.17 s` needle on `16K–17.6K`, **~1.95×** exact 1×, `--photon-adapter`) |
+| Decode, 1 stream (`MTP-3`) | **64–111 tok/s** (`111.3 tok/s` greedy code, `91.6 tok/s` OpenAI-default `T=0.7`, `71.4` 4-prompt greedy mean) |
+| Decode, 1 stream Deep-SAM (`M=48`, 100% lossless) | **242.8 tok/s** on code refactoring (`+30.4%` vs `K<=7`, **`306.2 peak tok/s`** at `M=48`, 0% overhead on creative prompts) |
+| Decode, 4 / 8 concurrent streams | **144.9 tok/s** (`B=4`) · **192–203 tok/s** (`B=8`, `193.4` at `T=0.7`) |
+| Decode, 12 / 16 concurrent streams *(Spec Q22)* | **217.0 tok/s** (`B=12`) · **222.6 tok/s** (`B=16` greedy; `214.2` at `T=0.7`, `188.2` E2E, all 16 streams running multi-slot MTP) |
+| NVMe Tier-2 Prefix Cache (`--kv-cache-dir`, 100% lossless) | **457.8× faster TTFT** across cold restarts (`11K` doc: `6,966 ms -> 15.2 ms`, `32/32` bit-exact; new question partial hit: `215.2 ms`, `32.4×`) |
+| Prefill (exact 1×) | **1,410–1,770 tok/s** (`1.2 s` @ 2K, `11.3 s` @ 16K, `47.6 s` @ 67K) |
+| Prefill (opt-in PHOTON v3 + `--photon-hops {0,1,2,3}`) | **2,850–2,910 tok/s** @ 16K (`hop1`); **3,323 tok/s** (`2.37×`) @ 32.6K zero-overlap 3-hop (`3/3` PASS); **4,193 tok/s** (`2.97×`) @ 67K (`hop3`) |
 | Host memory (PSS) | **17 GiB** idle, **19 GiB** active (`-50%` slot GDN RAM: `30 MiB/slot`, `-46%` snapshot RAM via paired-BF16 GDN) |
 | GPU use | none |
 
-Measured with the live OpenAI server (`serve-qwen4-8102.sh`) at 54 W sustained package power on AMD Strix Halo (zero GPU). Decode numbers move by roughly 5% between runs and more between prompts (speculative acceptance depends on the text). Full tables, optimization summary (Specs X0–Q21), method, and caveats are in **[docs/QWEN4.md](docs/QWEN4.md)**.
+Measured with the live OpenAI server (`serve-qwen4-8102.sh`) at 54 W sustained package power on AMD Strix Halo (zero GPU). Decode numbers move by roughly 5% between runs and more between prompts (speculative acceptance depends on the text). Full tables, optimization summary (Specs X0–Q23), method, and caveats are in **[docs/QWEN4.md](docs/QWEN4.md)**.
 
 ### PLE table: SSD or RAM, your choice
 
