@@ -13,15 +13,17 @@ Your Radeon 8060S iGPU stays free for other work. The server sets `ROCR_VISIBLE_
 
 A 35B-parameter, 3B-active hybrid MoE (40 layers of gated-delta-net + sparse attention, 256 experts, top-8) with native multi-token-prediction speculative decoding, served entirely on the NPU + CPU in about **17–19 GiB** of host memory.
 
-| | Result |
+| | Result (Spec X0–Q21, `main @ c8fb55c`) |
 |---|---|
-| Decode, 1 stream | **68–90 tok/s** (71 mean over 4 prompts at greedy; 90 on a code prompt) |
-| Decode, 4 concurrent streams | **127–132 tok/s** aggregate (about 32 tok/s per user) |
-| Prefill | **1,450–1,770 tok/s** (1.2 s for 2K tokens, 11.3 s for 16K) |
-| Host memory (PSS) | **17 GiB** idle, **19 GiB** after a few requests |
+| Decode, 1 stream | **64–92 tok/s** (`91.6 tok/s` mean at OpenAI-default `T=0.7, top_p=1.0, top_k=0`; `71.4` greedy mean, up to `90` on code) |
+| Decode, 4 concurrent streams | **139.7 tok/s** mean (**148.7 tok/s** peak; ~35 tok/s per user) |
+| Decode, 8 concurrent streams | **192–203 tok/s** aggregate (native batched MTP-3 + `M=16` verify + paired-BF16 GDN) |
+| Prefill (exact 1×) | **1,450–1,770 tok/s** (1.2 s for 2K tokens, 11.3 s for 16K) |
+| Prefill (opt-in PHOTON v3, 16K) | **2,850–2,910 tok/s** (`5.55 s` multi-topic / `6.17 s` needle on `16K–17.6K`, **~1.95×** exact 1×, `--photon-adapter`) |
+| Host memory (PSS) | **17 GiB** idle, **19 GiB** active (`-50%` slot GDN RAM: `30 MiB/slot`, `-46%` snapshot RAM via paired-BF16 GDN) |
 | GPU use | none |
 
-Measured with the live OpenAI server, launched with the default `serve-qwen4-8102.sh` settings, at greedy and at the model's recommended sampling (`temperature=1.0`, `top_p=0.95`, `top_k=20`), 54 W sustained package power, one machine. Decode numbers move by roughly 5% between runs and by much more between prompts (speculative acceptance depends on the text). Full tables, method and caveats are in **[docs/QWEN4.md](docs/QWEN4.md)**.
+Measured with the live OpenAI server (`serve-qwen4-8102.sh`) at 54 W sustained package power on AMD Strix Halo (zero GPU). Decode numbers move by roughly 5% between runs and more between prompts (speculative acceptance depends on the text). Full tables, optimization summary (Specs X0–Q21), method, and caveats are in **[docs/QWEN4.md](docs/QWEN4.md)**.
 
 ### PLE table: SSD or RAM, your choice
 
@@ -74,13 +76,15 @@ bash scripts/build_qwen4.sh
 # Download the checkpoint
 hf download hstolte/Qwen4-35B-A3B-HTR-SO4 --local-dir models/Qwen4-35B-A3B-HTR-SO4
 
-# Optional: make the 4-bit PLE table (writes ple_lm4/ inside the model directory)
-python3 scripts/q4_ple_lm4_convert.py models/Qwen4-35B-A3B-HTR-SO4
+# Note: ple_lm4/ (9.54 GiB 4-bit PLE) and photon_qwen4_adapter_v3.hfp (112 MiB) are bundled in the HF repo.
+# To rebuild ple_lm4/ from ple_bf16_*.bin manually:
+#   python3 scripts/q4_ple_lm4_convert.py models/Qwen4-35B-A3B-HTR-SO4
 
 # Serve (port 8102)
 MODEL_DIR="$PWD/models/Qwen4-35B-A3B-HTR-SO4" bash scripts/serve-qwen4-8102.sh
-# Extra flags pass straight through, e.g. keep the PLE table in RAM:
+# Extra flags pass straight through, e.g. keep PLE in RAM or enable opt-in PHOTON v3 long-context prefill:
 #   MODEL_DIR=... bash scripts/serve-qwen4-8102.sh --ple-storage ram
+#   MODEL_DIR=... bash scripts/serve-qwen4-8102.sh --max-seq 32768 --photon-adapter "$PWD/models/Qwen4-35B-A3B-HTR-SO4/photon_qwen4_adapter_v3.hfp"
 ```
 
 ```bash
@@ -103,7 +107,7 @@ Other models start with their own launch commands; see [docs/OTHER_MODELS.md](do
 | Path | Contents |
 |---|---|
 | `src/qwen4_server.py`, `src/qwen4_runner.py` | Qwen4 OpenAI server and model runner |
-| `src/qwen4_so4_engine.c`, `src/qwen4_ple_ssd.c` | Qwen4 native engine and PLE (SSD / RAM) library |
+| `src/qwen4_so4_engine.c`, `src/qwen4_photon.h`, `src/qwen4_ple_ssd.c` | Qwen4 native engine, opt-in PHOTON v3 prefill accelerator, and PLE (SSD / RAM) library |
 | `src/quantize_qwen4_so4.py`, `src/quantize_qwen4_mtp_so4.py` | Qwen4 quantizers |
 | `src/inkling2_*`, `src/lfm3_so4_engine.c`, `src/engine_scheduler.py`, `src/omni_runtime.py`, `src/d1_decision_runtime.py` | Inkling-2 and LFM3 / d1 engines, scheduler, multimodal and Decisions API runtimes |
 | `src/xdna_hal.c` | Native XDNA2 hardware layer |

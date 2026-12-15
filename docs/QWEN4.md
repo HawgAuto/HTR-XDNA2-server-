@@ -62,7 +62,31 @@ Time to first token is about 140–175 ms for these short prompts at `B=1`, abou
 
 Run-to-run variation is about 5% for the same configuration, and larger for single prompts. Treat differences below that as noise.
 
-### Decode, engine step time
+### Decode & Long-Context Prefill — Specs X0–Q21 (`main @ c8fb55c`, Dec 12–14)
+
+Following 28 optimization commits across **Specs X0–Q21** (16-core AVX-512 full-vocab sampler & Leviathan verifier, native `B=2..8` single-pass batched MTP drafting, `M=16` verify cap, Layer-Outer `chunk_prefill_size=1024`, `0-TV` CED-MoE inside MTP, shared-KV multi-token QSA, BLAKE3-128 `PrefixRingCache`, native paired-BF16 GDN state `S` with Weyl dithering, K5 `k3_to_k5` lookahead prefetch, and opt-in Zen 5 AVX-512 **PHOTON v3** + **PHOTON-DSA**):
+
+| Workload (Warm 54 W, Live HTTP, `PREFIX_CACHE_MB=0`) | Measured Result | Notes |
+|---|---:|---|
+| **`B=1` OpenAI-default (`T=0.7, top_p=1.0, top_k=0`)** | **`91.63 tok/s`** E2E (`+23.4%`) | Spec Q9.0 16-core AVX-512 full-vocab sampler (`74.2×` faster than Python; `B=2` = **`111.25 tok/s`**, `+24.5%`) |
+| **`B=4` Concurrent Decode (`MTP-3`, 128 tok)** | **`139.66 tok/s`** mean (**`148.70`** peak) | Spec Q11–Q21 (`M=16` verify + paired-BF16 GDN + K5 lookahead PF) |
+| **`B=8` Concurrent Decode (`MTP-3`, 128 tok)** | **`192.1–198.1 tok/s`** mean (**`203.39`** peak) | Spec Q18 single-pass batched MTP + Spec Q19 paired-BF16 GDN (`+9.78%` on `B=8`) + Spec Q21 K5 PF |
+| **Concurrent Prefill + Active Decode (`6K` prompt)** | **`1.28 s`** short TTFT (`3.11×` faster) | Spec Q3.2b + Q8.0 Layer-Outer `chunk_prefill_size=1024` (`+21.6%` concurrent prefill) |
+| **`16K` Long-Context Prefill (PHOTON v3, opt-in)** | **`5.55 s` (`2,909 tok/s`)** multi-topic · **`6.17 s` (`2,847 tok/s`)** needle | `--photon-adapter photon_qwen4_adapter_v3.hfp` (`112.46 MiB`, `C=8`), Spec Q6/Q14/Q15/Q17 Layer-Outer PHOTON-DSA; **`~1.95×`** vs exact 1× (`11.3 s`), 4/4 needle recall PASS |
+| **GDN State & Prefix Snapshot RAM** | **`30 MiB/slot`** (`-50%`) · **`36.86 MiB`** snapshot (`-46%`) | Spec Q19 native paired-BF16 GDN state (`-240 MiB` at `B=8`, `0.000e+00` bit-exact snapshot restore, `KL = 0.000048` on 10K) |
+
+### Decode, engine step time (Spec Q21.0, `main @ c8fb55c`)
+
+Direct engine timings (warm 54 W sustained, `lm4` PLE, zero spec variance) comparing Dec 10 baseline vs Spec Q21.0:
+
+| Config | Dec 10 (ms/step) | Spec Q21.0 (ms/step) | Notes |
+|---|---:|---:|---|
+| `B=1`, spec verify `M=4` | `44.70` | **`36.96`** (`30.95` warm steady) | `-17.3%` step time (`-27.8%` GDN SSM) |
+| `B=8`, non-spec `M=8` | — | **`47.88`** (`43.68` Q19 steady) | `-32.5%` GDN SSM + K5 lookahead PF (`+2.0%..+3.1%`) |
+| `B=4`, mspec `M=16` (was `M=12`) | `67.54` (`M=12`) | **`68.35`** (`M=16`) | +33% more tokens verified per step |
+| `B=8`, mspec `M=16` | — | **`69.36`** | Full 8-stream multi-slot speculation |
+
+### Decode, earlier baseline engine step time (Dec 10)
 
 Direct engine timings (no HTTP, PLE table mapped into memory), in milliseconds per verify step with speculative decoding on. These are step times, not token rates; tokens per step depend on acceptance.
 
@@ -97,7 +121,7 @@ Qwen4 looks up a per-layer embedding row for each token. The table is large, so 
 | `fp8g` (FP8, grouped) | 19.07 GiB | `ple_fp8g/` | `python3 scripts/q4_ple_fp8g_convert.py --model-dir <model_dir> --out-dir <model_dir>/ple_fp8g` |
 | `bf16` | 38.15 GiB | `ple_bf16_*.bin` (shipped in the checkpoint) | n/a |
 
-The published Hugging Face checkpoint ships the BF16 table only. Run the converter once to create `ple_lm4/` (about 30 s).
+The published Hugging Face checkpoint (`hstolte/Qwen4-35B-A3B-HTR-SO4`) now ships **both** `ple_bf16_*.bin` and pre-converted `ple_lm4/` (`9.54 GiB`), plus the opt-in `photon_qwen4_adapter_v3.hfp` (`112.46 MiB`). You can still rebuild `ple_lm4/` from `ple_bf16_*.bin` in ~30 s using `scripts/q4_ple_lm4_convert.py`.
 
 Accuracy of `lm4` against the BF16 table: signal-to-quantization-noise 20.1 dB, cosine similarity 0.995. On a 3-prompt, 120-token greedy check, `lm4` produced the same tokens as `fp8g` (120 of 120, KL divergence 0.000). We have not re-run a full perplexity evaluation on the current checkpoint.
 
@@ -141,11 +165,15 @@ Of the idle PSS, about 12.6 GiB is NPU-shared weight memory and 4 GiB is anonymo
 | `--no-spec`, `--no-mspec`, `--no-mtp` | off | Disable speculative decoding, multi-slot speculation, or MTP drafting. |
 | `--default-thinking`, `--reasoning-effort {xhigh,high,low,off}` | off | Turn on Qwen4 thinking mode by default. |
 | `--no-vision`, `--preload-vision` | lazy | Control the vision encoder. |
-| `--chunk-prefill-size` | 512 | Prefill chunk size while other streams are decoding (0 disables). |
+| `--chunk-prefill-size` | 1024 | Layer-Outer macro-chunk prefill size while other streams are decoding (0 disables). |
+| `--think-budget` | 0 | Max `<think>` tokens (`0` = auto capped half, `>0` = explicit cap with clean `</think>` close, `-1` = disabled). |
+| `--photon-adapter` | off | Opt-in path to `photon_qwen4_adapter_v3.hfp` (`112 MiB`) for `~1.95×` faster long-context prefill (`PHOTON v3` Mode-A + `PHOTON-DSA`). |
+| `--photon-min-len`, `--photon-dsa-budget` | 8192 / 2048 | Activation length and exact-1× island refresh budget for PHOTON v3 prefill. |
+| `--dfly2-path` | off | Optional path to Zen 5 AVX-512 DFly2 `.hfd` drafter (`0 B` draft KV, replaces MTP-3). |
 
 For a lean co-resident sidecar next to a large GPU model, lower `--max-seq`, `--max-batch`, `--prefix-cache-mb` and `--ple-cache-mb`. We have not re-measured memory for those profiles on this revision, so we do not quote figures for them.
 
-CPU threading is set by the serve script (`OMP_NUM_THREADS=16`, `OMP_PROC_BIND=close`, `OMP_PLACES=cores`, `GOMP_SPINCOUNT=300000`); lowering the spin count gives a cooler, quieter machine when sharing it with a busy GPU model.
+CPU threading is set by the serve script (`OMP_NUM_THREADS=16`, `OMP_PROC_BIND=close`, `OMP_PLACES=cores`, `GOMP_SPINCOUNT=10000`); lowering the spin count gives a cooler, quieter machine when sharing it with a busy GPU model.
 
 ---
 
@@ -171,6 +199,6 @@ Set `BENCH_TEMPS` (comma-separated, default `0.0,1.0`) to change the temperature
 
 - One machine, one run per configuration, a single set of four prompts, 160-token outputs. Short prompts make time-to-first-token small; long prompts behave differently.
 - Speculative acceptance, and therefore decode speed, depends on the text. Do not expect 90 tok/s on every request.
-- The measured checkpoint (`v4cal-K5bb`, per-layer MoE files and `ple_lm4/`) reports the same format and calibration as the Hugging Face release, but the Hugging Face copy stores MoE weights in 4 shard files and has no `ple_lm4/` directory. The server code handles both MoE layouts; we only ran the measurements above on the per-layer layout.
+- The measured checkpoint (`v4cal-K5bb`, per-layer MoE files and `ple_lm4/`) uses the same format and calibration as the Hugging Face release (which now includes `ple_lm4/` and `photon_qwen4_adapter_v3.hfp`, and stores MoE weights in 4 shard files). The server code handles both MoE layouts; we only ran the measurements above on the per-layer layout.
 - Quality evaluation (perplexity, benchmarks) has not been re-run on the current checkpoint and PLE format, so no quality figures are quoted here.
 - Long-context decode (above 16K tokens) and prefix-cache hit behavior were not part of this measurement round.
