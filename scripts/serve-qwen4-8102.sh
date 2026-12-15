@@ -24,4 +24,7 @@ exec python3 -u "$ROOT_DIR/src/qwen4_server.py" \
   --ple-cache-mb "${PLE_CACHE_MB:-2048}" \
   --prefix-cache-mb "${PREFIX_CACHE_MB:-3072}" \
   --lm-mode "${LM_MODE:-2}" \
+  --kv-cache-dir "${KV_CACHE_DIR:-}" \
+  --kv-cache-gb "${KV_CACHE_GB:-16.0}" \
+  --photon-hops "${PHOTON_HOPS:-1}" \
   "$@"

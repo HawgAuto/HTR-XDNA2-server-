@@ -46,7 +46,7 @@ import numpy as np
 from pydantic import BaseModel, ConfigDict
 import uvicorn
 
-from qwen4_runner import Q4_MAX_SLOTS, BoundedSAM, DualSAMDrafter, NgramIndex, Qwen4NpuModel, draft_ngram_tokens, make_suffix_drafter, sample_token
+from qwen4_runner import Q4_MAX_SLOTS, Q4_MAX_VERIFY_M, BoundedSAM, DualSAMDrafter, NgramIndex, Qwen4NpuModel, draft_ngram_tokens, make_suffix_drafter, sample_token
 from qwen4_vision import (
     DEFAULT_MAX_PIXELS,
     DEFAULT_MIN_PIXELS,
@@ -170,6 +170,9 @@ class Qwen4Scheduler:
         photon_adapter: str | None = None,
         photon_min_len: int = 8192,
         photon_dsa_budget: int = 2048,
+        photon_hops: int = 1,
+        kv_cache_dir: str | None = None,
+        kv_cache_gb: float = 16.0,
     ):
         self.model_dir = model_dir
         self.repo_root = repo_root
@@ -180,7 +183,7 @@ class Qwen4Scheduler:
         self.prefix_cache_bytes = prefix_cache_bytes
         self.spec_enable = bool(spec_enable)
         self.mspec_enable = bool(mspec_enable) and bool(spec_enable)
-        self._sam_ring = BoundedSAM(max_toks=8192) if os.environ.get("HTR_SAM_RING", "1").strip() != "0" else None
+        self._sam_ring = BoundedSAM(max_toks=131072) if os.environ.get("HTR_SAM_RING", "1").strip() != "0" else None
         self.mtp_enable = bool(mtp_enable)
         self.mtp_k = max(0, min(int(mtp_k), 7))
         self.mtp_min_margin = float(mtp_min_margin)
@@ -190,6 +193,9 @@ class Qwen4Scheduler:
         self.photon_adapter = (photon_adapter or '').strip() or None
         self.photon_min_len = int(photon_min_len)
         self.photon_dsa_budget = int(photon_dsa_budget)
+        self.photon_hops = max(0, min(3, int(photon_hops)))
+        self.kv_cache_dir = kv_cache_dir or None
+        self.kv_cache_gb = float(kv_cache_gb)
         self._think_close_id: int = -1
         self._think_forced_short: list[int] = []
         self._think_forced_long: list[int] = []
@@ -851,7 +857,7 @@ class Qwen4Scheduler:
                 ngram_d = req.ngram_idx.draft(
                     req.seen_ids,
                     stop_ids=self.model.protocol.stop_ids,
-                    max_draft=min(7, rem_toks - 1),
+                    max_draft=min(Q4_MAX_VERIFY_M - 1, rem_toks - 1),
                     min_n=4 if use_mtp else 3,
                 ) if rem_toks >= 3 else []
                 emitted: list[int] | None = None
@@ -917,7 +923,7 @@ class Qwen4Scheduler:
         any_need_logits = any(r.need_logits for r in self._active)
 
         # Concurrent Multi-Slot Speculative Decoding with Per-Slot Ragged M<=12 Water-Filling!
-        if 2 <= B <= 8 and self.mspec_enable:
+        if 2 <= B <= Q4_MAX_SLOTS and self.mspec_enable:
             rooms = [
                 min(
                     r.max_tokens - r.emitted,
@@ -929,7 +935,7 @@ class Qwen4Scheduler:
             if max(rooms) >= 2:
                 use_mtp = self.mtp_enable and self.model.mtp_enabled and self.mtp_k > 0
                 # Per-slot asymmetric K_s cap within M<=12 water-filling budget (e.g. B=4 -> K_s<=6, sum(1+K_s)<=12!)
-                k_lim_b = min(self.mtp_k, 5 if B == 2 else (16 - B)) if use_mtp else min(3 if B == 2 else 1, 16 - B)
+                k_lim_b = min(self.mtp_k, 5 if B == 2 else max(1, Q4_MAX_VERIFY_M - B)) if use_mtp else min(3 if B == 2 else 2, max(1, Q4_MAX_VERIFY_M - B))
                 max_k_slots = [max(0, min(k_lim_b, rm - 1)) for rm in rooms]
                 k_mspec = max(max_k_slots)
                 mm_mspec = self.mtp_min_margin if (k_mspec >= 2 and use_mtp) else 0.0
@@ -1023,6 +1029,9 @@ class Qwen4Scheduler:
                 photon_adapter=self.photon_adapter,
                 photon_min_len=self.photon_min_len,
                 photon_dsa_budget=self.photon_dsa_budget,
+                photon_hops=self.photon_hops,
+                kv_cache_dir=self.kv_cache_dir,
+                kv_cache_gb=self.kv_cache_gb,
             )
         except BaseException as exc:
             self._init_error = exc
@@ -1173,6 +1182,9 @@ def create_app(args: argparse.Namespace) -> FastAPI:
             photon_adapter=(getattr(args, "photon_adapter", "") or None),
             photon_min_len=int(getattr(args, "photon_min_len", 8192)),
             photon_dsa_budget=int(getattr(args, "photon_dsa_budget", 2048)),
+            photon_hops=int(getattr(args, "photon_hops", 1)),
+            kv_cache_dir=(getattr(args, "kv_cache_dir", "") or None),
+            kv_cache_gb=float(getattr(args, "kv_cache_gb", 16.0)),
         )
         await asyncio.to_thread(sched.wait_ready)
         if vision_enc is not None and getattr(args, "preload_vision", False):
@@ -1565,6 +1577,8 @@ def main() -> None:
     ap.add_argument("--ple-storage", choices=["ssd", "ram"], default="ssd", help="Keep PLE on NVMe SSD (default) or load into UMA RAM")
     ap.add_argument("--ple-format", choices=["auto", "lm4", "fp8g", "bf16"], default="auto", help="PLE table format (auto prefers 4-bit lm4)")
     ap.add_argument("--prefix-cache-mb", type=int, default=3072)
+    ap.add_argument("--kv-cache-dir", type=str, default=os.environ.get("HTR_Q4_KV_CACHE_DIR", ""), help="Optional NVMe Tier-2 persistent prefix snapshot cache directory (.q4snap)")
+    ap.add_argument("--kv-cache-gb", type=float, default=float(os.environ.get("HTR_Q4_KV_CACHE_GB", "16.0")), help="Max NVMe Tier-2 prefix cache size in GiB (default 16.0)")
     ap.add_argument("--moe-dec-mode", type=int, default=0)
     ap.add_argument("--lm-mode", type=int, default=2)
     ap.add_argument("--no-spec", action="store_true", help="Disable speculative decoding")
@@ -1580,6 +1594,7 @@ def main() -> None:
     ap.add_argument("--photon-adapter", type=str, default=os.environ.get("HTR_PHOTON_ADAPTER", ""), help="Optional path to PHOTON v3 .hfp adapter for long-context Mode-A + PHOTON-DSA prefill")
     ap.add_argument("--photon-min-len", type=int, default=int(os.environ.get("HTR_PHOTON_MIN_LEN", "8192")), help="Minimum prompt token count to activate PHOTON v3 prefill (default 8192)")
     ap.add_argument("--photon-dsa-budget", type=int, default=int(os.environ.get("HTR_PHOTON_DSA_BUDGET", "2048")), help="PHOTON-DSA exact 1x refresh token budget (default 2048, 0 disables DSA)")
+    ap.add_argument("--photon-hops", type=int, choices=[0, 1, 2, 3], default=int(os.environ.get("HTR_PHOTON_HOPS", "1")), help="PHOTON-DSA demand-paged retrieval hops: 0=pure Mode-A, 1=single-hop (default), 2/3=multi-hop bridge+QSA semantic")
     ap.add_argument("--vision-weights", default=None, help="Optional path to vision_bf16.safetensors (auto-detected in --model-dir)")
     ap.add_argument("--vision-min-pixels", type=int, default=DEFAULT_MIN_PIXELS, help="Minimum image pixels for Qwen4 vision smart_resize")
     ap.add_argument("--vision-max-pixels", type=int, default=DEFAULT_MAX_PIXELS, help="Maximum image pixels for Qwen4 vision smart_resize (default 1024x1024 = 1024 tokens)")

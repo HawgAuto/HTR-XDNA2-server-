@@ -671,7 +671,7 @@ static inline uint64_t q4_ph_pack_bi(int64_t a, int64_t b) {
   return ((uint64_t)(uint32_t)a << 32) | (uint64_t)(uint32_t)b;
 }
 
-static int q4_photon_dsa_select_islands(
+static int q4_photon_dsa_select_islands_ex(
     const int64_t* full_tokens,
     int total_len,
     int comp_start,
@@ -680,7 +680,8 @@ static int q4_photon_dsa_select_islands(
     int halo_toks,
     q4_photon_island_t* out_islands,
     int max_islands,
-    int* out_total_sel_toks
+    int* out_total_sel_toks,
+    uint8_t* tile_exact_io
 ) {
   if (out_total_sel_toks) *out_total_sel_toks = 0;
   const int n_tiles = N_mid / 48;
@@ -947,10 +948,384 @@ static int q4_photon_dsa_select_islands(
       n_isl++;
     }
   }
+  if (tile_exact_io) {
+    for (int ti = 0; ti < n_tiles; ++ti) {
+      if (tile_sel[ti]) tile_exact_io[ti] = 1u;
+    }
+  }
   if (out_total_sel_toks) *out_total_sel_toks = used_tiles * 48;
 
   q4_ph_ht_free(&u_ht); q4_ph_ht_free(&b_ht);
   free(u_sal); free(b_sal); free(segs);
+  free(df_u); free(df_b); free(seen_u); free(seen_b);
+  free(seg_u_off); free(seg_b_off); free(post_u); free(post_b);
+  free(rem_u); free(rem_b); free(seg_done); free(tile_sel);
+  return n_isl;
+}
+
+static int q4_photon_dsa_select_islands(
+    const int64_t* full_tokens,
+    int total_len,
+    int comp_start,
+    int N_mid,
+    int budget_toks,
+    int halo_toks,
+    q4_photon_island_t* out_islands,
+    int max_islands,
+    int* out_total_sel_toks
+) {
+  return q4_photon_dsa_select_islands_ex(
+      full_tokens, total_len, comp_start, N_mid, budget_toks, halo_toks,
+      out_islands, max_islands, out_total_sel_toks, NULL);
+}
+
+// =========================================================================
+// Spec Q23.0: Demand-Paged Multi-Hop Delta-Island Selector (Hop 2 / Hop 3)
+// Dual-Signal:
+//   (A) Bridge-Entity IDF^2 Chain Expansion from Hop-(h-1) exact islands
+//       (suppressing original tail terms & boilerplate, boosting rare df<=4 bigrams!)
+//   (B) Contrastive Native-QSA idx_comp_k Semantic Probe on Position-Invariant
+//       non-RoPE dims [64..127] across all 10 QSA layers (< 2 ms AVX-512, 0 neural passes!)
+// Strictly selects ONLY unselected (!tile_exact_io[t]) delta tiles!
+// =========================================================================
+static int q4_photon_dsa_select_next_hop(
+    const int64_t* full_tokens,
+    int total_len,
+    int comp_start,
+    int N_mid,
+    int start_seq0,
+    const q4_photon_island_t* prev_islands,
+    int n_prev_isl,
+    uint8_t* tile_exact_io,
+    const uint16_t* idx_comp_k,
+    size_t comp_slot_stride,
+    int budget_toks,
+    int halo_toks,
+    q4_photon_island_t* out_islands,
+    int max_islands,
+    int* out_total_sel_toks
+) {
+  if (out_total_sel_toks) *out_total_sel_toks = 0;
+  const int n_tiles = N_mid / 48;
+  const int budget_tiles = budget_toks / 48;
+  if (n_tiles <= 0 || budget_tiles <= 0 || max_islands <= 0 || n_prev_isl <= 0 || !tile_exact_io) return 0;
+
+  const int tail_start = comp_start + N_mid;
+  const int tail_len   = total_len - tail_start;
+
+  // 1. Build segment partition over N_mid (fixed 2-tile / 96-token segments for crisp multi-hop precision)
+  const int SEG_TILES = 2;
+  const int S = (n_tiles + SEG_TILES - 1) / SEG_TILES;
+  q4_ph_seg_t* segs = (q4_ph_seg_t*)malloc((size_t)(S + 1) * sizeof(q4_ph_seg_t));
+  uint8_t* seg_exact = (uint8_t*)calloc((size_t)S, 1);
+  int n_unselected_segs = 0;
+  for (int s = 0; s < S; ++s) {
+    int lo = s * SEG_TILES;
+    int hi = lo + SEG_TILES;
+    if (hi > n_tiles) hi = n_tiles;
+    segs[s].t_lo = lo;
+    segs[s].t_hi = hi;
+    int all_ex = 1;
+    for (int t = lo; t < hi; ++t) if (!tile_exact_io[t]) { all_ex = 0; break; }
+    seg_exact[s] = (uint8_t)all_ex;
+    if (!all_ex) n_unselected_segs++;
+  }
+  if (n_unselected_segs == 0) { free(segs); free(seg_exact); return 0; }
+
+  // 2. Build exclusion set from original tail query so Hop 2/3 strictly chase NEW bridge links!
+  q4_ph_ht_t tail_u;
+  q4_ph_ht_init(&tail_u, 1024);
+  if (tail_len > 0) {
+    int q_win = tail_len > 512 ? 512 : tail_len;
+    const int64_t* q_ptr = full_tokens + (total_len - q_win);
+    for (int i = 0; i < q_win; ++i) {
+      int is_new = 0;
+      q4_ph_ht_get_or_put(&tail_u, (uint64_t)q_ptr[i], tail_u.cnt, &is_new);
+    }
+  }
+
+  // 3. Extract bridge unigrams & bigrams from Hop-(h-1) body tokens (skipping halo!)
+  int prev_body_toks = 0;
+  for (int ii = 0; ii < n_prev_isl; ++ii) {
+    int bl = prev_islands[ii].total_len - prev_islands[ii].halo_len;
+    if (bl > 0) prev_body_toks += bl;
+  }
+  q4_ph_ht_t bu_ht, bb_ht;
+  q4_ph_ht_init(&bu_ht, (prev_body_toks * 2 > 512) ? (prev_body_toks * 2) : 512);
+  q4_ph_ht_init(&bb_ht, (prev_body_toks * 2 > 512) ? (prev_body_toks * 2) : 512);
+  for (int ii = 0; ii < n_prev_isl; ++ii) {
+    int p0 = prev_islands[ii].start_pos + prev_islands[ii].halo_len;
+    int p1 = prev_islands[ii].start_pos + prev_islands[ii].total_len;
+    if (p0 < comp_start) p0 = comp_start;
+    if (p1 > comp_start + N_mid) p1 = comp_start + N_mid;
+    for (int p = p0; p < p1; ++p) {
+      int64_t tok = full_tokens[p];
+      if (tok >= 151640) continue; // skip special control tokens
+      int in_tail = (q4_ph_ht_find(&tail_u, (uint64_t)tok) >= 0);
+      if (!in_tail) {
+        int is_new = 0;
+        q4_ph_ht_get_or_put(&bu_ht, (uint64_t)tok, bu_ht.cnt, &is_new);
+      }
+      if (p + 1 < p1 && full_tokens[p + 1] < 151640) {
+        int nxt_in_tail = (q4_ph_ht_find(&tail_u, (uint64_t)full_tokens[p + 1]) >= 0);
+        if (!in_tail || !nxt_in_tail) {
+          int is_new = 0;
+          q4_ph_ht_get_or_put(&bb_ht, q4_ph_pack_bi(tok, full_tokens[p + 1]), bb_ht.cnt, &is_new);
+        }
+      }
+    }
+  }
+  q4_ph_ht_free(&tail_u);
+
+  const int QU = bu_ht.cnt, QB = bb_ht.cnt;
+  int* df_u = (int*)calloc((size_t)(QU > 0 ? QU : 1), sizeof(int));
+  int* df_b = (int*)calloc((size_t)(QB > 0 ? QB : 1), sizeof(int));
+  int* seen_u = (int*)malloc((size_t)(QU > 0 ? QU : 1) * sizeof(int));
+  int* seen_b = (int*)malloc((size_t)(QB > 0 ? QB : 1) * sizeof(int));
+  for (int i = 0; i < QU; ++i) seen_u[i] = -1;
+  for (int i = 0; i < QB; ++i) seen_b[i] = -1;
+
+  int* seg_u_off = (int*)malloc((size_t)(S + 1) * sizeof(int));
+  int* seg_b_off = (int*)malloc((size_t)(S + 1) * sizeof(int));
+  int post_cap_u = S * 16 + 256, post_cap_b = S * 16 + 256;
+  int* post_u = (int*)malloc((size_t)post_cap_u * sizeof(int));
+  int* post_b = (int*)malloc((size_t)post_cap_b * sizeof(int));
+  int pu_len = 0, pb_len = 0;
+
+  for (int s = 0; s < S; ++s) {
+    seg_u_off[s] = pu_len;
+    seg_b_off[s] = pb_len;
+    int p0 = comp_start + segs[s].t_lo * 48;
+    int p1 = comp_start + segs[s].t_hi * 48;
+    for (int p = p0; p < p1; ++p) {
+      if (QU > 0) {
+        int qi = q4_ph_ht_find(&bu_ht, (uint64_t)full_tokens[p]);
+        if (qi >= 0 && seen_u[qi] != s) {
+          seen_u[qi] = s; df_u[qi]++;
+          if (!seg_exact[s]) {
+            if (pu_len == post_cap_u) { post_cap_u *= 2; post_u = (int*)realloc(post_u, (size_t)post_cap_u * sizeof(int)); }
+            post_u[pu_len++] = qi;
+          }
+        }
+      }
+      if (p + 1 < p1 && QB > 0) {
+        int bi = q4_ph_ht_find(&bb_ht, q4_ph_pack_bi(full_tokens[p], full_tokens[p + 1]));
+        if (bi >= 0 && seen_b[bi] != s) {
+          seen_b[bi] = s; df_b[bi]++;
+          if (!seg_exact[s]) {
+            if (pb_len == post_cap_b) { post_cap_b *= 2; post_b = (int*)realloc(post_b, (size_t)post_cap_b * sizeof(int)); }
+            post_b[pb_len++] = bi;
+          }
+        }
+      }
+    }
+  }
+  seg_u_off[S] = pu_len;
+  seg_b_off[S] = pb_len;
+
+  // Rare bridge IDF^2 weights (df <= max_bridge_df; huge boost for df <= 4 rare bridge entities!)
+  float* rem_u = (float*)calloc((size_t)(QU > 0 ? QU : 1), sizeof(float));
+  float* rem_b = (float*)calloc((size_t)(QB > 0 ? QB : 1), sizeof(float));
+  const float s1 = (float)S + 1.0f;
+  int max_bdf = (int)(0.18f * (float)S);
+  if (max_bdf < 4) max_bdf = 4;
+  double total_qw = 0.0;
+  for (int i = 0; i < QU; ++i) {
+    if (df_u[i] >= 2 && df_u[i] <= max_bdf) {
+      float v = logf(s1 / ((float)df_u[i] + 0.5f));
+      float boost = (df_u[i] <= 4) ? 4.0f : 1.0f;
+      rem_u[i] = v * v * boost;
+      total_qw += rem_u[i];
+    }
+  }
+  for (int i = 0; i < QB; ++i) {
+    if (df_b[i] >= 2 && df_b[i] <= max_bdf) {
+      float v = logf(s1 / ((float)df_b[i] + 0.5f));
+      float boost = (df_b[i] <= 4) ? 5.0f : 1.5f;
+      rem_b[i] = 3.0f * v * v * boost;
+      total_qw += rem_b[i];
+    }
+  }
+
+  // 4. Signal B: Contrastive Native-QSA idx_comp_k Semantic Probe (position-invariant dims 64..127!)
+  float* sem_seg = (float*)calloc((size_t)S, sizeof(float));
+  if (idx_comp_k && comp_slot_stride > 0) {
+    const int blk_start = (start_seq0 + comp_start) / 4;
+    const int n_blks_mid = N_mid / 4;
+    float mu_bg[Q4_PHOTON_NQSA][64] __attribute__((aligned(64)));
+    float probe[Q4_PHOTON_NQSA][64] __attribute__((aligned(64)));
+    memset(mu_bg, 0, sizeof(mu_bg));
+    memset(probe, 0, sizeof(probe));
+
+    // Compute document background mean & contrastive Hop-(h-1) island probe per QSA layer
+    #pragma omp parallel for schedule(static)
+    for (int qi = 0; qi < Q4_PHOTON_NQSA; ++qi) {
+      const uint16_t* ck_layer = idx_comp_k + (size_t)qi * comp_slot_stride;
+      float bg[64] = {0};
+      int step = (n_blks_mid > 2048) ? (n_blks_mid / 2048) : 1;
+      int cnt_bg = 0;
+      for (int bi = 0; bi < n_blks_mid; bi += step) {
+        const uint16_t* v16 = ck_layer + (size_t)(blk_start + bi) * 128 + 64;
+        for (int d = 0; d < 64; d += 16) {
+          __m512 f = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(v16 + d)));
+          _mm512_storeu_ps(bg + d, _mm512_add_ps(_mm512_loadu_ps(bg + d), f));
+        }
+        cnt_bg++;
+      }
+      float inv_bg = (cnt_bg > 0) ? (1.0f / (float)cnt_bg) : 1.0f;
+      for (int d = 0; d < 64; ++d) mu_bg[qi][d] = bg[d] * inv_bg;
+
+      float src_m[64] = {0};
+      int cnt_src = 0;
+      for (int ii = 0; ii < n_prev_isl; ++ii) {
+        int b0 = (start_seq0 + prev_islands[ii].start_pos + prev_islands[ii].halo_len) / 4;
+        int b1 = (start_seq0 + prev_islands[ii].start_pos + prev_islands[ii].total_len) / 4;
+        for (int b = b0; b < b1; ++b) {
+          const uint16_t* v16 = ck_layer + (size_t)b * 128 + 64;
+          for (int d = 0; d < 64; d += 16) {
+            __m512 f = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(v16 + d)));
+            _mm512_storeu_ps(src_m + d, _mm512_add_ps(_mm512_loadu_ps(src_m + d), f));
+          }
+          cnt_src++;
+        }
+      }
+      if (cnt_src > 0) {
+        float inv_s = 1.0f / (float)cnt_src;
+        float norm2 = 0.0f;
+        for (int d = 0; d < 64; ++d) {
+          float diff = src_m[d] * inv_s - mu_bg[qi][d];
+          probe[qi][d] = diff;
+          norm2 += diff * diff;
+        }
+        float inv_n = (norm2 > 1e-10f) ? (1.0f / sqrtf(norm2)) : 0.0f;
+        for (int d = 0; d < 64; ++d) probe[qi][d] *= inv_n;
+      }
+    }
+
+    // Score every unselected segment across all 10 QSA layers (max-pooled over blocks in segment)
+    #pragma omp parallel for schedule(static)
+    for (int s = 0; s < S; ++s) {
+      if (seg_exact[s]) continue;
+      int b0 = blk_start + segs[s].t_lo * 12;
+      int b1 = blk_start + segs[s].t_hi * 12;
+      float acc_l = 0.0f;
+      for (int qi = 0; qi < Q4_PHOTON_NQSA; ++qi) {
+        const uint16_t* ck_layer = idx_comp_k + (size_t)qi * comp_slot_stride;
+        __m512 p0 = _mm512_load_ps(probe[qi] +  0), p1 = _mm512_load_ps(probe[qi] + 16);
+        __m512 p2 = _mm512_load_ps(probe[qi] + 32), p3 = _mm512_load_ps(probe[qi] + 48);
+        __m512 m0 = _mm512_load_ps(mu_bg[qi] +  0), m1 = _mm512_load_ps(mu_bg[qi] + 16);
+        __m512 m2 = _mm512_load_ps(mu_bg[qi] + 32), m3 = _mm512_load_ps(mu_bg[qi] + 48);
+        float best_b = -1e30f;
+        for (int b = b0; b < b1; ++b) {
+          const uint16_t* v16 = ck_layer + (size_t)b * 128 + 64;
+          __m512 x0 = _mm512_sub_ps(_mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(v16 +  0))), m0);
+          __m512 x1 = _mm512_sub_ps(_mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(v16 + 16))), m1);
+          __m512 x2 = _mm512_sub_ps(_mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(v16 + 32))), m2);
+          __m512 x3 = _mm512_sub_ps(_mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(v16 + 48))), m3);
+          __m512 d_v = _mm512_fmadd_ps(p0, x0, _mm512_fmadd_ps(p1, x1, _mm512_fmadd_ps(p2, x2, _mm512_mul_ps(p3, x3))));
+          __m512 n_v = _mm512_fmadd_ps(x0, x0, _mm512_fmadd_ps(x1, x1, _mm512_fmadd_ps(x2, x2, _mm512_mul_ps(x3, x3))));
+          float dot = _mm512_reduce_add_ps(d_v);
+          float n2  = _mm512_reduce_add_ps(n_v);
+          float cos = (n2 > 1e-10f) ? (dot / sqrtf(n2)) : 0.0f;
+          if (cos > best_b) best_b = cos;
+        }
+        acc_l += best_b;
+      }
+      sem_seg[s] = acc_l;
+    }
+
+    // Z-score normalize semantic scores across unselected segments (only keep strong >1.5 sigma outliers!)
+    double sum1 = 0.0, sum2 = 0.0;
+    int cnt_u = 0;
+    for (int s = 0; s < S; ++s) {
+      if (!seg_exact[s]) { sum1 += sem_seg[s]; sum2 += (double)sem_seg[s] * sem_seg[s]; cnt_u++; }
+    }
+    if (cnt_u >= 4) {
+      double mean = sum1 / (double)cnt_u;
+      double var  = sum2 / (double)cnt_u - mean * mean;
+      double inv_std = (var > 1e-10) ? (1.0 / sqrt(var)) : 0.0;
+      for (int s = 0; s < S; ++s) {
+        if (!seg_exact[s]) {
+          double z = ((double)sem_seg[s] - mean) * inv_std;
+          sem_seg[s] = (z > 1.5) ? (float)(z - 1.5) : 0.0f;
+        }
+      }
+    } else {
+      memset(sem_seg, 0, (size_t)S * sizeof(float));
+    }
+  }
+
+  // Scale semantic bonus relative to lexical bridge gain so both signals cooperate cleanly
+  double max_lex = 0.0;
+  for (int s = 0; s < S; ++s) {
+    if (seg_exact[s]) continue;
+    double g = 0.0;
+    for (int k = seg_u_off[s]; k < seg_u_off[s + 1]; ++k) g += rem_u[post_u[k]];
+    for (int k = seg_b_off[s]; k < seg_b_off[s + 1]; ++k) g += rem_b[post_b[k]];
+    if (g > max_lex) max_lex = g;
+  }
+  const double sem_weight = (max_lex > 1e-6) ? (0.18 * max_lex) : 10.0;
+
+  // 5. Submodular greedy weighted set cover over UNSELECTED segments ONLY
+  uint8_t* seg_done = (uint8_t*)calloc((size_t)S, 1);
+  uint8_t* tile_sel = (uint8_t*)calloc((size_t)n_tiles, 1);
+  int used_tiles = 0;
+  const float gamma = 0.25f;
+  const double min_thresh = (total_qw > 1e-6) ? (0.006 * total_qw) : 5.0;
+
+  while (used_tiles < budget_tiles) {
+    int best_s = -1;
+    double best_sc = 0.0;
+    double best_raw = 0.0;
+    for (int s = 0; s < S; ++s) {
+      if (seg_done[s] || seg_exact[s]) continue;
+      int new_t = 0;
+      for (int t = segs[s].t_lo; t < segs[s].t_hi; ++t) if (!tile_exact_io[t] && !tile_sel[t]) new_t++;
+      if (new_t == 0 || used_tiles + new_t > budget_tiles) continue;
+      double gain = (double)sem_seg[s] * sem_weight;
+      for (int k = seg_u_off[s]; k < seg_u_off[s + 1]; ++k) gain += rem_u[post_u[k]];
+      for (int k = seg_b_off[s]; k < seg_b_off[s + 1]; ++k) gain += rem_b[post_b[k]];
+      double sc = gain / pow((double)new_t, 0.35);
+      if (sc > best_sc) { best_sc = sc; best_raw = gain; best_s = s; }
+    }
+    if (best_s < 0 || best_raw < min_thresh) break;
+    seg_done[best_s] = 1;
+    for (int t = segs[best_s].t_lo; t < segs[best_s].t_hi; ++t) {
+      if (!tile_exact_io[t] && !tile_sel[t]) { tile_sel[t] = 1; used_tiles++; }
+    }
+    for (int k = seg_u_off[best_s]; k < seg_u_off[best_s + 1]; ++k) rem_u[post_u[k]] *= gamma;
+    for (int k = seg_b_off[best_s]; k < seg_b_off[best_s + 1]; ++k) rem_b[post_b[k]] *= gamma;
+  }
+
+  // 6. Merge newly selected delta tiles into contiguous islands + update tile_exact_io
+  int n_isl = 0;
+  int t = 0;
+  while (t < n_tiles && n_isl < max_islands) {
+    if (!tile_sel[t]) { ++t; continue; }
+    int t0 = t;
+    while (t < n_tiles && tile_sel[t]) ++t;
+    int body_start = comp_start + t0 * 48;
+    int body_end   = comp_start + t * 48 + 16;
+    if (body_end > comp_start + N_mid) body_end = comp_start + N_mid;
+    int body_len   = body_end - body_start;
+    int h_len = (body_start >= halo_toks) ? halo_toks : (body_start & ~3);
+    int istart = body_start - h_len;
+    if (n_isl > 0 && istart <= out_islands[n_isl - 1].start_pos + out_islands[n_isl - 1].total_len + 16) {
+      out_islands[n_isl - 1].total_len = body_end - out_islands[n_isl - 1].start_pos;
+    } else {
+      out_islands[n_isl].start_pos = istart;
+      out_islands[n_isl].total_len = h_len + body_len;
+      out_islands[n_isl].halo_len  = h_len;
+      n_isl++;
+    }
+  }
+  for (int ti = 0; ti < n_tiles; ++ti) {
+    if (tile_sel[ti]) tile_exact_io[ti] = 1u;
+  }
+  if (out_total_sel_toks) *out_total_sel_toks = used_tiles * 48;
+
+  q4_ph_ht_free(&bu_ht); q4_ph_ht_free(&bb_ht);
+  free(segs); free(seg_exact); free(sem_seg);
   free(df_u); free(df_b); free(seen_u); free(seen_b);
   free(seg_u_off); free(seg_b_off); free(post_u); free(post_b);
   free(rem_u); free(rem_b); free(seg_done); free(tile_sel);

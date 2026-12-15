@@ -86,6 +86,26 @@ Direct engine timings (warm 54 W sustained, `lm4` PLE, zero spec variance) compa
 | `B=4`, mspec `M=16` (was `M=12`) | `67.54` (`M=12`) | **`68.35`** (`M=16`) | +33% more tokens verified per step |
 | `B=8`, mspec `M=16` | — | **`69.36`** | Full 8-stream multi-slot speculation |
 
+### Specs Q22–Q23 — Lossless NVMe Tier-2, Deep-SAM `M=48`, `B=16` Batching & PHOTON Multi-Hop (`Dec 15`)
+
+All numbers measured on the same 54 W Strix Halo machine (`Qwen4-35B-A3B-HTR-SO4-v4cal-K5bb`, `ple_lm4`, zero GPU):
+
+| Feature / Workload | Measured Result | Parity / Notes |
+|---|---:|---|
+| **`B=1` Verify Scaling (`M=4 -> 8 -> 16 -> 24 -> 32 -> 48`)** | **`34.9 / 43.1 / 70.4 / 91.5 / 113.1 / 156.8 ms`** | **`306.2 peak tok/s`** at `M=48` (`Q4_MAX_VERIFY_M=48`, `Q4_GDN_REP_MAX=48`); 100% bit-exact full-accept + rollback |
+| **`B=1` Deep-SAM Code Refactor (`K<=47` vs `K<=7`)** | **`242.8 tok/s`** (`16` vs `43` steps) | **`+30.4%`** over `K<=7`, **`3.4×`** over baseline MTP-3 (`47/47` accepted per step); 0% overhead on creative prompts |
+| **`B=1` Live HTTP (`MTP-3`, greedy, code)** | **`111.3 tok/s`** decode (`102.9 tok/s` E2E) | `TTFT = 103 ms`, `3.37 tok/step` |
+| **`B=12` Concurrent Decode (`MTP-3`, 128 tok, `PREFIX_CACHE_MB=0`)** | **`217.0 tok/s`** greedy / **`209.0 tok/s`** `T=0.7` | `175.8 tok/s` E2E, `18.1 tok/s/stream` (`Q4_MAX_SLOTS=16`) |
+| **`B=16` Concurrent Decode (`MTP-3`, 128 tok, `PREFIX_CACHE_MB=0`)** | **`222.6 tok/s`** greedy / **`214.2 tok/s`** `T=0.7` | **`188.2 tok/s` E2E**, all 16 streams running multi-slot MTP (`4.12 tok/s/W` at 54 W!) |
+| **NVMe Tier-2 `.q4snap` Persistent Prefix Cache (`11,037` toks)** | **`6,966 ms -> 15.2 ms`** (**`457.8×` faster**) | Across full cold engine restart (`161 MiB/snapshot`, `10.9 ms` load, `32/32` bit-exact); partial hit (new question) **`215.2 ms`** (**`32.4×`**) |
+| **PHOTON v3 Multi-Hop (`--photon-hops {0,1,2,3}`, 32.6K Zero-Overlap 3-Hop)** | **`hop2`/`hop3`: `3/3` (100%)** vs `hop1` `2/3`, `hop0` `0/3` | `hop2`: **`3,323 tok/s` (`2.37×`)**, `hop3`: **`2,956 tok/s` (`2.11×`)** vs Exact `1,403 tok/s`; natural EOS decode |
+| **PHOTON v3 67K Multi-Window 3-Hop (`67,202` toks, 5 windows)** | **`16.03 s` (`4,193 tok/s`, `2.97×`)** | Exact `1×` = `47.64 s` (`1,411 tok/s`); dynamic budget & 256-island / 512-chunk scaling |
+
+**New CLI flags:**
+- `--kv-cache-dir <dir>` / `--kv-cache-gb <float>` (env `HTR_Q4_KV_CACHE_DIR`, `HTR_Q4_KV_CACHE_GB`, default `16.0`): opt-in NVMe Tier-2 persistent `.q4snap` prefix cache across server restarts (100% lossless).
+- `--max-batch 1..16`: supports up to 16 concurrent continuous-batching slots with multi-slot MTP speculation (`Q4_MAX_VERIFY_M=48`).
+- `--photon-hops {0,1,2,3}` (env `HTR_PHOTON_HOPS`, default `1`): configurable demand-paged PHOTON-DSA retrieval hops (`0` = pure Mode-A, `1` = single-hop, `2`/`3` = multi-hop Bridge-Entity `IDF^2` + Contrastive Native-QSA `idx_comp_k[64..127]` semantic probe).
+
 ### Decode, earlier baseline engine step time (Dec 10)
 
 Direct engine timings (no HTTP, PLE table mapped into memory), in milliseconds per verify step with speculative decoding on. These are step times, not token rates; tokens per step depend on acceptance.

@@ -10,6 +10,7 @@ from collections import OrderedDict
 import copy
 import ctypes
 from dataclasses import dataclass
+import hashlib
 import json
 import os
 import re
@@ -35,8 +36,8 @@ from tokenizers import Tokenizer
 
 Q4_N_LAYERS = 40
 Q4_VOCAB = 248320
-Q4_MAX_SLOTS = 8
-Q4_MAX_VERIFY_M = 16
+Q4_MAX_SLOTS = 16
+Q4_MAX_VERIFY_M = 48
 Q4_EOS_IDS = {248046, 248044}  # <|im_end|>, <|endoftext|>
 
 
@@ -269,7 +270,7 @@ class DualSAMDrafter:
         ring_sam: BoundedSAM | None = None,
         min_ring: int = 5,
     ) -> None:
-        self._dyn = BoundedSAM(max_toks=8192)
+        self._dyn = BoundedSAM(max_toks=131072)
         self._ring = ring_sam
         self._indexed = 0
         self._min_n = max(3, int(min_n))
@@ -304,7 +305,7 @@ class DualSAMDrafter:
         l_dyn, ep_dyn = self._dyn.query_self_longest()
         l_ring, ep_ring = (0, -1)
         if self._ring is not None and n_tot >= self._min_ring:
-            l_ring, ep_ring = self._ring.query_external(seen_ids[-16:])
+            l_ring, ep_ring = self._ring.query_external(seen_ids[-32:])
 
         if l_dyn >= req_min and l_dyn >= l_ring:
             best_l, best_ep, src_toks = l_dyn, ep_dyn, self._dyn._toks
@@ -313,8 +314,15 @@ class DualSAMDrafter:
         else:
             return []
 
-        if best_l >= 5:
-            cap = max_draft
+        # Spec Q22.2: Match-length-gated Deep-SAM Escalation (up to K=47, M=48; 0% overhead when L<8!)
+        if best_l >= 20:
+            cap = min(max_draft, Q4_MAX_VERIFY_M - 1)
+        elif best_l >= 14:
+            cap = min(max_draft, 31)
+        elif best_l >= 8:
+            cap = min(max_draft, 15)
+        elif best_l >= 5:
+            cap = min(max_draft, 7)
         elif best_l == 4:
             cap = min(max_draft, 5)
         else:
@@ -918,6 +926,9 @@ class Qwen4NpuModel:
         photon_adapter: str | None = None,
         photon_min_len: int | None = None,
         photon_dsa_budget: int | None = None,
+        photon_hops: int | None = None,
+        kv_cache_dir: str | None = None,
+        kv_cache_gb: float | None = None,
     ):
         self.model_dir = Path(model_dir)
         self.repo_root = Path(repo_root)
@@ -939,6 +950,21 @@ class Qwen4NpuModel:
         self.prefix_saved_tokens = 0
         self.prefix_evictions = 0
         self.prefix_saves_rejected_budget = 0
+        # Spec Q22.1: NVMe Tier-2 Persistent Prefix Snapshot Cache (.q4snap)
+        if kv_cache_dir is None:
+            kv_cache_dir = os.environ.get("HTR_Q4_KV_CACHE_DIR", "") or None
+        if kv_cache_gb is None:
+            kv_cache_gb = float(os.environ.get("HTR_Q4_KV_CACHE_GB", "16.0"))
+        self._nvme_dir: Path | None = Path(kv_cache_dir) if kv_cache_dir else None
+        self._nvme_max_bytes: int = max(0, int(float(kv_cache_gb) * (1024 ** 3)))
+        self._nvme_min_toks: int = max(64, int(os.environ.get("HTR_Q4_NVME_MIN_TOKS", "256")))
+        self._nvme_cache: OrderedDict[tuple[int, ...], tuple[str, int, int, bool]] = OrderedDict()
+        self._nvme_bytes: int = 0
+        self._model_fp: int = 0
+        self.nvme_hits = 0
+        self.nvme_writes = 0
+        self.nvme_evictions = 0
+        self.nvme_load_ms = 0.0
         self.spec_attempts = 0
         self.spec_drafted = 0
         self.spec_accepted = 0
@@ -1215,12 +1241,17 @@ class Qwen4NpuModel:
             photon_min_len = int(os.environ.get("HTR_PHOTON_MIN_LEN", "8192"))
         if photon_dsa_budget is None:
             photon_dsa_budget = int(os.environ.get("HTR_PHOTON_DSA_BUDGET", "2048"))
+        if photon_hops is None:
+            photon_hops = int(os.environ.get("HTR_PHOTON_HOPS", "1"))
+        self.photon_hops = max(0, min(3, int(photon_hops)))
         if photon_adapter and os.path.isfile(photon_adapter) and hasattr(self.lib, "q4_engine_load_photon"):
             rc_ph = int(self.lib.q4_engine_load_photon(
                 self.eng, str(photon_adapter).encode(), int(photon_min_len), int(photon_dsa_budget)
             ))
             if rc_ph != 0:
                 raise RuntimeError(f"q4_engine_load_photon({photon_adapter}) failed rc={rc_ph}")
+            if hasattr(self.lib, "q4_engine_set_photon_hops"):
+                self.lib.q4_engine_set_photon_hops(self.eng, int(self.photon_hops))
             self.photon_loaded = True
             self.photon_enabled = True
 
@@ -1244,6 +1275,8 @@ class Qwen4NpuModel:
             f"Hot PLE LRU Cache: {st['ple_cache_arena_mb']:.1f} MiB ({st['ple_cache_cap_rows']:,} rows)",
             flush=True,
         )
+
+        self._nvme_init()
 
     def _load_mtp(self, manifest_path: Path) -> None:
         m_mtp = json.loads(manifest_path.read_text())
@@ -1417,6 +1450,12 @@ class Qwen4NpuModel:
         L.q4_snapshot_bytes.restype = ctypes.c_size_t
         L.q4_snapshot_free.argtypes = [ctypes.c_void_p]
         L.q4_snapshot_free_pooled.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        if hasattr(L, "q4_snapshot_save_file"):
+            L.q4_snapshot_save_file.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint64]
+            L.q4_snapshot_save_file.restype = ctypes.c_int
+        if hasattr(L, "q4_snapshot_load_file"):
+            L.q4_snapshot_load_file.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint64]
+            L.q4_snapshot_load_file.restype = ctypes.c_void_p
         L.q4_engine_forward.argtypes = [
             ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p
         ]
@@ -1838,6 +1877,183 @@ class Qwen4NpuModel:
 
         self._prefix_cache[key] = (int(sn), nb, int(last_am), last_lg is not None)
         self._prefix_cache_bytes += nb
+        if self._nvme_dir is not None and len(key) >= self._nvme_min_toks:
+            self._nvme_put(key, int(sn), int(last_am), last_lg is not None)
+
+    def _compute_model_fp(self) -> int:
+        h = hashlib.blake2b(digest_size=8)
+        mpath = self.model_dir / "manifest_qwen4.json"
+        h.update(mpath.read_bytes() if mpath.is_file() else str(self.model_dir).encode())
+        h.update(f"|ple={getattr(self, 'ple_format_active', 'auto')}|bf16gdn={os.environ.get('HTR_GDN_BF16_STATE', '1')}|mtp={int(self.mtp_loaded)}".encode())
+        return int.from_bytes(h.digest(), "little")
+
+    def _nvme_key_hex(self, key: tuple[int, ...]) -> str:
+        arr = np.asarray(key, dtype=np.int32)
+        h = hashlib.blake2b(arr.tobytes(), digest_size=16)
+        h.update(self._model_fp.to_bytes(8, "little"))
+        return h.hexdigest()
+
+    def _nvme_index_path(self) -> Path:
+        assert self._nvme_dir is not None
+        return self._nvme_dir / "index.json"
+
+    def _nvme_save_index(self) -> None:
+        if self._nvme_dir is None:
+            return
+        idx_obj = {
+            "version": 1,
+            "model_fp": self._model_fp,
+            "entries": [
+                {
+                    "hex": fname[:-7] if fname.endswith(".q4snap") else fname,
+                    "file": fname,
+                    "bytes": int(fbytes),
+                    "last_am": int(lam),
+                    "has_logits": bool(hlg),
+                    "seq_len": len(k),
+                }
+                for k, (fname, fbytes, lam, hlg) in self._nvme_cache.items()
+            ],
+        }
+        tmp = self._nvme_dir / f"index.json.tmp.{os.getpid()}"
+        tmp.write_text(json.dumps(idx_obj))
+        os.replace(tmp, self._nvme_index_path())
+
+    def _nvme_init(self) -> None:
+        self._model_fp = self._compute_model_fp()
+        if self._nvme_dir is None or self._nvme_max_bytes <= 0 or self.prefix_cache_max_bytes <= 0:
+            self._nvme_dir = None
+            return
+        if not (hasattr(self.lib, "q4_snapshot_save_file") and hasattr(self.lib, "q4_snapshot_load_file")):
+            self._nvme_dir = None
+            return
+        self._nvme_dir.mkdir(parents=True, exist_ok=True)
+        idx_path = self._nvme_index_path()
+        if not idx_path.is_file():
+            return
+        try:
+            data = json.loads(idx_path.read_text())
+        except Exception:
+            return
+        if int(data.get("model_fp", -1)) != self._model_fp:
+            return
+        loaded = 0
+        for ent in data.get("entries", []):
+            khex = str(ent.get("hex", ""))
+            fname = str(ent.get("file", f"{khex}.q4snap"))
+            spath = self._nvme_dir / fname
+            tpath = self._nvme_dir / f"{khex}.tok"
+            if not (spath.is_file() and tpath.is_file()):
+                continue
+            try:
+                toks = tuple(np.fromfile(tpath, dtype=np.int32).tolist())
+            except Exception:
+                continue
+            if not toks or len(toks) > self.max_seq:
+                continue
+            fbytes = int(spath.stat().st_size)
+            self._nvme_cache[toks] = (fname, fbytes, int(ent.get("last_am", -1)), bool(ent.get("has_logits", False)))
+            self._nvme_bytes += fbytes
+            loaded += 1
+        while self._nvme_bytes > self._nvme_max_bytes and self._nvme_cache:
+            _, (fn, fb, _, _) = self._nvme_cache.popitem(last=False)
+            self._nvme_bytes -= fb
+            try:
+                (self._nvme_dir / fn).unlink(missing_ok=True)
+                (self._nvme_dir / (fn[:-7] + ".tok")).unlink(missing_ok=True)
+            except Exception:
+                pass
+        if loaded > 0:
+            print(f"[qwen4] NVMe Tier-2 prefix cache mounted: {self._nvme_dir} ({loaded} entries, {self._nvme_bytes / (1024**2):.1f} MiB)", flush=True)
+
+    def _nvme_put(self, key: tuple[int, ...], sn_ptr: int, last_am: int, has_logits: bool) -> None:
+        if self._nvme_dir is None or self._nvme_max_bytes <= 0:
+            return
+        ex = self._nvme_cache.get(key)
+        if ex is not None:
+            if ex[3] or not has_logits:
+                self._nvme_cache.move_to_end(key)
+                return
+        khex = self._nvme_key_hex(key)
+        fname = f"{khex}.q4snap"
+        spath = self._nvme_dir / fname
+        tpath = self._nvme_dir / f"{khex}.tok"
+        rc = int(self.lib.q4_snapshot_save_file(
+            self.eng, ctypes.c_void_p(sn_ptr), str(spath).encode(), ctypes.c_uint64(self._model_fp)
+        ))
+        if rc != 0 or not spath.is_file():
+            return
+        ttmp = self._nvme_dir / f"{khex}.tok.tmp.{os.getpid()}"
+        np.asarray(key, dtype=np.int32).tofile(ttmp)
+        os.replace(ttmp, tpath)
+        fbytes = int(spath.stat().st_size)
+        if ex is not None:
+            self._nvme_bytes -= ex[1]
+            self._nvme_cache.pop(key, None)
+        self._nvme_cache[key] = (fname, fbytes, int(last_am), bool(has_logits))
+        self._nvme_bytes += fbytes
+        self.nvme_writes += 1
+        while self._nvme_bytes > self._nvme_max_bytes and len(self._nvme_cache) > 1:
+            vk, (fn, fb, _, _) = self._nvme_cache.popitem(last=False)
+            self._nvme_bytes -= fb
+            self.nvme_evictions += 1
+            try:
+                (self._nvme_dir / fn).unlink(missing_ok=True)
+                (self._nvme_dir / (fn[:-7] + ".tok")).unlink(missing_ok=True)
+            except Exception:
+                pass
+        self._nvme_save_index()
+
+    def _nvme_find_best(self, seq: list[int], min_len: int, return_logits: bool) -> tuple[tuple[int, ...] | None, int]:
+        if not self._nvme_cache or self._nvme_dir is None:
+            return None, 0
+        n = len(seq)
+        best_key: tuple[int, ...] | None = None
+        best_len = min_len
+        for key, entry in self._nvme_cache.items():
+            kl = len(key)
+            if kl <= best_len or kl > n:
+                continue
+            if kl == n:
+                if return_logits and not entry[3]:
+                    continue
+                if not return_logits and entry[2] < 0:
+                    continue
+            if key[0] == seq[0] and key[-1] == seq[kl - 1] and key[kl >> 1] == seq[kl >> 1]:
+                if tuple(seq[:kl]) == key:
+                    best_len = kl
+                    best_key = key
+        return best_key, (best_len if best_key is not None else 0)
+
+    def _nvme_promote(self, key: tuple[int, ...]) -> tuple[int, int, int, bool] | None:
+        if self._nvme_dir is None or key not in self._nvme_cache:
+            return None
+        fname, _fb, last_am, has_lg = self._nvme_cache[key]
+        spath = self._nvme_dir / fname
+        if not spath.is_file():
+            self._nvme_cache.pop(key, None)
+            return None
+        t0 = time.perf_counter()
+        sn = self.lib.q4_snapshot_load_file(self.eng, str(spath).encode(), ctypes.c_uint64(self._model_fp))
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        if not sn:
+            return None
+        nb = int(self.lib.q4_snapshot_bytes(ctypes.c_void_p(sn)))
+        if nb > self.prefix_cache_max_bytes:
+            self.lib.q4_snapshot_free_pooled(self.eng, ctypes.c_void_p(sn))
+            return None
+        while self._prefix_cache_bytes + nb > self.prefix_cache_max_bytes and self._prefix_cache:
+            _, old = self._prefix_cache.popitem(last=False)
+            self._prefix_cache_bytes -= old[1]
+            self.lib.q4_snapshot_free_pooled(self.eng, ctypes.c_void_p(old[0]))
+            self.prefix_evictions += 1
+        entry = (int(sn), nb, int(last_am), bool(has_lg))
+        self._prefix_cache[key] = entry
+        self._prefix_cache_bytes += nb
+        self._nvme_cache.move_to_end(key)
+        self.nvme_hits += 1
+        self.nvme_load_ms += dt_ms
+        return entry
 
     def _find_boundary_splits(self, prompt_ids: list[int], matched_len: int) -> list[int]:
         """Wave 25A: Find natural system/multi-turn <|im_end|> boundaries PLUS exact semantic
@@ -1931,6 +2147,12 @@ class Qwen4NpuModel:
                     if tuple(match_seq[:kl]) == key:
                         best_cache_len = kl
                         best_cache_key = key
+
+        best_nvme_key, best_nvme_len = self._nvme_find_best(match_seq, max(best_hot_len, best_cache_len), return_logits)
+        if best_nvme_key is not None and best_nvme_len > max(best_hot_len, best_cache_len):
+            if self._nvme_promote(best_nvme_key) is not None:
+                best_cache_key = best_nvme_key
+                best_cache_len = best_nvme_len
 
         if best_hot_slot >= 0 and best_hot_len >= best_cache_len:
             slot = best_hot_slot
@@ -2027,6 +2249,12 @@ class Qwen4NpuModel:
                         best_cache_len = kl
                         best_cache_key = key
 
+        best_nvme_key, best_nvme_len = self._nvme_find_best(prompt_ids, max(best_hot_len, best_cache_len), return_logits)
+        if best_nvme_key is not None and best_nvme_len > max(best_hot_len, best_cache_len):
+            if self._nvme_promote(best_nvme_key) is not None:
+                best_cache_key = best_nvme_key
+                best_cache_len = best_nvme_len
+
         # Case 1: Zero-Copy Hot-Slot Continuation (0.0 ms restore!)
         was_hot_hit = False
         if best_hot_slot >= 0 and best_hot_len >= best_cache_len:
@@ -2120,7 +2348,7 @@ class Qwen4NpuModel:
         Returns (emitted_tokens, n_accepted_drafts).
         """
         K = len(draft_tokens)
-        if K <= 0 or K > 7:
+        if K <= 0 or K >= Q4_MAX_VERIFY_M:
             am, _ = self.forward([last_tok], slot_id=slot_id, return_logits=False)
             return [am], 0
         toks = [int(last_tok)] + [int(t) for t in draft_tokens]
@@ -2277,7 +2505,7 @@ class Qwen4NpuModel:
         K = len(draft_tokens)
         if rng is None:
             rng = np.random.default_rng()
-        if K <= 0 or K > 7:
+        if K <= 0 or K >= Q4_MAX_VERIFY_M:
             am, lg = self.forward([last_tok], slot_id=slot_id, return_logits=True)
             tok = sample_token(lg, temperature, top_p, top_k, repetition_penalty, seen_tokens, rng)
             return [tok], 0
@@ -2735,7 +2963,7 @@ class Qwen4NpuModel:
         """
         B = len(slot_ids)
         K = int(k_per_slot)
-        if B < 2 or B > 8 or K < 1 or K > 10:
+        if B < 2 or B > Q4_MAX_SLOTS or K < 1 or K > 10:
             return None
         if len(preset_drafts) == B and isinstance(preset_drafts[0], (list, tuple)):
             flat_presets: list[int] = []
@@ -2933,7 +3161,7 @@ class Qwen4NpuModel:
                 ngram_d: list[int] = []
                 if ngram_idx is not None and rem >= 3:
                     ngram_d = ngram_idx.draft(
-                        seen, stop_ids=self.protocol.stop_ids, max_draft=min(7, rem - 1),
+                        seen, stop_ids=self.protocol.stop_ids, max_draft=min(Q4_MAX_VERIFY_M - 1, rem - 1),
                         min_n=4 if use_mtp else 3,
                     )
                 if len(ngram_d) >= (3 if use_mtp else 1):
