@@ -115,7 +115,7 @@ Other models start with their own launch commands; see [docs/OTHER_MODELS.md](do
 | `scripts/` | Build scripts, serve scripts, PLE converters, model download |
 | `bench/` | Live-server benchmark client used for the numbers in the docs |
 | `tests/` | End-to-end HTTP tests |
-| `docs/` | `QWEN4.md`, `OTHER_MODELS.md`, `ADDING_MODELS.md`, Windows port notes |
+| `docs/` | `QWEN4.md`, `OTHER_MODELS.md`, `ADDING_MODELS.md`, [`REFERENCES.md`](docs/REFERENCES.md), Windows port notes |
 
 ## Tests
 
@@ -131,3 +131,4 @@ python3 tests/test_decisions_e2e.py   # LFM3 / d1 Decisions API
 - **Code:** [MIT](LICENSE).
 - **Weights:** the Qwen4 and Inkling-2 checkpoints are quantized derivatives of [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) and [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (Apache 2.0). The LFM3 / d1 checkpoints derive from [LiquidAI](https://huggingface.co/LiquidAI) models (LFM Open License v1.0).
 - Built on [`HawgAuto/HTR`](https://github.com/HawgAuto/HTR), the AMD `amdxdna` driver, and [HRX / Loom](https://github.com/ROCm/hrx-system). XRT-free does not mean driver-free: the `amdxdna` driver and an HRX/IREE runtime are still required.
+- **Research & references:** see [`docs/REFERENCES.md`](docs/REFERENCES.md) for the papers and open-source systems incorporated into this engine (including `Halogen` `FP8G` PLE, `CIRU` `nobin0` radix Top-K, `ALDRISE` 4-bit Lloyd-Max PLE & `Dual-SAM`, `plasm` 2-bit LM screening, `Gated DeltaNet` / `TreeWY`, `QTIP`/`QuIP#`/`CurveTQ`, `SGLang` radix caching, and `ROCm/hrx-system` / `FastFlowLM`).
