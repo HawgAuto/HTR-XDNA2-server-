@@ -1592,6 +1592,9 @@ class Qwen4NpuModel:
             L.q4_engine_load_photon.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
             L.q4_engine_load_photon.restype = ctypes.c_int
             L.q4_engine_set_photon.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            if hasattr(L, "q4_engine_set_photon_hops"):
+                L.q4_engine_set_photon_hops.argtypes = [ctypes.c_void_p, ctypes.c_int]
+                L.q4_engine_set_photon_hops.restype = None
             L.q4_engine_get_photon_stats.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
         if hasattr(L, "q4_engine_load_dfly2"):
             L.q4_engine_load_dfly2.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
