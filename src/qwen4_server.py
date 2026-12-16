@@ -28,6 +28,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
+import re
 import sys
 import threading
 import time
@@ -41,7 +42,7 @@ if _THIS_DIR not in sys.path:
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 import numpy as np
 from pydantic import BaseModel, ConfigDict
 import uvicorn
@@ -1158,6 +1159,260 @@ def _norm_stop(stop: str | list[str] | None) -> list[str]:
     return [stop] if isinstance(stop, str) else [str(s) for s in stop if s]
 
 
+
+class _QwenToolCallStreamer:
+    """Incremental XML->JSON streaming parser for Qwen4 <tool_call><function=...> blocks.
+
+    Streams string-typed parameters (e.g. write.content, edit.new_text) live token-by-token
+    as valid JSON string deltas while holding back only the <=12-char tag-prefix lookahead
+    and a single trailing newline before </parameter>. Non-string parameters are coerced
+    upon </parameter>, and JSON-style <tool_call>{...}</tool_call> blocks fall back cleanly
+    to protocol.parse_assistant_output() in finish().
+    """
+
+    _FN_RE = re.compile(r"<function=([^>\r\n]+)>")
+    _PARAM_RE = re.compile(r"<parameter=([^>\r\n]+)>")
+    _CLOSE_PARAM_TAGS = ("</parameter>", "</function>", "</tool_call>")
+
+    def __init__(self, tools: list[dict[str, Any]] | None = None) -> None:
+        self.param_types: dict[str, dict[str, str]] = {}
+        if tools:
+            for t in tools:
+                fn = t.get("function", t) if isinstance(t, dict) else None
+                if isinstance(fn, dict) and fn.get("name"):
+                    fname = str(fn["name"])
+                    props = (fn.get("parameters") or {}).get("properties") or {}
+                    self.param_types[fname] = {
+                        str(k): str(v.get("type", ""))
+                        for k, v in props.items()
+                        if isinstance(v, dict)
+                    }
+        self.state = "IDLE"  # IDLE | IN_FN | IN_STR_PARAM | IN_VAL_PARAM
+        self.buf = ""
+        self.next_idx = 0
+        self.cur_idx = -1
+        self.cur_fn = ""
+        self.cur_param = ""
+        self.first_param = True
+        self.str_leading_nl = False
+        self.str_pending_nl = False
+        self.val_buf = ""
+
+    @staticmethod
+    def _safe_split(text: str, markers: tuple[str, ...]) -> tuple[str, str]:
+        hold = 0
+        for m in markers:
+            max_k = min(len(text), len(m) - 1)
+            for k in range(max_k, 0, -1):
+                if text.endswith(m[:k]) and k > hold:
+                    hold = k
+                    break
+        if hold:
+            return text[:-hold], text[-hold:]
+        return text, ""
+
+    def _coerce_val(self, fn_name: str, p_name: str, raw_v: str) -> Any:
+        v_s = raw_v
+        if v_s.startswith("\n"):
+            v_s = v_s[1:]
+        if v_s.endswith("\n"):
+            v_s = v_s[:-1]
+        expected = self.param_types.get(fn_name, {}).get(p_name, "")
+        if expected == "string":
+            return v_s
+        st = v_s.strip()
+        if expected in ("integer", "number", "boolean", "array", "object") or (
+            st and (st[0] in "{[" or st in ("true", "false", "null"))
+        ):
+            try:
+                return json.loads(st)
+            except Exception:
+                pass
+        if not expected and st:
+            if re.fullmatch(r"-?(?:0|[1-9]\d*)(?:\.\d+)?", st):
+                try:
+                    return json.loads(st)
+                except Exception:
+                    pass
+        return v_s
+
+    def _emit_arg(self, arg_delta: str) -> dict[str, Any]:
+        return {
+            "tool_calls": [
+                {"index": self.cur_idx, "function": {"arguments": arg_delta}}
+            ]
+        }
+
+    def feed(self, text: str) -> list[dict[str, Any]]:
+        if not text:
+            return []
+        self.buf += text
+        out: list[dict[str, Any]] = []
+        while self.buf:
+            if self.state == "IDLE":
+                m = self._FN_RE.search(self.buf)
+                if not m:
+                    # Keep only a tail that could start "<function=..."
+                    pos = self.buf.rfind("<")
+                    if pos >= 0:
+                        self.buf = self.buf[pos:]
+                    else:
+                        self.buf = ""
+                    break
+                self.cur_fn = m.group(1).strip()
+                self.cur_idx = self.next_idx
+                self.next_idx += 1
+                self.first_param = True
+                self.buf = self.buf[m.end():]
+                self.state = "IN_FN"
+                out.append(
+                    {
+                        "tool_calls": [
+                            {
+                                "index": self.cur_idx,
+                                "id": f"call_{uuid.uuid4().hex[:12]}",
+                                "type": "function",
+                                "function": {"name": self.cur_fn, "arguments": "{"},
+                            }
+                        ]
+                    }
+                )
+            elif self.state == "IN_FN":
+                pm = self._PARAM_RE.search(self.buf)
+                cf = self.buf.find("</function>")
+                ct = self.buf.find("</tool_call>")
+                close_pos = -1
+                close_len = 0
+                for pos, ln in ((cf, len("</function>")), (ct, len("</tool_call>"))):
+                    if pos >= 0 and (close_pos < 0 or pos < close_pos):
+                        close_pos = pos
+                        close_len = ln
+                if close_pos >= 0 and (pm is None or close_pos < pm.start()):
+                    out.append(self._emit_arg("}"))
+                    self.buf = self.buf[close_pos + close_len:]
+                    self.state = "IDLE"
+                    continue
+                if pm is not None:
+                    self.cur_param = pm.group(1).strip()
+                    expected = self.param_types.get(self.cur_fn, {}).get(self.cur_param, "")
+                    prefix = ("" if self.first_param else ",") + json.dumps(self.cur_param, ensure_ascii=False) + ":"
+                    self.first_param = False
+                    self.buf = self.buf[pm.end():]
+                    if expected == "string":
+                        out.append(self._emit_arg(prefix + '"'))
+                        self.str_leading_nl = True
+                        self.str_pending_nl = False
+                        self.state = "IN_STR_PARAM"
+                    else:
+                        out.append(self._emit_arg(prefix))
+                        self.val_buf = ""
+                        self.state = "IN_VAL_PARAM"
+                    continue
+                # Need more chars to finish <parameter=...> or </function>
+                pos = self.buf.rfind("<")
+                if pos >= 0:
+                    self.buf = self.buf[pos:]
+                else:
+                    self.buf = ""
+                break
+            elif self.state == "IN_STR_PARAM":
+                if self.str_leading_nl:
+                    self.str_leading_nl = False
+                    if self.buf.startswith("\n"):
+                        self.buf = self.buf[1:]
+                        if not self.buf:
+                            break
+                close_pos = -1
+                close_tag = ""
+                for tag in self._CLOSE_PARAM_TAGS:
+                    pos = self.buf.find(tag)
+                    if pos >= 0 and (close_pos < 0 or pos < close_pos):
+                        close_pos = pos
+                        close_tag = tag
+                if close_pos >= 0:
+                    chunk = self.buf[:close_pos]
+                    self.buf = self.buf[close_pos + len(close_tag):]
+                    if chunk:
+                        if self.str_pending_nl:
+                            chunk = "\n" + chunk
+                            self.str_pending_nl = False
+                        if chunk.endswith("\n"):
+                            chunk = chunk[:-1]
+                    else:
+                        # Single trailing newline right before </parameter> is stripped
+                        self.str_pending_nl = False
+                    escaped = json.dumps(chunk, ensure_ascii=False)[1:-1] if chunk else ""
+                    if close_tag == "</parameter>":
+                        out.append(self._emit_arg(escaped + '"'))
+                        self.state = "IN_FN"
+                    else:
+                        out.append(self._emit_arg(escaped + '"}'))
+                        self.state = "IDLE"
+                    continue
+                emit, self.buf = self._safe_split(self.buf, self._CLOSE_PARAM_TAGS)
+                if not emit:
+                    break
+                if self.str_pending_nl:
+                    emit = "\n" + emit
+                    self.str_pending_nl = False
+                if emit.endswith("\n"):
+                    emit = emit[:-1]
+                    self.str_pending_nl = True
+                if emit:
+                    out.append(self._emit_arg(json.dumps(emit, ensure_ascii=False)[1:-1]))
+                break
+            elif self.state == "IN_VAL_PARAM":
+                close_pos = -1
+                close_tag = ""
+                for tag in self._CLOSE_PARAM_TAGS:
+                    pos = self.buf.find(tag)
+                    if pos >= 0 and (close_pos < 0 or pos < close_pos):
+                        close_pos = pos
+                        close_tag = tag
+                if close_pos >= 0:
+                    self.val_buf += self.buf[:close_pos]
+                    self.buf = self.buf[close_pos + len(close_tag):]
+                    val = self._coerce_val(self.cur_fn, self.cur_param, self.val_buf)
+                    self.val_buf = ""
+                    encoded = json.dumps(val, ensure_ascii=False)
+                    if close_tag == "</parameter>":
+                        out.append(self._emit_arg(encoded))
+                        self.state = "IN_FN"
+                    else:
+                        out.append(self._emit_arg(encoded + "}"))
+                        self.state = "IDLE"
+                    continue
+                emit, self.buf = self._safe_split(self.buf, self._CLOSE_PARAM_TAGS)
+                if emit:
+                    self.val_buf += emit
+                break
+        return out
+
+    def finish(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        if self.state == "IN_STR_PARAM":
+            rem = self.buf
+            self.buf = ""
+            if self.str_leading_nl and rem.startswith("\n"):
+                rem = rem[1:]
+            if self.str_pending_nl:
+                rem = "\n" + rem
+                self.str_pending_nl = False
+            escaped = json.dumps(rem, ensure_ascii=False)[1:-1] if rem else ""
+            out.append(self._emit_arg(escaped + '"}'))
+            self.state = "IDLE"
+        elif self.state == "IN_VAL_PARAM":
+            self.val_buf += self.buf
+            self.buf = ""
+            val = self._coerce_val(self.cur_fn, self.cur_param, self.val_buf)
+            self.val_buf = ""
+            out.append(self._emit_arg(json.dumps(val, ensure_ascii=False) + "}"))
+            self.state = "IDLE"
+        elif self.state == "IN_FN":
+            out.append(self._emit_arg("}"))
+            self.state = "IDLE"
+        return out
+
 def create_app(args: argparse.Namespace) -> FastAPI:
     sched_box: dict[str, Qwen4Scheduler | None] = {"sched": None}
     vis_path = Path(args.vision_weights) if getattr(args, "vision_weights", None) else Qwen4VisionEncoder.find_weights(Path(args.model_dir))
@@ -1274,6 +1529,32 @@ def create_app(args: argparse.Namespace) -> FastAPI:
         st["vision_available"] = vision_enc is not None
         st["vision_loaded"] = bool(vision_enc and vision_enc._loaded)
         return st
+
+    @app.get("/metrics")
+    async def metrics():
+        s = sched_box["sched"]
+        if s is None or s.model is None:
+            return PlainTextResponse("", media_type="text/plain; version=0.0.4")
+        st = s.get_stats()
+        lines = [
+            "# HELP htr_xdna_decode_tokens_total Cumulative decoded tokens.",
+            "# TYPE htr_xdna_decode_tokens_total counter",
+            f"htr_xdna_decode_tokens_total {int(st.get('total_decode_tokens', 0))}",
+            "# HELP htr_xdna_prefill_tokens_total Cumulative prefilled tokens.",
+            "# TYPE htr_xdna_prefill_tokens_total counter",
+            f"htr_xdna_prefill_tokens_total {int(st.get('total_prefill_tokens', 0))}",
+            "# HELP htr_xdna_active_slots Currently active decode slots.",
+            "# TYPE htr_xdna_active_slots gauge",
+            f"htr_xdna_active_slots {int(st.get('active_slots', 0))}",
+            "# HELP htr_xdna_mtp_accept_rate Cumulative MTP speculative acceptance rate.",
+            "# TYPE htr_xdna_mtp_accept_rate gauge",
+            f"htr_xdna_mtp_accept_rate {float(st.get('mtp_accept_rate', 0.0)):.6f}",
+            "# HELP htr_xdna_prefix_hit_rate Cumulative prefix cache hit rate.",
+            "# TYPE htr_xdna_prefix_hit_rate gauge",
+            f"htr_xdna_prefix_hit_rate {float(st.get('prefix_hit_rate', 0.0)):.6f}",
+            "",
+        ]
+        return PlainTextResponse("\n".join(lines), media_type="text/plain; version=0.0.4")
 
     @app.post("/v1/chat/completions")
     async def chat_completions(req: ChatRequest, raw_request: Request):
@@ -1405,6 +1686,7 @@ def create_app(args: argparse.Namespace) -> FastAPI:
                 return text, ""
 
             strip_post_think_nl = False
+            tool_streamer = _QwenToolCallStreamer(req.tools)
             declared_tool_names: set[str] = set()
             if req.tools:
                 for _t in req.tools:
@@ -1429,6 +1711,9 @@ def create_app(args: argparse.Namespace) -> FastAPI:
                     kind, payload = await gen.queue.get()
                     if kind == "delta":
                         if in_tool:
+                            clean_p = payload.replace("<|im_end|>", "").replace("<|endoftext|>", "").replace("<|im_start|>", "")
+                            for tc_delta in tool_streamer.feed(clean_p):
+                                yield _mk_chunk(tc_delta)
                             continue
                         buf = (buf + payload).replace("<|im_end|>", "").replace("<|endoftext|>", "").replace("<|im_start|>", "")
                         while buf:
@@ -1455,6 +1740,8 @@ def create_app(args: argparse.Namespace) -> FastAPI:
                                         yield _mk_chunk({"reasoning_content": before})
                                     in_think = False
                                     in_tool = True
+                                    for tc_delta in tool_streamer.feed(buf[tc_pos:]):
+                                        yield _mk_chunk(tc_delta)
                                     buf = ""
                                     break
                                 t_markers = ("</think>", "<tool_call>", "<|im_end|>", "<|endoftext|>", "<|im_start|>") + bare_fn_markers
@@ -1474,6 +1761,8 @@ def create_app(args: argparse.Namespace) -> FastAPI:
                                     if before:
                                         yield _mk_chunk({"content": before})
                                     in_tool = True
+                                    for tc_delta in tool_streamer.feed(buf[tc_pos:]):
+                                        yield _mk_chunk(tc_delta)
                                     buf = ""
                                     break
                                 if not saw_open_think and "<think>" in buf:
@@ -1499,7 +1788,13 @@ def create_app(args: argparse.Namespace) -> FastAPI:
                                 yield _mk_chunk({"reasoning_content": clean_tail} if in_think else {"content": clean_tail})
                             buf = ""
                         raw_text = payload.get("raw_text", payload["text"])
-                        if in_tool or (req.tools and ("<tool_call>" in raw_text or "<function=" in raw_text)):
+                        if in_tool:
+                            for tc_delta in tool_streamer.finish():
+                                yield _mk_chunk(tc_delta)
+                        if tool_streamer.next_idx > 0:
+                            if fin_reason == "stop":
+                                fin_reason = "tool_calls"
+                        elif in_tool or (req.tools and ("<tool_call>" in raw_text or "<function=" in raw_text)):
                             _, _, tool_calls = s.model.protocol.parse_assistant_output(
                                 raw_text,
                                 thinking_prefilled=thinking_prefilled,
