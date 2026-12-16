@@ -937,6 +937,8 @@ class Qwen4NpuModel:
             prefix_cache_bytes = int(os.environ.get("HTR_Q4_PREFIX_CACHE_BYTES", str(4 * 1024**3)))
         self.prefix_cache_max_bytes = max(0, int(prefix_cache_bytes))
         self._prefix_cache: OrderedDict[tuple[int, ...], tuple[int, int, int, bool]] = OrderedDict()
+        self._prefix_hits: dict[tuple[int, ...], int] = {}
+        self._nvme_hits_map: dict[tuple[int, ...], int] = {}
         # value: (snap_ptr, nbytes, last_argmax, has_logits)
         self._prefix_cache_bytes = 0
         self._slot_tokens: list[list[int]] = [[] for _ in range(Q4_MAX_SLOTS)]
@@ -1787,6 +1789,28 @@ class Qwen4NpuModel:
                 self._slot_last_lg[sid] = logits[i].copy() if logits is not None else None
         return out_ams, logits
 
+    @staticmethod
+    def _pop_2q_victim(cache: OrderedDict, hits_map: dict, protect_key=None):
+        """Nefon a36288c transfer: 2Q LRU — evict oldest 0-hit probationary entry before protected hits>=1."""
+        victim = None
+        for k in cache:
+            if protect_key is not None and k == protect_key:
+                continue
+            if hits_map.get(k, 0) == 0:
+                victim = k
+                break
+        if victim is None:
+            for k in cache:
+                if protect_key is not None and k == protect_key:
+                    continue
+                victim = k
+                break
+        if victim is None:
+            return None, None
+        val = cache.pop(victim)
+        hits_map.pop(victim, None)
+        return victim, val
+
     def _put_prefix_snapshot(
         self,
         slot_id: int,
@@ -1852,13 +1876,20 @@ class Qwen4NpuModel:
         victims: list[tuple[int, ...]] = []
         if net_bytes > self.prefix_cache_max_bytes:
             cur = net_bytes
-            for k, v in self._prefix_cache.items():
-                if k == protect_key or (is_upgrade and k == key):
-                    continue
-                victims.append(k)
-                cur -= v[1]
+            # Nefon a36288c 2Q LRU: evict 0-hit probationary entries before protected hits>=1 entries
+            for pass_hot in (False, True):
                 if cur <= self.prefix_cache_max_bytes:
                     break
+                for k, v in self._prefix_cache.items():
+                    if k == protect_key or (is_upgrade and k == key):
+                        continue
+                    is_hot = self._prefix_hits.get(k, 0) > 0
+                    if is_hot != pass_hot:
+                        continue
+                    victims.append(k)
+                    cur -= v[1]
+                    if cur <= self.prefix_cache_max_bytes:
+                        break
             if cur > self.prefix_cache_max_bytes:
                 self.lib.q4_snapshot_free_pooled(self.eng, ctypes.c_void_p(sn))
                 self.prefix_saves_rejected_budget += 1
@@ -1866,6 +1897,7 @@ class Qwen4NpuModel:
 
         for vk in victims:
             old = self._prefix_cache.pop(vk)
+            self._prefix_hits.pop(vk, None)
             self._prefix_cache_bytes -= old[1]
             self.lib.q4_snapshot_free_pooled(self.eng, ctypes.c_void_p(old[0]))
             self.prefix_evictions += 1
@@ -1994,7 +2026,9 @@ class Qwen4NpuModel:
         self._nvme_bytes += fbytes
         self.nvme_writes += 1
         while self._nvme_bytes > self._nvme_max_bytes and len(self._nvme_cache) > 1:
-            vk, (fn, fb, _, _) = self._nvme_cache.popitem(last=False)
+            vk, vval = self._pop_2q_victim(self._nvme_cache, self._nvme_hits_map, protect_key=key)
+            if vk is None: break
+            fn, fb, _, _ = vval
             self._nvme_bytes -= fb
             self.nvme_evictions += 1
             try:
@@ -2043,7 +2077,8 @@ class Qwen4NpuModel:
             self.lib.q4_snapshot_free_pooled(self.eng, ctypes.c_void_p(sn))
             return None
         while self._prefix_cache_bytes + nb > self.prefix_cache_max_bytes and self._prefix_cache:
-            _, old = self._prefix_cache.popitem(last=False)
+            _, old = self._pop_2q_victim(self._prefix_cache, self._prefix_hits)
+            if old is None: break
             self._prefix_cache_bytes -= old[1]
             self.lib.q4_snapshot_free_pooled(self.eng, ctypes.c_void_p(old[0]))
             self.prefix_evictions += 1
@@ -2051,6 +2086,7 @@ class Qwen4NpuModel:
         self._prefix_cache[key] = entry
         self._prefix_cache_bytes += nb
         self._nvme_cache.move_to_end(key)
+        self._nvme_hits_map[key] = self._nvme_hits_map.get(key, 0) + 1
         self.nvme_hits += 1
         self.nvme_load_ms += dt_ms
         return entry
@@ -2176,6 +2212,7 @@ class Qwen4NpuModel:
                 self.prefix_misses += 1
                 return slot, 0, -1, None
             self._prefix_cache.move_to_end(best_cache_key)
+            self._prefix_hits[best_cache_key] = self._prefix_hits.get(best_cache_key, 0) + 1
             rc = self.lib.q4_slot_restore_snapshot(self.eng, slot, ctypes.c_void_p(entry[0]))
             if rc != 0:
                 raise RuntimeError(f"q4_slot_restore_snapshot failed rc={rc}")
@@ -2283,6 +2320,7 @@ class Qwen4NpuModel:
                 matched = 0
             else:
                 self._prefix_cache.move_to_end(best_cache_key)
+                self._prefix_hits[best_cache_key] = self._prefix_hits.get(best_cache_key, 0) + 1
                 rc = self.lib.q4_slot_restore_snapshot(self.eng, slot, ctypes.c_void_p(entry[0]))
                 if rc != 0:
                     raise RuntimeError(f"q4_slot_restore_snapshot failed rc={rc}")

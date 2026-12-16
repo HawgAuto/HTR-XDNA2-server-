@@ -118,6 +118,10 @@ class _GenRequest:
     think_used: int = 0
     think_close_id: int = -1
     think_forced_ids: list[int] = field(default_factory=list)
+    spec_ema_acc: float = 1.5
+    spec_ema_ms_tok: float = 0.0
+    spec_steps: int = 0
+    spec_m1_probe: int = 0
 
     @property
     def need_logits(self) -> bool:
@@ -187,6 +191,9 @@ class Qwen4Scheduler:
         self.mtp_enable = bool(mtp_enable)
         self.mtp_k = max(0, min(int(mtp_k), 7))
         self.mtp_min_margin = float(mtp_min_margin)
+        # Nefon 9ab90f7 transfer: 4-bucket context AdaptiveSpecController (<2K, 2K..32K, 32K..128K, >=128K)
+        self.adapt_spec_enable = os.environ.get('HTR_ADAPT_SPEC', '1').strip() != '0'
+        self._calibrated_m1_ms: list[float] = [0.0, 0.0, 0.0, 0.0]
         self.chunk_prefill_size = max(0, int(chunk_prefill_size))
         self.default_think_budget = int(default_think_budget)
         self.dfly2_path = (dfly2_path or '').strip() or None
@@ -876,25 +883,50 @@ class Qwen4Scheduler:
                                 req.slot, req.last_tok, ngram_d, source="ngram"
                             )
                     elif use_mtp:
+                        ctx_n = len(req.seen_ids)
+                        ctx_bkt = 0 if ctx_n < 2048 else (1 if ctx_n < 32768 else (2 if ctx_n < 131072 else 3))
                         k_use = min(self.mtp_k, rem_toks - 1)
-                        # Wave 70B: Hybrid Stacked N-gram + Native MTP Preset Padding!
-                        # When 1 <= len(ngram_d) < 3, feed lossless 4-gram tokens as preset_draft into Wave 67A Zero-LM-Head MTP!
-                        preset_d = ngram_d[:k_use] if ngram_d else None
-                        if req.need_logits:
-                            res = self.model.mtp_spec_step_sampled(
-                                req.slot, req.last_tok, k=k_use, min_margin=self.mtp_min_margin,
-                                temperature=req.temperature, top_p=req.top_p, top_k=req.top_k,
-                                repetition_penalty=req.repetition_penalty,
-                                seen_tokens=req.seen_for_sampler(), rng=req.rng,
-                                preset_draft=preset_d,
-                            )
-                        else:
-                            res = self.model.mtp_spec_step_greedy(
-                                req.slot, req.last_tok, k=k_use, min_margin=self.mtp_min_margin,
-                                preset_draft=preset_d,
-                            )
-                        if res is not None:
-                            emitted, _acc = res
+                        if self.adapt_spec_enable and req.spec_steps >= 4:
+                            if req.spec_m1_probe > 0:
+                                req.spec_m1_probe -= 1
+                                k_use = 0
+                            else:
+                                m1_ref = self._calibrated_m1_ms[ctx_bkt]
+                                if req.spec_ema_acc < 0.35 or (m1_ref > 0.0 and req.spec_ema_ms_tok > m1_ref * 1.06):
+                                    if k_use > 2:
+                                        k_use = max(2, k_use - 1)
+                                    elif req.spec_ema_acc < 0.25 or (m1_ref > 0.0 and req.spec_ema_ms_tok > m1_ref * 1.12):
+                                        req.spec_m1_probe = 12
+                                        k_use = 0
+                                elif req.spec_ema_acc < 0.85 and k_use > 3:
+                                    k_use = 3
+                        if k_use >= 1:
+                            # Wave 70B: Hybrid Stacked N-gram + Native MTP Preset Padding!
+                            preset_d = ngram_d[:k_use] if ngram_d else None
+                            t_sp0 = time.perf_counter()
+                            if req.need_logits:
+                                res = self.model.mtp_spec_step_sampled(
+                                    req.slot, req.last_tok, k=k_use, min_margin=self.mtp_min_margin,
+                                    temperature=req.temperature, top_p=req.top_p, top_k=req.top_k,
+                                    repetition_penalty=req.repetition_penalty,
+                                    seen_tokens=req.seen_for_sampler(), rng=req.rng,
+                                    preset_draft=preset_d,
+                                )
+                            else:
+                                res = self.model.mtp_spec_step_greedy(
+                                    req.slot, req.last_tok, k=k_use, min_margin=self.mtp_min_margin,
+                                    preset_draft=preset_d,
+                                )
+                            if res is not None:
+                                emitted, _acc = res
+                                sp_ms_tok = ((time.perf_counter() - t_sp0) * 1000.0) / max(1, len(emitted))
+                                if req.spec_steps == 0:
+                                    req.spec_ema_acc = float(_acc)
+                                    req.spec_ema_ms_tok = sp_ms_tok
+                                else:
+                                    req.spec_ema_acc = 0.8 * req.spec_ema_acc + 0.2 * float(_acc)
+                                    req.spec_ema_ms_tok = 0.8 * req.spec_ema_ms_tok + 0.2 * sp_ms_tok
+                                req.spec_steps += 1
                     elif ngram_d:
                         if req.need_logits:
                             emitted, _acc = self.model.spec_step_sampled(
@@ -994,7 +1026,14 @@ class Qwen4Scheduler:
                         return
 
         try:
+            t_m1_0 = time.perf_counter() if (B == 1 and self.adapt_spec_enable) else 0.0
             ams, lgs = self.model.step_batch(slot_ids, tok_ids, return_logits=any_need_logits, reuse_buf=True)
+            if B == 1 and self.adapt_spec_enable:
+                m1_ms = (time.perf_counter() - t_m1_0) * 1000.0
+                cn = len(self._active[0].seen_ids)
+                cb = 0 if cn < 2048 else (1 if cn < 32768 else (2 if cn < 131072 else 3))
+                prev = self._calibrated_m1_ms[cb]
+                self._calibrated_m1_ms[cb] = m1_ms if prev <= 0.0 else (0.85 * prev + 0.15 * m1_ms)
             self.batch_steps[B] = self.batch_steps.get(B, 0) + 1
         except Exception as exc:
             for req in self._active:
