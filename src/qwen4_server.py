@@ -1535,7 +1535,7 @@ def create_app(args: argparse.Namespace) -> FastAPI:
         s = sched_box["sched"]
         if s is None or s.model is None:
             return PlainTextResponse("", media_type="text/plain; version=0.0.4")
-        st = s.get_stats()
+        st = s.stats()
         lines = [
             "# HELP htr_xdna_decode_tokens_total Cumulative decoded tokens.",
             "# TYPE htr_xdna_decode_tokens_total counter",
